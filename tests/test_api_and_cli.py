@@ -1,0 +1,266 @@
+"""Tests for the high-level SimulationConfig API, presets, caching, and CLI."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import torch
+
+from sls import (
+    CSI_MODES,
+    PRESETS,
+    SimulationConfig,
+    case_name,
+    cli_main,
+    preset_config,
+    resolve_device,
+    run_csi_sweep,
+    run_simulation,
+)
+from sls.engine import resumable_seed
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class ApiAndCliTest(unittest.TestCase):
+    def test_resolve_device_normalizes_auto_and_bare_cuda(self):
+        self.assertEqual(resolve_device("cpu"), "cpu")
+        self.assertEqual(resolve_device("  cpu "), "cpu")
+        self.assertEqual(resolve_device("cuda"), "cuda:0")
+        self.assertEqual(resolve_device("cuda:0"), "cuda:0")
+        self.assertEqual(resolve_device("cuda:2"), "cuda:2")
+        with patch.object(torch.cuda, "is_available", return_value=True):
+            self.assertEqual(resolve_device("auto"), "cuda:0")
+        with patch.object(torch.cuda, "is_available", return_value=False):
+            self.assertEqual(resolve_device("auto"), "cpu")
+        for bad in ("", "   ", "tpu", "cuda:-1", "cuda:abc", "mps", 0, None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                resolve_device(bad)
+
+    def test_simulation_config_validation_and_properties(self):
+        cfg = SimulationConfig(device="cpu", first_seed=10, seeds=3, floor_probe_ms=400.0)
+        self.assertTrue(cfg.only_full)
+        self.assertEqual(list(cfg.seed_range), [10, 11, 12])
+        self.assertEqual(cfg.probe_slots, 800)
+        self.assertEqual(cfg.network_config().users_per_sector, 10)
+
+        dual = SimulationConfig(
+            device="cpu",
+            traffic_modes=("ftp3", "full_buffer"),
+            floor_probe_ms=None,
+            trace_slots=0,
+        )
+        self.assertEqual(dual.traffic_modes, ("full_buffer", "ftp3"))
+        self.assertFalse(dual.only_full)
+        self.assertIsNone(dual.probe_slots)
+
+        invalid_kwargs = [
+            dict(seeds=0),
+            dict(first_seed=-1),
+            dict(first_seed=2**64 - 1, seeds=2),
+            dict(warmup_slots=-1),
+            dict(measurement_slots=0),
+            dict(trace_slots=-5),
+            dict(trace_slots=7, warmup_slots=10),
+            dict(trace_slots=10, warmup_slots=7),
+            dict(floor_probe_ms=-1.0),
+            dict(floor_probe_ms=float("nan")),
+            dict(channel_model="rayleigh"),
+            dict(srs_csi="exact"),
+            dict(dmrs_csi="noisy"),
+            dict(srs_model="ideal"),
+            dict(dmrs_model="mmse"),
+            dict(mu_prediction="oracle"),
+            dict(rank_policy="snr"),
+            dict(min_mcs=1),
+            dict(min_mcs=False),
+            dict(users_per_sector=True),
+            dict(p0_dbm=float("inf")),
+            dict(mu_irc="yes"),
+            dict(traffic_modes="full_buffer"),
+            dict(traffic_modes=("ftp3",)),
+            dict(traffic_modes=("full_buffer", "full_buffer")),
+            dict(outdoor_only=False, outdoor_mixed_speeds=True),
+            dict(pf_admission=False, rank1_rescue=True, mu_irc=False, mu_prediction="single_user"),
+            dict(channel_model="four-group", srs_model="pilot_ls", mu_irc=False, mu_prediction="single_user"),
+            dict(mu_irc=True, dmrs_model="legacy_ls", mu_prediction="single_user"),
+            dict(mu_irc=True, rank_policy="headroom", mu_prediction="single_user"),
+            dict(mu_irc=False, mu_prediction="receiver"),
+            dict(mu_irc=True, srs_model="fixed_nmse", mu_prediction="receiver"),
+        ]
+        for kwargs in invalid_kwargs:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                SimulationConfig(device="cpu", **kwargs)
+
+    def test_presets_and_preset_config_overrides(self):
+        self.assertEqual(set(PRESETS), {"smoke", "quick", "outdoor_4mode", "mixed_210ue"})
+        smoke = preset_config("smoke", device="cpu", seeds=2, only_full=False)
+        self.assertEqual(smoke.seeds, 2)
+        self.assertEqual(smoke.traffic_modes, ("full_buffer", "ftp3"))
+        self.assertFalse(smoke.only_full)
+        self.assertEqual(PRESETS["outdoor_4mode"].seeds, 10)
+        self.assertEqual(PRESETS["outdoor_4mode"].users_per_sector, 10)
+        self.assertEqual(PRESETS["mixed_210ue"].traffic_modes, ("full_buffer", "ftp3"))
+        with self.assertRaises(ValueError):
+            preset_config("nonexistent_preset")
+        with self.assertRaises(ValueError):
+            preset_config("smoke", only_full=True, traffic_modes=("full_buffer",))
+
+    def test_run_simulation_resume_cache_hit_and_mismatch_rejection(self):
+        dev = resolve_device("auto")
+        cfg = preset_config("smoke", device=dev, warmup_slots=5, measurement_slots=10, srs_csi="rce", dmrs_csi="rce")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "single_run"
+            first = run_simulation(cfg, out, resume=True, generate_report=True, verbose=False)
+            self.assertEqual(len(first["records"]), 1)
+            for fname in ("configuration.json", "summary.json", "ue_thp_ecdf.csv", "ue_thp_cdf.png", "README.md"):
+                self.assertTrue((out / fname).is_file(), msg=f"missing {fname}")
+            seed_file = out / "seeds" / "seed_42.json"
+            self.assertTrue(seed_file.is_file())
+            self.assertTrue((out / "ue_thp_cdf.png").read_bytes().startswith(b"\x89PNG"))
+
+            # Identical resume run must reuse cached seed without invoking simulate().
+            with patch("sls.api.simulate", side_effect=AssertionError("expected cache hit")):
+                second = run_simulation(cfg, out, resume=True, generate_report=True, verbose=False)
+            self.assertEqual(
+                second["records"][0]["cases"]["full_buffer"]["ue_bits"],
+                first["records"][0]["cases"]["full_buffer"]["ue_bits"],
+            )
+
+            # Tampering with payload_sha256 must invalidate resumable_seed.
+            tampered = json.loads(seed_file.read_text(encoding="utf8"))
+            tampered["cases"]["full_buffer"]["ue_bits"][0] += 1
+            seed_file.write_text(json.dumps(tampered), encoding="utf8")
+            self.assertIsNone(
+                resumable_seed(
+                    seed_file,
+                    42,
+                    tampered["signature"],
+                    "rce",
+                    "rce",
+                    "pilot_ls",
+                    only_full=True,
+                    num_users=cfg.network_config().num_users,
+                )
+            )
+            # Changed radio config (p0_dbm) must miss cache and re-simulate cleanly.
+            alt_cfg = preset_config(
+                "smoke", device=dev, warmup_slots=5, measurement_slots=10, p0_dbm=-92.0, srs_csi="rce", dmrs_csi="rce"
+            )
+            recomputed = run_simulation(alt_cfg, out, resume=True, generate_report=False, verbose=False)
+            self.assertEqual(recomputed["configuration"]["network"]["p0_dbm"], -92.0)
+
+    def test_run_csi_sweep_smoke_and_report_only_cli(self):
+        dev = resolve_device("auto")
+        cfg = preset_config("smoke", device=dev, warmup_slots=5, measurement_slots=10)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "sweep"
+            result = run_csi_sweep(cfg, out, resume=True, generate_report=True, verbose=False)
+            self.assertEqual(set(result["modes"]), {case_name(*m) for m in CSI_MODES})
+            for fname in ("ue_thp_cdf.png", "ue_thp_ecdf.csv", "summary.json", "README.md"):
+                self.assertTrue((out / fname).is_file(), msg=f"missing top-level {fname}")
+            fps = set()
+            for srs, dmrs in CSI_MODES:
+                mdir = out / case_name(srs, dmrs)
+                self.assertTrue((mdir / "configuration.json").is_file())
+                self.assertTrue((mdir / "seeds" / "seed_42.json").is_file())
+                self.assertTrue((mdir / "summary.json").is_file())
+                seed_data = json.loads((mdir / "seeds" / "seed_42.json").read_text(encoding="utf8"))
+                fps.add(seed_data["drop_fingerprint_sha256"])
+            self.assertEqual(len(fps), 1, "All 4 CSI modes must share the exact same channel drop fingerprint")
+            summary = json.loads((out / "summary.json").read_text(encoding="utf8"))
+            self.assertGreater(summary["ecdf_steps_verified"], 0)
+            self.assertEqual(len(summary["paired_system_goodput_changes"]), 4)
+
+            # Regenerate reports via --report-only for both 4-mode sweep and single-mode subdir.
+            (out / "README.md").unlink()
+            self.assertEqual(cli_main(["--report-only", "--output", str(out)]), 0)
+            self.assertTrue((out / "README.md").is_file())
+            single_dir = out / case_name("ice", "ice")
+            (single_dir / "README.md").unlink()
+            self.assertEqual(cli_main(["--report-only", "--output", str(single_dir)]), 0)
+            self.assertTrue((single_dir / "README.md").is_file())
+
+    def test_cli_entrypoints_flags_and_error_handling(self):
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        help_proc = subprocess.run(
+            [sys.executable, "-B", "-m", "sls", "--help"],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+        self.assertIn("--preset", help_proc.stdout)
+        self.assertIn("--csi-sweep", help_proc.stdout)
+
+        list_proc = subprocess.run(
+            [sys.executable, "-B", "run_pusch_sls.py", "--list-presets"],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(list_proc.returncode, 0, list_proc.stderr)
+        for name in PRESETS:
+            self.assertIn(name, list_proc.stdout)
+
+        with self.assertRaises(SystemExit) as ctx1:
+            cli_main(["--report-only"])
+        self.assertEqual(ctx1.exception.code, 2)
+
+        with self.assertRaises(SystemExit) as ctx2:
+            cli_main(["--preset", "smoke", "--floor-probe-ms", "100", "--no-floor-probe"])
+        self.assertEqual(ctx2.exception.code, 2)
+
+        # Verify CLI end-to-end execution with --preset smoke and smart dependent-flag defaults.
+        dev = resolve_device("auto")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "cli_smoke"
+            rc = cli_main(
+                [
+                    "--preset",
+                    "smoke",
+                    "--warmup-slots",
+                    "5",
+                    "--measure-slots",
+                    "10",
+                    "--device",
+                    dev,
+                    "--output",
+                    str(out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue((out / "summary.json").is_file())
+            self.assertTrue((out / "ue_thp_cdf.png").is_file())
+
+            # Coupled defaults: --no-mu-irc and --no-outdoor-only should produce a valid config.
+            captured = []
+
+            def fake_run(cfg, output_dir, **_kwargs):
+                captured.append(cfg)
+                return {"configuration": {}, "records": [], "summary": {}}
+
+            with patch("sls.api.run_simulation", side_effect=fake_run):
+                self.assertEqual(
+                    cli_main(["--preset", "smoke", "--no-mu-irc", "--no-outdoor-only", "--output", str(out)]),
+                    0,
+                )
+            self.assertEqual(len(captured), 1)
+            self.assertFalse(captured[0].mu_irc)
+            self.assertEqual(captured[0].mu_prediction, "single_user")
+            self.assertFalse(captured[0].outdoor_only)
+            self.assertFalse(captured[0].outdoor_mixed_speeds)
+
+
+if __name__ == "__main__":
+    unittest.main()

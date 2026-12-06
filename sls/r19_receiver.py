@@ -1,0 +1,590 @@
+"""Wideband-hopping SRS, RI selection, and joint multi-cell uplink MMSE-IRC."""
+import numpy as np
+import torch
+
+
+def _tensor(x, device, dtype=None):
+    return torch.as_tensor(x, dtype=dtype, device=device)
+
+
+def _stream_cholesky(streams):
+    """Factor I + H^H H, preserving unit noise when a strong stream dominates."""
+    gram = streams.mH @ streams
+    gram.diagonal(dim1=-2, dim2=-1).add_(1.)
+    chol, info = torch.linalg.cholesky_ex(gram)
+    bad = info != 0
+    if streams.dtype == torch.complex64:
+        # A positive Cholesky pivot does not ensure an accurate weak mode.
+        # ||H||_F² bounds the largest signal eigenvalue. Recompute only
+        # where a float32 rounding error can consume 0.1% of unit noise.
+        bound = gram.diagonal(dim1=-2, dim2=-1).real.sum(-1)
+        bad = bad | (bound * torch.finfo(torch.float32).eps > .001)
+    if bad.any():
+        precise = streams[bad].to(torch.complex128)
+        retry = precise.mH @ precise
+        retry.diagonal(dim1=-2, dim2=-1).add_(1.)
+        chol = chol.to(precise.dtype)
+        chol[bad] = torch.linalg.cholesky(retry)
+    return chol
+
+
+def _stream_weights(streams, desired):
+    """Solve for the desired columns of H (I + HᴴH)⁻¹ and their MMSEs."""
+    chol = _stream_cholesky(streams)
+    select = torch.zeros((streams.size(-1), desired), dtype=chol.dtype, device=streams.device)
+    select[-desired:].diagonal().fill_(1)
+    columns = torch.cholesky_solve(select.expand(*chol.shape[:-2], -1, -1), chol)
+    mse = columns[..., -desired:, :].diagonal(dim1=-2, dim2=-1).real
+    return streams.to(chol.dtype) @ columns, mse
+
+
+def _irc(streams, desired):
+    """Unit-noise MMSE-IRC for the last desired columns, including padding."""
+    weights, mse = _stream_weights(streams, desired)
+    # hᴴw equals 1 - mse, but remains resolvable when mse rounds to one.
+    gain = (streams[..., -desired:].conj() * weights).sum(-2).real.clamp_min(0.)
+    return (gain / mse).to(streams.real.dtype)
+
+
+def _estimated_irc(streams, desired_estimate, modulation_order=2):
+    """Form MMSE weights from estimated served layers; score them on actual data."""
+    desired = desired_estimate.shape[-1]
+    estimated = torch.cat((streams[..., :-desired], desired_estimate), dim=-1)
+    weights, _ = _stream_weights(estimated, desired)
+    from .r19_mu_irc import data_sinr
+    return data_sinr(weights.to(streams.dtype), streams[..., -desired:], streams[..., :-desired],
+                     desired_estimate, modulation_order)
+
+
+def _denoise_gram(gram, noise_variance_ratio):
+    """Subtract the expected white SRS error covariance and project to PSD."""
+    if not noise_variance_ratio:
+        return gram
+    vals, vecs = torch.linalg.eigh(gram)
+    # trace(Hhat^H Hhat)/ports estimates Nr * (signal+error) per entry.
+    bias = vals.mean(-1, keepdim=True) * (noise_variance_ratio / (1. + noise_variance_ratio))
+    return (vecs * (vals - bias).clamp_min(0).unsqueeze(-2)) @ vecs.mH
+
+
+class Receiver:
+    """One radio drop and an optional traffic-specific rank predictor.
+
+    Each scheduled UE owns a single band, uses
+    the latest measured wideband eigenvectors and divides its power over PRBs
+    and active layers. The legacy capacity policy uses sum log2(1+SINR).
+    Goodput and headroom use the transport block's EESM, MCS and CBLER
+    curves and the residual interference measured in preceding UL slots.
+    """
+    def __init__(self, channel, device='cuda:0', seed=42, band_prbs=(65,65,65,65,13),
+                 points_per_band=2, srs_period_slots=160, first_srs_slot=None,
+                 report_delay_slots=None, nmse_db=-15., p0_dbm=-90., alpha=.8,
+                 max_dbm=17., noise_figure_db=5., fixed_power=False,
+                 rank_policy="capacity", link=None, srs_csi="rce", dmrs_csi="ice",
+                 dmrs_pilot_re=6, dmrs_model="nr_ls", mu_irc=False, srs_model=None, matched_mu=False):
+        self.channel = channel
+        self.device = torch.device(device)
+        self.band_prbs = np.asarray(band_prbs, dtype=np.int64)
+        if points_per_band != 2 or (self.band_prbs < 2).any():
+            raise ValueError("expected two sampled frequency points per scheduling band")
+        self.band_count = len(self.band_prbs)
+        self.subwidth = np.stack((self.band_prbs//2, self.band_prbs-self.band_prbs//2), axis=-1)
+        self.serving = _tensor(channel.serving, 'cpu', torch.long).numpy()
+        self.users = len(self.serving)
+        self.cells = getattr(channel, "meta", {}).get("sectors", int(self.serving.max()) + 1)
+        self.period = srs_period_slots
+        if srs_model is None:
+            srs_model = "pilot_ls" if mu_irc and hasattr(channel, "srs_projected_links") else "fixed_nmse"
+        if srs_model not in ("pilot_ls", "fixed_nmse"):
+            raise ValueError("unknown SRS observation model")
+        self.srs_model = srs_model
+        self.next_sound = (3 if srs_model == "pilot_ls" else 4) if first_srs_slot is None else first_srs_slot
+        # The last S symbol cannot schedule the immediately following U slot.
+        # In DDDSU the next D control occasion is slot S+2 and the first
+        # subsequent U is S+6. An explicit delay can request a later release.
+        self.delay = (6 if srs_model == "pilot_ls" else 1) if report_delay_slots is None else report_delay_slots
+        if srs_model == "pilot_ls" and (self.delay < 6 or self.next_sound % 5 != 3 or self.period % 5):
+            raise ValueError("physical SRS needs recurring DDDSU special slots and at least six slots to PUSCH")
+        self.hop_round = self.srs_reports = 0
+        if self.period <= 0 or self.delay < 0:
+            raise ValueError("SRS period must be positive and report delay nonnegative")
+        self.offset = np.arange(self.users) % self.band_count
+        self.last_report = np.full((self.users, self.band_count), -1, dtype=np.int64)
+        self.available = self.last_report >= 0
+        self.rates = np.zeros(self.available.shape)
+        self.rank = np.ones(self.available.shape,dtype=np.int64)
+        self.noise_w = 360000 * 10**((-174 + noise_figure_db - 30)/10)
+        self.generator = torch.Generator(device=self.device).manual_seed(seed)
+        if srs_csi not in ("ice", "rce") or dmrs_csi not in ("ice", "rce"):
+            raise ValueError("srs_csi and dmrs_csi must be 'ice' or 'rce'")
+        if isinstance(dmrs_pilot_re, bool) or not isinstance(dmrs_pilot_re, (int, np.integer)) or dmrs_pilot_re < 1:
+            raise ValueError("dmrs_pilot_re must be a positive integer")
+        self.srs_csi, self.dmrs_csi = srs_csi, dmrs_csi
+        if dmrs_model not in ("nr_ls", "legacy_ls"):
+            raise ValueError("unknown DMRS estimator model")
+        if dmrs_model == "nr_ls" and dmrs_pilot_re != 6:
+            raise ValueError("type 1 DMRS has six pilot REs per port per PRB")
+        self.dmrs_model = dmrs_model
+        self.dmrs_pilot_re = int(dmrs_pilot_re)
+        self.error_scale = 0. if srs_csi == "ice" or nmse_db is None else 10**(nmse_db/20)
+        self._dmrs_seed = int(seed) ^ 0x444D5253
+        self._dmrs_rng = torch.Generator(device=self.device) if dmrs_csi == "rce" else None
+        self.port_count = 4
+        self.mu_irc = mu_irc
+        self.su_rx_directions = None
+        self._sounding_symbol_offset = 0.
+        self.mu_seed = int(seed)
+        self.mu_covariance = self.mu_prediction = None
+        if matched_mu:
+            if not mu_irc or srs_model != "pilot_ls":
+                raise ValueError("matched MU prediction requires joint reception and physical SRS reports")
+            from .r19_causal_covariance import CausalMuCovariance
+            from .r19_mu_prediction import MatchedPrediction
+            self.mu_covariance = CausalMuCovariance(self.cells, self.band_count, self.device)
+            speeds = getattr(channel, "speed_kmh", None)
+            if torch.is_tensor(speeds):
+                speeds = speeds.detach().cpu().numpy()
+            self.mu_prediction = MatchedPrediction(self.serving, self.band_prbs, self.device, dmrs_csi=dmrs_csi,
+                                                  speed_kmh=speeds,
+                                                  carrier_hz=getattr(channel, "meta", {}).get("carrier_ghz", 6.7)*1e9)
+        if mu_irc:
+            if dmrs_model != "nr_ls" or rank_policy != "capacity":
+                raise ValueError("joint MU receiver expects type-1 pilots and capacity rank selection")
+            self.spatial_srs = np.zeros((self.users, self.band_count, 128), dtype=np.float32)
+        if rank_policy not in ("capacity", "goodput", "headroom"):
+            raise ValueError("rank_policy must be capacity, goodput or headroom")
+        self.rank_policy = rank_policy
+        if rank_policy != "capacity" and link is None:
+            from .r19_link import BandLink
+            link = BandLink(self.band_prbs)
+        self.link = link
+        self._loss_db = np.zeros((self.cells, self.band_count, 2))
+        self._loss_slot = np.full((self.cells, self.band_count), -1, dtype=int)
+        self.sounding = None
+        self.clear_interference_stats()
+        dims = (self.users,self.band_count,4,4)
+        self.beam = torch.zeros(dims,dtype=torch.complex64,device=self.device)
+        self.pred = np.zeros((self.users,self.band_count,4,2,4),dtype=np.float32)
+        pathloss = _tensor(channel.pathloss_db,'cpu').numpy()
+        # TS 38.213 PUSCH power. At 30 kHz, mu=1.
+        requested = p0_dbm + 10*np.log10(2*self.band_prbs)[None,:] + alpha*pathloss[:,None]
+        self.headroom_db = max_dbm - requested
+        total = np.minimum(max_dbm, requested)
+        if fixed_power:
+            total.fill(max_dbm)
+        self.power_dbm = total
+        self.prb_w = 10.**((total-30)/10)/self.band_prbs
+        self.serv_t = _tensor(self.serving,self.device)
+        self.uid = torch.arange(self.users,device=self.device)
+        self.point = torch.arange(2,device=self.device)
+        self._last_slot = -1
+        self._sounding_group = 0
+        self.sounding_groups = [np.arange(self.users)]
+        self.sounding_phases = np.array([0])
+        if srs_model == "pilot_ls":
+            from .r19_srs import PilotSounding, SRS_SYMBOL_CENTER
+            self.error_scale = 0.
+            self._sounding_symbol_offset = SRS_SYMBOL_CENTER
+            self.sounding = PilotSounding(self, p0_dbm, alpha, max_dbm, fixed_power)
+            self.sounding_groups = self.sounding.groups
+            self.sounding_phases = self.sounding.phases
+            self.next_sound += 5 * self.sounding_phases[0]
+
+    def clear_interference_stats(self):
+        """Start a new diagnostics window while retaining the predictor history."""
+        self._layer_samples = self._shared_samples = 0
+        self._summed_loss_db = 0.
+        self._multilayer_samples = 0
+        self._summed_intralayer_loss_db = 0.
+        self.ruu_matrix_count = 0
+        self.mu_reference = []
+        self.mu_oracle = []
+        if self.sounding is not None:
+            self.sounding.reset()
+
+    def interference_stats(self):
+        """Physical intersector loss over all streams and interlayer loss on rank > 1."""
+        srs = ({"srs_estimation": self.sounding.stats()}
+               if self.sounding is not None and self.srs_csi == "rce" else {})
+        if self.mu_irc:
+            matched_stats = (dict(mu_oracle=self.mu_oracle, prediction_covariance=self.mu_covariance.stats())
+                             if self.mu_covariance is not None else {})
+            return dict(**srs, **matched_stats, ruu_matrix_count=self.ruu_matrix_count,
+                        ruu_snapshot_columns=36*self.ruu_matrix_count,
+                        ruu_residual_dof_total=24*self.ruu_matrix_count,
+                        mu_reference=self.mu_reference)
+        return {**srs, "layer_frequency_samples": self._layer_samples,
+                "cochannel_intersector_samples": self._shared_samples,
+                "sum_post_irc_loss_db": self._summed_loss_db,
+                "mean_post_irc_loss_db": self._summed_loss_db / self._layer_samples
+                if self._layer_samples else None,
+                "multilayer_frequency_samples": self._multilayer_samples,
+                "sum_intra_ue_layer_loss_db": self._summed_intralayer_loss_db,
+                "mean_intra_ue_layer_loss_db": self._summed_intralayer_loss_db / self._multilayer_samples
+                if self._multilayer_samples else None}
+
+    def _rank_goodput(self, predictions, bands, users=None):
+        """Expected delivered information bits/RE for one codeword of each rank."""
+        scores = []
+        for r in range(1, 5):
+            ranks = np.full(len(bands), r, dtype=int)
+            grid = predictions[:, r-1]
+            mcs = self.link.select(grid, bands, ranks)
+            p, bits = self.link.probability(grid, bands, ranks, mcs)
+            score = bits * (1. - p) / (156. * self.band_prbs[bands])
+            if self.rank_policy == "headroom" and r > 1:
+                # Engineering policy: require headroom equal to the equal-power
+                # layer split. The NR transmit power equation itself is unchanged.
+                ids = np.arange(len(bands)) if users is None else users
+                score = np.where(self.headroom_db[ids,bands] >= 10*np.log10(r),
+                                 score, -np.inf)
+            scores.append(score)
+        return np.stack(scores, axis=1)
+
+    @torch.inference_mode()
+    def update_srs(self, calendar_slot):
+        """Release reports after their configured delay; advance the absolute 80 ms clock."""
+        if calendar_slot < self._last_slot:
+            raise ValueError("SRS time must be nondecreasing")
+        self._last_slot = calendar_slot
+        while self.next_sound + self.delay <= calendar_slot:
+            slot = self.next_sound
+            ids = self.sounding_groups[self._sounding_group]
+            b = (self.offset[ids] + self.hop_round) % self.band_count
+            band = _tensor(b,self.device)
+            uid = _tensor(ids,self.device)
+            sound_time = slot + self._sounding_symbol_offset
+            h = self.channel.links(self.serv_t[uid,None], uid[:,None],
+                                   2*band[:,None]+self.point, sound_time)
+            if self.sounding is not None and self.srs_csi == "rce":
+                h = self.sounding.observe(self, ids, b, slot, h)
+            elif self.error_scale:
+                rms = h.abs().square().mean((-1,-2),keepdim=True).sqrt()
+                error = torch.randn(h.shape,device=self.device,dtype=h.dtype,generator=self.generator)
+                h = h + rms * self.error_scale * error
+            # A two-frequency wideband precoder; repeated rank changes at a
+            # given band use the same reported eigenbasis until the next visit.
+            if self.mu_irc or h.shape[-2] == 256:
+                from .r19_mu_radio import sounding_beam_energy
+                energy = sounding_beam_energy(h)
+                if self.mu_irc:
+                    self.spatial_srs[ids, b] = energy.cpu().numpy()
+                else:
+                    if self.su_rx_directions is None:
+                        self.su_rx_directions = torch.zeros((self.users, self.band_count, 8), dtype=torch.long,
+                                                             device=self.device)
+                    self.su_rx_directions[uid, band] = energy.argsort(dim=-1, descending=True, stable=True)[:, :8]
+            h = h.to(torch.complex128)
+            gram = h.mH @ h
+            if self.rank_policy != "capacity":
+                gram = _denoise_gram(gram, self.error_scale**2)
+            weights = _tensor(self.subwidth[b] / self.band_prbs[b,None],self.device)
+            _, vectors = torch.linalg.eigh((gram*weights[:,:,None,None]).sum(1))
+            vectors = vectors.flip(-1)
+            self.beam[uid,band] = vectors.to(self.beam.dtype)
+            if self.mu_prediction is not None:
+                self.mu_prediction.publish(ids, b, h, self.beam[uid, band], self.spatial_srs[ids, b],
+                                           self.prb_w[ids, b] / self.noise_w, slot,
+                                           covariance=self.mu_covariance.snapshot(calendar_slot))
+            gain = vectors.mH[:,None] @ gram @ vectors[:,None]
+            gain *= _tensor(self.prb_w[ids,b]/self.noise_w,self.device)[:,None,None,None]
+            if self.rank_policy != "capacity":
+                # A report can use physical residuals from the sounding slot or
+                # earlier. The driver publishes feedback and plans the next grant
+                # before observing its PUSCH. Decay stale dB loss over 8 UL slots.
+                cells = self.serving[ids]
+                age = (slot - self._loss_slot[cells,b]).clip(0)
+                observed = (self._loss_slot[cells,b] >= 0) & (self._loss_slot[cells,b] <= slot)
+                correction = self._loss_db[cells,b] * (np.exp(-age/40.) * observed)[:,None]
+                gain /= _tensor(10**(correction/10),self.device)[:,:,None,None]
+            scores = []
+            for r in range(1,5):
+                gram_r = gain[..., :r, :r] / r
+                block = gram_r + torch.eye(r,dtype=gain.dtype,device=self.device)
+                # Predicted post-MMSE SINR on the measured serving link, allowing
+                # interlayer leakage at either sampled frequency. Cross-cell
+                # loading is unknown at SRS time and absent from this forecast.
+                inverse = torch.linalg.inv(block)
+                response = (gram_r @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.)
+                sinr = response / inverse.diagonal(dim1=-2, dim2=-1).real
+                scores.append(((torch.log1p(sinr) / np.log(2.)).sum(-1)*weights).sum(-1))
+                self.pred[ids,b,r-1,:,:r] = sinr.float().cpu().numpy()
+            if self.rank_policy == "capacity":
+                scores = torch.stack(scores,dim=1)
+                value, rank = scores.max(1)
+                self.rank[ids,b] = rank.cpu().numpy()+1
+                self.rates[ids,b] = value.cpu().numpy()
+            else:
+                feasible = self._rank_goodput(self.pred[ids,b], b, ids)
+                best = feasible.argmax(1)
+                self.rank[ids,b] = best + 1
+                self.rates[ids,b] = feasible[np.arange(len(b)),best]
+            self.available[ids,b] = True
+            self.last_report[ids,b] = slot
+            self.srs_reports += len(ids)
+            self._sounding_group += 1
+            if self._sounding_group == len(self.sounding_groups):
+                self._sounding_group = 0
+                self.hop_round += 1
+                self.next_sound += self.period - 5*(self.sounding_phases[-1] - self.sounding_phases[0])
+            else:
+                self.next_sound += 5*(self.sounding_phases[self._sounding_group] - self.sounding_phases[self._sounding_group-1])
+        if self.mu_prediction is not None:
+            self.mu_prediction.advance(calendar_slot)
+
+    def estimate(self, band_by_ue, rank_override=None):
+        bands = np.asarray(band_by_ue,dtype=np.int64)
+        if bands.shape != (self.users,) or ((bands < -1) | (bands >= self.band_count)).any():
+            raise ValueError("provide a valid band per UE; -1 for idle")
+        active = np.where(bands>=0)[0]
+        b = bands[active]
+        if not self.available[active,b].all():
+            raise ValueError("an allocated band has no released SRS report")
+        rank = np.zeros(self.users,dtype=np.int64)
+        rank[active] = self.rank[active,b]
+        if rank_override is not None:
+            original = np.asarray(rank_override)
+            if original.shape != rank.shape or ((original < 0) | (original > 4)).any():
+                raise ValueError("HARQ rank override must contain 0..4 per UE")
+            rank[active] = np.where(original[active]>0,original[active],rank[active])
+        pred = np.zeros((self.users,2,4),dtype=np.float32)
+        pred[active] = self.pred[active,b,rank[active]-1]
+        return pred,rank
+
+    def _dmrs_noise(self, template, slot, bands, cells, beam_directions):
+        # Bind noise to absolute slot, band and sector/port identities so
+        # repeated calls, skipped grants and SRS RNG use cannot shift it.
+        rng = self._dmrs_rng.manual_seed((self._dmrs_seed + int(slot) * 0x9E3779B97F4A7C15) % (1 << 63))
+        size = (self.band_count, self.cells, template.size(-3))
+        noise_ports = 256 if beam_directions is not None else template.size(-2)
+        thermal = torch.randn((*size, noise_ports, 4), dtype=template.dtype, device=self.device,
+                              generator=rng)[bands, cells]
+        if beam_directions is not None:
+            ports = torch.cat((beam_directions, beam_directions + 128), dim=-1)
+            thermal = thermal.gather(-2, ports[:, None, :, None].expand(-1, template.size(-3), -1, 4))
+        return thermal
+
+    def _dmrs_estimate(self, streams, slot, bands, cells, foreign_ports, layer_mask, *, external_timing_s=None,
+                       beam_directions=None):
+        """Local-PRB pilot approximation for channels exposing only center frequencies."""
+        thermal = self._dmrs_noise(streams, slot, bands, cells, beam_directions)
+        if foreign_ports.shape[1]:
+            ports = _tensor(foreign_ports, self.device)[:, None, :, None].expand(-1, streams.size(-3), -1, 4)
+        if self.dmrs_model == "nr_ls":
+            from .r19_dmrs import DMRS_NOISE_VARIANCE, dmrs_ls_projections, dmrs_pilot_symbols
+            error = thermal * DMRS_NOISE_VARIANCE**.5
+            if foreign_ports.shape[1]:
+                if external_timing_s is None:
+                    mixing = dmrs_ls_projections(tuple(self.band_prbs), self.cells, int(slot) % 20,
+                                                 self.device)[bands, cells].gather(-2, ports)
+                else:
+                    grid = dmrs_pilot_symbols(tuple(self.band_prbs), self.cells, int(slot)%20, self.device)[bands]
+                    tx = grid.gather(-2, ports[..., :1].expand(-1,-1,-1,12))
+                    owned = 4*cells[:,None,None,None] + torch.arange(4,device=self.device)[None,None,:,None]
+                    home = grid.gather(-2, owned.expand(-1,2,-1,12))
+                    hz = 30000. * (torch.arange(12,device=self.device) - 5.5)
+                    angle = -2*torch.pi * external_timing_s[:,None,:,None] * hz
+                    mixing = ((tx*torch.polar(torch.ones_like(angle), angle)) @ home.mH) * DMRS_NOISE_VARIANCE
+                error += streams[..., :-4] @ mixing.to(streams.dtype)
+        else:
+            if foreign_ports.shape[1]:
+                mixing = torch.randn((self.band_count, self.cells, streams.size(-3), self.cells * 4, 4),
+                                     dtype=streams.dtype, device=self.device, generator=self._dmrs_rng)[bands, cells]
+                thermal += streams[..., :-4] @ mixing.gather(-2, ports)
+            error = thermal * self.dmrs_pilot_re**-.5
+        return (streams[..., -4:] + error) * layer_mask.unsqueeze(-2)
+
+    def _post_su(self, streams, desired_estimate, orders):
+        if desired_estimate is None:
+            return _irc(streams, 4)
+        return _estimated_irc(streams, desired_estimate, orders)
+
+    @torch.inference_mode()
+    def physical(self, slot, band_by_ue, ranks, airtime_mask=None, dmrs_port_start=None, *,
+                 modulation_order=2, sample_symbols=None, whole_slot=False):
+        bands = np.asarray(band_by_ue,dtype=np.int64)
+        ranks = np.asarray(ranks,dtype=np.int64)
+        if bands.shape != (self.users,) or ranks.shape != bands.shape:
+            raise ValueError("Provide one band and rank per UE")
+        if ((bands < -1) | (bands >= self.band_count)).any() or ((ranks < 0) | (ranks > 4)).any():
+            raise ValueError("Expected a valid band (-1 for idle) and rank 0 through 4")
+        scheduled = (bands >= 0) & (ranks > 0)
+        if airtime_mask is not None:
+            scheduled &= np.asarray(airtime_mask,dtype=bool)
+        act = np.where(scheduled)[0]
+        if self.mu_irc:
+            from .r19_mu_radio import receive_mu
+            if dmrs_port_start is None:
+                raise ValueError("joint MU reception requires the scheduled DMRS port allocation")
+            return receive_mu(self, slot, bands, ranks, np.asarray(dmrs_port_start, dtype=int), act,
+                              modulation_order=modulation_order, sample_symbols=sample_symbols, whole_slot=whole_slot)
+        from .r19_dmrs import SLOT_DATA_SYMBOLS, SLOT_DATA_WEIGHTS
+        from .r19_mu_radio import symbols_for_grants
+        if whole_slot and sample_symbols is not None:
+            raise ValueError("whole-slot reception fixes the representative OFDM symbols for all grants")
+        shape = (self.users, 2, 4)
+        answer = np.zeros((*shape, len(SLOT_DATA_SYMBOLS)) if whole_slot else shape, dtype=np.float32)
+        if not act.size:
+            return answer
+        if self.dmrs_csi == "rce" and not self.available[act, bands[act]].all():
+            raise ValueError("Single-user RCE requires a released SRS report for each transmitting UE and band")
+        # For each victim pack its cochannel transmitters once. The final four
+        # columns contain own streams, padded to four for a uniform batch.
+        order = np.lexsort((self.serving[act],bands[act]))
+        act = act[order]
+        b = bands[act]
+        groups = np.bincount(b,minlength=self.band_count)
+        offsets = groups.cumsum()-groups
+        max_tx = int(groups.max())
+        pos = np.arange(len(act))-offsets[b]
+        if len(np.unique(b*self.cells+self.serving[act])) != len(act):
+            raise ValueError("at most one UE per sector and scheduling band")
+        owners = np.zeros((self.band_count,max_tx),dtype=np.int64)
+        owners[b,pos] = act
+        tx = owners[b]
+        mask = np.arange(max_tx)[None,:] < groups[b,None]
+        active_stream = mask[:,:,None] & (np.arange(4) < ranks[tx,None])
+        other = active_stream & (np.arange(max_tx)[None,:,None] != pos[:,None,None])
+        other = other.reshape(len(act),-1)
+        k = int(other.sum(1).max())
+        indices = np.argsort(~other,axis=1,kind='stable')[:,:k]
+        used = np.take_along_axis(other,indices,axis=1)
+        desired = pos[:,None]*4+np.arange(4)
+        indices = np.concatenate((indices,desired),axis=1)
+        used = np.concatenate((used,np.arange(4)<ranks[act,None]),axis=1)
+        d = self.device
+        srx = _tensor(self.serving[act],d)
+        stex = _tensor(tx,d)
+        sb = _tensor(b,d)
+        beam = self.beam[stex,sb[:,None]]
+        power = self.prb_w[tx,b[:,None]] / (np.maximum(1,ranks[tx]) * self.noise_w)
+        amplitude = _tensor(np.sqrt(power),d,torch.float32)[:,:,None,None,None]
+        idx, valid = _tensor(indices,d)[:,None,None,:], _tensor(used,d)[:,None,None,:]
+        # Select receive directions from previously released SRS only. Applying
+        # LS in this semi-unitary subspace reduces white pilot noise from 256
+        # ports to 16 before the estimated channel can bias its own combiner.
+        directions = None
+        if self.dmrs_csi == "rce" and self.su_rx_directions is not None:
+            directions = self.su_rx_directions[_tensor(act, d), sb]
+        symbol_time = self.dmrs_model == "nr_ls"
+        native = directions is not None and symbol_time and hasattr(self.channel, "beamspace_links")
+        cochannel = _tensor(mask, d)
+
+        def transmitted_streams(symbol, row=slice(None)):
+            if native:
+                cell, band, tx = srx[row], sb[row], stex[row]
+                live_row, live_tx = torch.where(cochannel[row])
+                h = self.channel.beamspace_links(cell[live_row], tx[live_row, live_tx], band[live_row],
+                                                 directions[row][live_row], slot, data_symbol=symbol, data_only=True)
+                packed = h.new_zeros((*tx.shape, 2, 16, 4))
+                packed[live_row, live_tx] = h[:, :, 0]
+                h = packed
+            else:
+                time = slot if symbol is None else slot + (symbol + .5) / 14
+                h = self.channel.links(srx[row,None,None],stex[row,:,None],(sb[row]*2)[:,None,None]+self.point,time)
+                if directions is not None:
+                    spectrum = torch.fft.fft2(h.unflatten(-2, (2, 8, 16)), dim=(-3, -2), norm="ortho").flatten(-3,-2)
+                    indices = directions[row][:, None, None, None, :, None]
+                    h = spectrum.gather(-2, indices.expand(*spectrum.shape[:-2], 8, spectrum.size(-1))).flatten(-3,-2)
+            eff = (h @ beam[row,:,None]) * amplitude[row]
+            eff = eff.permute(0,2,3,1,4).flatten(-2)
+            return torch.gather(eff,-1,idx[row].expand(-1,2,eff.shape[2],-1)) * valid[row]
+
+        legacy_streams = None if symbol_time else transmitted_streams(None)
+
+        def scheduled_streams():
+            if whole_slot and symbol_time:
+                for symbol in SLOT_DATA_SYMBOLS:
+                    yield transmitted_streams(symbol)
+                return
+            if not symbol_time:
+                yield legacy_streams
+                return
+            symbols = symbols_for_grants(slot, sample_symbols, self.users, act)
+            if (symbols == symbols[0]).all():
+                yield transmitted_streams(int(symbols[0]))
+                return
+            streams = None
+            for symbol in np.unique(symbols):
+                row = _tensor(np.flatnonzero(symbols == symbol), d)
+                observations = transmitted_streams(int(symbol), row)
+                if streams is None:
+                    streams = observations.new_empty((len(act), *observations.shape[1:]))
+                streams[row] = observations
+            yield streams
+
+        layer_mask = _tensor(np.arange(4)<ranks[act,None],d)[:,None,:]
+        orders = _tensor(np.broadcast_to(modulation_order, (self.users,))[act], d)[:, None, None]
+        desired_estimate = None
+        if native and hasattr(self.channel, "beamspace_dmrs"):
+            from .r19_dmrs import DMRS_NOISE_VARIANCE, dmrs_pilot_symbols
+            from .r19_mu_radio import receive_dmrs
+            observed = receive_dmrs(self, slot, bands, ranks, np.zeros_like(ranks), act, self.serving[act], b,
+                                    directions, center_only=True)
+            pilots = dmrs_pilot_symbols(tuple(self.band_prbs), self.cells, int(slot) % 20, d)
+            own = pilots.unflatten(-2, (self.cells, 4))[sb, :, srx]
+            ls = (observed[:, :, 0] @ own.mH) * DMRS_NOISE_VARIANCE
+            noise = self._dmrs_noise(ls, slot, sb, srx, directions)
+            desired_estimate = (ls + noise * DMRS_NOISE_VARIANCE**.5) * layer_mask.unsqueeze(-2)
+        elif self.dmrs_csi == "rce":
+            external = indices[:, :k]
+            tx_ids = np.take_along_axis(tx, external // 4, axis=1)
+            foreign_ports = 4 * self.serving[tx_ids] + external % 4
+            pilots = transmitted_streams(2) if symbol_time else legacy_streams
+            timing = None
+            if hasattr(self.channel, "timing_offset_s") and self.dmrs_model == "nr_ls":
+                timing = self.channel.timing_offset_s[srx[:,None], _tensor(tx_ids,d)]
+            desired_estimate = self._dmrs_estimate(pilots, slot, sb, srx, foreign_ports, layer_mask,
+                                                   external_timing_s=timing, beam_directions=directions)
+
+        samples = []
+        for sample, streams in enumerate(scheduled_streams()):
+            post = self._post_su(streams, desired_estimate, orders) * layer_mask
+            samples.append(post.float().cpu().numpy())
+            if self.rank_policy == "capacity":
+                continue
+            solo = self._post_su(streams[..., -4:], desired_estimate, orders)
+            loss = (10 * torch.log10(solo.clamp_min(1.e-7) / post.clamp_min(1.e-7))).clamp_min(0)
+            weight = SLOT_DATA_WEIGHTS[sample] if whole_slot and symbol_time else 1.
+            loss = torch.where(layer_mask, loss, 0.) * weight
+            intra = self._intra_su_loss(streams, desired_estimate, solo, orders) * weight
+            if sample == 0:
+                loss_db, intra_db = loss, intra
+            else:
+                loss_db += loss
+                intra_db += intra
+        if self.rank_policy != "capacity":
+            mean_layer_loss = loss_db.sum(-1).cpu().numpy() / ranks[act,None]
+            cells = self.serving[act]
+            old = self._loss_slot[cells,b]
+            memory = np.where(old < 0, 0., .75*np.exp(-(slot-old).clip(0)/40.))
+            self._loss_db[cells,b] = (memory[:,None] * self._loss_db[cells,b]
+                                     + (1.-memory[:,None]) * mean_layer_loss)
+            self._loss_slot[cells,b] = slot
+            self._summed_loss_db += float(loss_db.sum())
+            self._layer_samples += int(ranks[act].sum()) * 2
+            self._shared_samples += int(ranks[act][groups[b] > 1].sum()) * 2
+            multi = _tensor(ranks[act] > 1, d)[:, None, None] & layer_mask
+            self._summed_intralayer_loss_db += float(torch.where(multi, intra_db, 0.).sum())
+            self._multilayer_samples += 2 * int(ranks[act][ranks[act] > 1].sum())
+        if whole_slot:
+            answer[act] = np.stack(samples, axis=-1)  # Slot-constant legacy samples broadcast to all strata.
+        else:
+            answer[act] = samples[0]
+        return answer
+
+    @staticmethod
+    def _intra_su_loss(streams, desired_estimate, solo, orders):
+        """Compare against each single layer at its original transmit power."""
+        own = streams[..., -4:]
+        if desired_estimate is None:
+            mrc = own.abs().square().sum(-2)
+        else:
+            from .r19_mu_irc import data_sinr
+            individual = own.transpose(-1, -2).unsqueeze(-1)
+            estimate = desired_estimate.transpose(-1, -2).unsqueeze(-1)
+            mrc = data_sinr(estimate, individual, individual[..., :0], estimate, orders[..., None]).squeeze(-1)
+        return (10 * torch.log10(mrc.clamp_min(1.e-7) / solo.clamp_min(1.e-7))).clamp_min(0)
+
+    def receive(self, calendar_slot, band_by_ue, rank_override=None, airtime_mask=None):
+        pred,rank = self.estimate(band_by_ue,rank_override)
+        return pred,self.physical(calendar_slot,band_by_ue,rank,airtime_mask),rank

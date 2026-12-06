@@ -1,0 +1,110 @@
+"""Evaluate measured PUSCH curves on the same device as link adaptation."""
+
+import numpy as np
+import torch
+
+from .pusch_bler_table import measured_grant_mask, measured_grant_profiles, tbler_from_cbler
+
+
+class MeasuredGrantLookup:
+    """Index exact (MCS, K, E) fits once for each supported resource allocation."""
+
+    def __init__(self, min_mcs, candidates, cb_sizes, num_cb, tbs, coded_bits):
+        self.min_mcs = min_mcs
+        self.fit_ids = torch.zeros_like(cb_sizes, dtype=torch.long)
+        # ID zero denotes an uncalibrated grant. Finite dummy parameters keep
+        # the batched lookup on-device without synchronizing to test a mask.
+        midpoints, slopes = [0.], [1.]
+        for i, row in enumerate(measured_grant_profiles(), start=1):
+            mask = measured_grant_mask(row, candidates, cb_sizes, num_cb, tbs, coded_bits)
+            self.fit_ids = torch.where(mask, i, self.fit_ids)
+            midpoints.append(row["midpoint_db"])
+            slopes.append(row["logit_slope_per_db"])
+        self.midpoints = torch.tensor(midpoints, dtype=torch.float64, device=cb_sizes.device)
+        self.slopes = torch.tensor(slopes, dtype=torch.float64, device=cb_sizes.device)
+
+    def apply(self, base, mcs, units, effective, layers):
+        fit = self.fit_ids[units.long(), (mcs - self.min_mcs).long()]
+        db = 10 * torch.log10(effective.double())
+        measured = torch.sigmoid((self.midpoints[fit] - db) * self.slopes[fit])
+        return torch.where((fit != 0) & (layers == 1), measured.to(base.dtype), base)
+
+
+class LowMCSLookup:
+    def __init__(self, cb_sizes, num_cb, coded_bits_per_unit, max_layers=1):
+        from .r19_low_mcs import low_mcs_curve, low_mcs_source_grant
+
+        sizes = cb_sizes[:, :3].detach().cpu().numpy().astype(np.int64)
+        blocks = num_cb[:, :3].detach().cpu().numpy().astype(np.int64)
+        shape = (max_layers, len(sizes), 3, 2)
+        ids = np.zeros(shape, dtype=np.int64)
+        multiplicity = np.zeros(shape, dtype=np.int64)
+        curves = []
+        by_size = {}
+        for layers in range(1, max_layers + 1):
+            step = 2 * layers  # Qm × Nl for QPSK
+            for unit in range(1, len(sizes)):
+                if unit % layers:
+                    continue  # unsupported dimension product for this rank
+                bits = coded_bits_per_unit * unit
+                for mcs in range(3):
+                    n = int(blocks[unit, mcs])
+                    e, longer = divmod(bits // step, n)
+                    for j, count in enumerate((n - longer, longer)):
+                        if count:
+                            length = (e + j) * step
+                            measured = low_mcs_source_grant(mcs, int(sizes[unit, mcs]), length)
+                            key = (mcs, *measured)
+                            if key not in by_size:
+                                by_size[key] = len(curves)
+                                curves.append(low_mcs_curve(*key))
+                            ids[layers - 1, unit, mcs, j] = by_size[key]
+                            multiplicity[layers - 1, unit, mcs, j] = count
+        width = max(len(x) for x, _ in curves)
+        knots = np.full((len(curves), width), np.inf)
+        probabilities = np.zeros_like(knots)
+        for i, (x, y) in enumerate(curves):
+            knots[i, :len(x)] = x
+            probabilities[i, :len(x)] = y
+        self.db_knots = np.unique(knots[np.isfinite(knots)])
+        device = cb_sizes.device
+        self.ids = torch.as_tensor(ids, device=device)
+        self.count = torch.as_tensor(multiplicity, device=device)
+        self.knots = torch.as_tensor(knots, device=device)
+        self.errors = torch.as_tensor(probabilities, device=device)
+        self.last = torch.tensor([len(x) - 1 for x, _ in curves], device=device)
+
+    def tbler(self, mcs, units, linear, layers):
+        indices = (layers.long() - 1, units.long(), mcs.long())
+        curves = self.ids[indices]
+        n = self.count[indices]
+        db = (10 * torch.log10(linear.double())).unsqueeze(-1).expand_as(curves)
+        knots = self.knots[curves]
+        upper = torch.searchsorted(knots, db.unsqueeze(-1).contiguous(), right=True).squeeze(-1)
+        last = self.last[curves]
+        lo = (upper - 1).clamp_min(0).minimum(last)
+        hi = upper.minimum(last)
+        x0, x1 = self.knots[curves, lo], self.knots[curves, hi]
+        y0, y1 = self.errors[curves, lo], self.errors[curves, hi]
+        span = torch.where(hi == lo, 1., x1 - x0)
+        interpolated = ((x1 - db)*y0 + (db - x0)*y1) / span
+        at_edge = torch.where(hi == lo, y0, interpolated)
+        cbler = torch.where(db > self.knots[curves, last], 0.,
+                            torch.where(upper == 0, 1., at_edge))
+        p = torch.where(n > 0, cbler.clamp(0., 1.), 0.)
+        return (-torch.expm1((n * torch.log1p(-p)).sum(-1))).float()
+
+
+def measured_tbler(phy, low, mcs, effective, units, cb_size, ncb, layers=1, *, grants):
+    device = effective.device
+    index, levels, count, rank = torch.broadcast_tensors(
+        torch.as_tensor(mcs, device=device), effective, torch.as_tensor(units, device=device),
+        torch.as_tensor(layers, device=device))
+    # Sionna's bundled curves start at 3. Replace the placeholder evaluations
+    # for indices 0..2 with their measured low-rate TBLER on actual resources.
+    cbler = phy.get_bler(index.clamp_min(3), 1, 1, cb_size, levels)
+    probability = tbler_from_cbler(cbler, ncb)
+    if low is not None:
+        use_low = index < 3
+        probability[use_low] = low.tbler(index[use_low], count[use_low], levels[use_low], rank[use_low])
+    return grants.apply(probability, index, count, levels, rank)

@@ -1,0 +1,189 @@
+{
+  "settings": {
+    "prbs": 13,
+    "rank": 1,
+    "data_re_per_prb": 156,
+    "seed": 782006,
+    "seed_derivation": "SHA256(seed, grant key, SNR, pilot/fit stage)",
+    "blocks_per_fit_point": 160,
+    "iterations": 20,
+    "device": "cpu",
+    "sionna": "2.2.1",
+    "torch": "2.15.0+cpu",
+    "measurement_sha256": "7566a051c42d860df8de83145a75d68d7a11d192bf1bfaa15a9cf6e846295ca4",
+    "procedure": "RV0 APP QAM; Sionna NR single-CB size/graph/rate matching; 20 boxplus-phi BP iterations, independent AWGN per fit point, binomial maximum likelihood logistic CBLER fit"
+  },
+  "curves": [
+    {
+      "mcs": 4,
+      "cb_bits": 1240,
+      "coded_bits": 4056,
+      "bg": "bg2",
+      "observations": [
+        [
+          -2.85,
+          160,
+          160
+        ],
+        [
+          -2.4,
+          160,
+          160
+        ],
+        [
+          -2.1,
+          142,
+          160
+        ],
+        [
+          -1.9,
+          94,
+          160
+        ],
+        [
+          -1.7,
+          47,
+          160
+        ],
+        [
+          -1.5,
+          5,
+          160
+        ],
+        [
+          -1.25,
+          2,
+          160
+        ],
+        [
+          -0.9,
+          0,
+          160
+        ],
+        [
+          -0.45,
+          0,
+          160
+        ]
+      ],
+      "midpoint_db": -1.8397106617143923,
+      "logit_slope_per_db": 8.26824131821725,
+      "tbs_bits": 1224,
+      "qm": 2
+    },
+    {
+      "mcs": 14,
+      "cb_bits": 4376,
+      "coded_bits": 8112,
+      "bg": "bg1",
+      "observations": [
+        [
+          5.9,
+          160,
+          160
+        ],
+        [
+          6.35,
+          160,
+          160
+        ],
+        [
+          6.65,
+          124,
+          160
+        ],
+        [
+          6.85,
+          61,
+          160
+        ],
+        [
+          7.05,
+          14,
+          160
+        ],
+        [
+          7.25,
+          0,
+          160
+        ],
+        [
+          7.5,
+          1,
+          160
+        ],
+        [
+          7.85,
+          0,
+          160
+        ],
+        [
+          8.3,
+          0,
+          160
+        ]
+      ],
+      "midpoint_db": 6.794996095803575,
+      "logit_slope_per_db": 9.74390675920965,
+      "tbs_bits": 4352,
+      "qm": 4
+    },
+    {
+      "mcs": 19,
+      "cb_bits": 6168,
+      "coded_bits": 12168,
+      "bg": "bg1",
+      "observations": [
+        [
+          9.45,
+          160,
+          160
+        ],
+        [
+          9.9,
+          160,
+          160
+        ],
+        [
+          10.2,
+          158,
+          160
+        ],
+        [
+          10.4,
+          117,
+          160
+        ],
+        [
+          10.6,
+          50,
+          160
+        ],
+        [
+          10.8,
+          1,
+          160
+        ],
+        [
+          11.05,
+          0,
+          160
+        ],
+        [
+          11.4,
+          0,
+          160
+        ],
+        [
+          11.85,
+          0,
+          160
+        ]
+      ],
+      "midpoint_db": 10.507498859424336,
+      "logit_slope_per_db": 11.987653018866126,
+      "tbs_bits": 6144,
+      "qm": 6
+    }
+  ]
+}

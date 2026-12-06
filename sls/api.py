@@ -1,0 +1,766 @@
+"""High-level configuration, preset, execution, and CLI API for R19 PUSCH SLS."""
+
+import argparse
+from dataclasses import asdict, dataclass, replace
+import math
+from numbers import Integral, Real
+import os
+from pathlib import Path
+import re
+from typing import Sequence
+
+import numpy as np
+import torch
+
+from sls.config import SimConfig
+from sls.engine import (
+    BANDS,
+    FREQUENCIES,
+    NATIVE_DMRS_RE_MODEL,
+    NETWORK,
+    SLOT_CONSTANT_DATA_TIMING,
+    STRATIFIED_DATA_TIMING,
+    draw_channel,
+    drop_fingerprint,
+    resumable_seed,
+    save_json,
+    simulate,
+    simulation_hash,
+)
+from sls.r19_link import BandLink
+from sls.reporting import (
+    CSI_MODES,
+    case_name,
+    power_signature,
+    save_csi_report,
+    save_single_report,
+    seed_payload_sha256,
+    summarize_single_run,
+)
+
+
+def resolve_device(device: str) -> str:
+    """Normalize device strings ('auto', 'cuda', 'cuda:<idx>', 'cpu')."""
+    if not isinstance(device, str) or not device.strip():
+        raise ValueError("device must be a non-empty string")
+    value = device.strip()
+    if value == "auto":
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    if value == "cuda":
+        return "cuda:0"
+    if value == "cpu" or re.fullmatch(r"cuda:\d+", value):
+        return value
+    raise ValueError(f"Unsupported device {device!r}; expected 'auto', 'cpu', 'cuda', or 'cuda:<index>'")
+
+
+def _require_int(value, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise ValueError(f"{name} must be an integer")
+    return int(value)
+
+
+def _require_float(value, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(float(value)):
+        raise ValueError(f"{name} must be a finite number")
+    return float(value)
+
+
+def _require_bool(value, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean")
+    return value
+
+
+@dataclass(frozen=True)
+class SimulationConfig:
+    """Validated configuration for the 5G NR Rel-19 256R x 4T uplink PUSCH SLS."""
+
+    first_seed: int = 42
+    seeds: int = 1
+    warmup_slots: int = 8000
+    measurement_slots: int = 8000
+    device: str = "auto"
+    channel_model: str = "exact"
+    users_per_sector: int = 10
+    p0_dbm: float = -96.0
+    alpha: float = 0.8
+    max_power_dbm: float = 17.0
+    noise_figure_db: float = 5.0
+    rank_policy: str = "capacity"
+    traffic_modes: tuple[str, ...] = ("full_buffer",)
+    outdoor_only: bool = True
+    outdoor_mixed_speeds: bool = True
+    srs_csi: str = "rce"
+    dmrs_csi: str = "rce"
+    srs_model: str = "pilot_ls"
+    dmrs_model: str = "nr_ls"
+    mu_irc: bool = True
+    mu_prediction: str = "receiver"
+    pf_admission: bool = True
+    rank1_rescue: bool = True
+    min_mcs: int = 0
+    floor_probe_ms: float | None = 400.0
+    trace_slots: int = 2000
+
+    def __post_init__(self):
+        object.__setattr__(self, "first_seed", _require_int(self.first_seed, "first_seed"))
+        object.__setattr__(self, "seeds", _require_int(self.seeds, "seeds"))
+        object.__setattr__(self, "warmup_slots", _require_int(self.warmup_slots, "warmup_slots"))
+        object.__setattr__(self, "measurement_slots", _require_int(self.measurement_slots, "measurement_slots"))
+        object.__setattr__(self, "users_per_sector", _require_int(self.users_per_sector, "users_per_sector"))
+        object.__setattr__(self, "min_mcs", _require_int(self.min_mcs, "min_mcs"))
+        object.__setattr__(self, "trace_slots", _require_int(self.trace_slots, "trace_slots"))
+
+        object.__setattr__(self, "p0_dbm", _require_float(self.p0_dbm, "p0_dbm"))
+        object.__setattr__(self, "alpha", _require_float(self.alpha, "alpha"))
+        object.__setattr__(self, "max_power_dbm", _require_float(self.max_power_dbm, "max_power_dbm"))
+        object.__setattr__(self, "noise_figure_db", _require_float(self.noise_figure_db, "noise_figure_db"))
+        if self.floor_probe_ms is not None:
+            object.__setattr__(self, "floor_probe_ms", _require_float(self.floor_probe_ms, "floor_probe_ms"))
+
+        for flag in ("outdoor_only", "outdoor_mixed_speeds", "mu_irc", "pf_admission", "rank1_rescue"):
+            object.__setattr__(self, flag, _require_bool(getattr(self, flag), flag))
+
+        object.__setattr__(self, "device", resolve_device(self.device))
+
+        if isinstance(self.traffic_modes, str) or not isinstance(self.traffic_modes, Sequence):
+            raise ValueError("traffic_modes must be a sequence such as ('full_buffer',) or ('full_buffer', 'ftp3')")
+        modes = tuple(self.traffic_modes)
+        mode_set = set(modes)
+        if len(modes) != len(mode_set) or mode_set not in ({"full_buffer"}, {"full_buffer", "ftp3"}):
+            raise ValueError("traffic_modes must be ('full_buffer',) or ('full_buffer', 'ftp3')")
+        canonical_modes = ("full_buffer",) if mode_set == {"full_buffer"} else ("full_buffer", "ftp3")
+        object.__setattr__(self, "traffic_modes", canonical_modes)
+
+        if self.seeds < 1:
+            raise ValueError("seeds must be at least 1")
+        if self.first_seed < 0 or self.first_seed + self.seeds > 2**64:
+            raise ValueError("all drop seeds must fit within uint64")
+        if self.warmup_slots < 0 or self.measurement_slots < 1:
+            raise ValueError("warmup_slots must be nonnegative and measurement_slots must be positive")
+        if self.trace_slots < 0:
+            raise ValueError("trace_slots must be nonnegative")
+        if self.trace_slots and (self.trace_slots % 5 or self.warmup_slots % 5):
+            raise ValueError("trace_slots and warmup_slots must span complete DDDSU periods when tracing")
+        if self.floor_probe_ms is not None and self.floor_probe_ms < 0:
+            raise ValueError("floor_probe_ms must be nonnegative")
+
+        if self.channel_model not in ("exact", "four-group"):
+            raise ValueError("channel_model must be 'exact' or 'four-group'")
+        if self.srs_csi not in ("ice", "rce") or self.dmrs_csi not in ("ice", "rce"):
+            raise ValueError("srs_csi and dmrs_csi must each be 'ice' or 'rce'")
+        if self.srs_model not in ("pilot_ls", "fixed_nmse"):
+            raise ValueError("srs_model must be 'pilot_ls' or 'fixed_nmse'")
+        if self.dmrs_model not in ("nr_ls", "legacy_ls"):
+            raise ValueError("dmrs_model must be 'nr_ls' or 'legacy_ls'")
+        if self.mu_prediction not in ("receiver", "single_user"):
+            raise ValueError("mu_prediction must be 'receiver' or 'single_user'")
+        if self.rank_policy not in ("capacity", "goodput", "headroom"):
+            raise ValueError("rank_policy must be 'capacity', 'goodput', or 'headroom'")
+        if self.min_mcs not in (0, 3):
+            raise ValueError("min_mcs must be 0 or 3")
+
+        if self.outdoor_mixed_speeds and not self.outdoor_only:
+            raise ValueError("outdoor_mixed_speeds requires outdoor_only=True")
+        if self.rank1_rescue and not self.pf_admission:
+            raise ValueError("rank1_rescue requires pf_admission=True")
+        if self.srs_model == "pilot_ls" and self.channel_model != "exact":
+            raise ValueError("srs_model='pilot_ls' requires channel_model='exact'")
+        if self.mu_irc and (
+            self.channel_model != "exact"
+            or self.dmrs_model != "nr_ls"
+            or self.rank_policy != "capacity"
+            or not self.pf_admission
+            or not self.rank1_rescue
+        ):
+            raise ValueError(
+                "mu_irc=True requires channel_model='exact', dmrs_model='nr_ls', "
+                "rank_policy='capacity', pf_admission=True, and rank1_rescue=True"
+            )
+        if self.mu_prediction == "receiver" and not (self.mu_irc and self.srs_model == "pilot_ls"):
+            raise ValueError("mu_prediction='receiver' requires mu_irc=True and srs_model='pilot_ls'")
+
+        self.network_config()
+
+    @property
+    def only_full(self) -> bool:
+        return self.traffic_modes == ("full_buffer",)
+
+    @property
+    def seed_range(self) -> range:
+        return range(self.first_seed, self.first_seed + self.seeds)
+
+    @property
+    def probe_slots(self) -> int | None:
+        if self.floor_probe_ms is None:
+            return None
+        return int(np.ceil(self.floor_probe_ms / (1000.0 * NETWORK.slot_seconds)))
+
+    def network_config(self) -> SimConfig:
+        return replace(
+            NETWORK,
+            users_per_sector=self.users_per_sector,
+            p0_dbm=self.p0_dbm,
+            alpha=self.alpha,
+            max_power_dbm=self.max_power_dbm,
+            noise_figure_db=self.noise_figure_db,
+            min_mcs=self.min_mcs,
+        )
+
+
+PRESETS: dict[str, SimulationConfig] = {
+    "smoke": SimulationConfig(
+        first_seed=42,
+        seeds=1,
+        users_per_sector=2,
+        warmup_slots=10,
+        measurement_slots=20,
+        trace_slots=0,
+        floor_probe_ms=None,
+        traffic_modes=("full_buffer",),
+        outdoor_only=True,
+        outdoor_mixed_speeds=True,
+        p0_dbm=-96.0,
+        alpha=0.8,
+        mu_irc=True,
+        mu_prediction="receiver",
+        srs_model="pilot_ls",
+        dmrs_model="nr_ls",
+        pf_admission=True,
+        rank1_rescue=True,
+        min_mcs=0,
+    ),
+    "quick": SimulationConfig(
+        first_seed=42,
+        seeds=2,
+        users_per_sector=4,
+        warmup_slots=200,
+        measurement_slots=400,
+        trace_slots=200,
+        floor_probe_ms=400.0,
+        traffic_modes=("full_buffer",),
+        outdoor_only=True,
+        outdoor_mixed_speeds=True,
+        p0_dbm=-96.0,
+        alpha=0.8,
+        mu_irc=True,
+        mu_prediction="receiver",
+        srs_model="pilot_ls",
+        dmrs_model="nr_ls",
+        pf_admission=True,
+        rank1_rescue=True,
+        min_mcs=0,
+    ),
+    "outdoor_4mode": SimulationConfig(
+        first_seed=42,
+        seeds=10,
+        users_per_sector=10,
+        p0_dbm=-96.0,
+        alpha=0.8,
+        max_power_dbm=17.0,
+        noise_figure_db=5.0,
+        warmup_slots=8000,
+        measurement_slots=8000,
+        trace_slots=2000,
+        pf_admission=True,
+        rank1_rescue=True,
+        floor_probe_ms=400.0,
+        mu_irc=True,
+        mu_prediction="receiver",
+        srs_model="pilot_ls",
+        dmrs_model="nr_ls",
+        outdoor_only=True,
+        outdoor_mixed_speeds=True,
+        traffic_modes=("full_buffer",),
+        min_mcs=0,
+    ),
+    "mixed_210ue": SimulationConfig(
+        first_seed=42,
+        seeds=10,
+        users_per_sector=10,
+        outdoor_only=False,
+        outdoor_mixed_speeds=False,
+        traffic_modes=("full_buffer", "ftp3"),
+        warmup_slots=800,
+        measurement_slots=5000,
+        trace_slots=0,
+        floor_probe_ms=None,
+        p0_dbm=-102.0,
+        alpha=0.9,
+        max_power_dbm=17.0,
+        noise_figure_db=5.0,
+        rank_policy="headroom",
+        srs_model="fixed_nmse",
+        dmrs_model="nr_ls",
+        srs_csi="rce",
+        dmrs_csi="ice",
+        mu_irc=False,
+        mu_prediction="single_user",
+        pf_admission=False,
+        rank1_rescue=False,
+        min_mcs=0,
+    ),
+}
+
+
+def preset_config(name: str, **overrides) -> SimulationConfig:
+    """Return a built-in preset SimulationConfig with optional field overrides."""
+    if name not in PRESETS:
+        raise ValueError(f"Unknown preset {name!r}; available presets: {', '.join(PRESETS)}")
+    updates = dict(overrides)
+    if "only_full" in updates:
+        only_full = _require_bool(updates.pop("only_full"), "only_full")
+        if "traffic_modes" in updates:
+            raise ValueError("Specify either only_full or traffic_modes, not both")
+        updates["traffic_modes"] = ("full_buffer",) if only_full else ("full_buffer", "ftp3")
+    return replace(PRESETS[name], **updates)
+
+
+def _seed_signature_prefix(config: SimulationConfig, model_hash: str) -> list:
+    prefix = [
+        model_hash,
+        config.warmup_slots,
+        config.measurement_slots,
+        config.device,
+        config.channel_model,
+        config.users_per_sector,
+        config.p0_dbm,
+        config.alpha,
+        config.rank_policy,
+        config.only_full,
+    ]
+    if config.probe_slots is not None or config.trace_slots:
+        prefix.extend([config.probe_slots, config.trace_slots])
+    for enabled, flag in (
+        (config.pf_admission, "pf-admission"),
+        (config.min_mcs == 0, "mcs0-28"),
+        (config.outdoor_only, "outdoor-only"),
+        (config.outdoor_mixed_speeds, "outdoor-mixed-speeds"),
+    ):
+        if enabled:
+            prefix.append(flag)
+    prefix.append(config.dmrs_model)
+    for enabled, flag in (
+        (config.rank1_rescue, "rank1-rescue"),
+        (config.mu_irc, "mu-irc"),
+        (config.srs_model == "pilot_ls", "srs-pilot-ls"),
+        (config.mu_prediction == "receiver", "matched-mu"),
+    ):
+        if enabled:
+            prefix.append(flag)
+    prefix.append(power_signature(config.max_power_dbm, config.noise_figure_db))
+    return prefix
+
+
+def _configuration_record(
+    config: SimulationConfig,
+    srs_csi: str,
+    dmrs_csi: str,
+    model_hash: str,
+    base_signature: list,
+) -> dict:
+    net_cfg = config.network_config()
+    network = asdict(net_cfg)
+    for key in ("phase", "drops", "ul_slots", "speed_kmh", "traffic", "seed"):
+        network.pop(key)
+    record = dict(
+        network=network,
+        cases=list(config.traffic_modes),
+        floor_probe_slots=config.probe_slots,
+        feedback_trace_slots=config.trace_slots,
+        pf_admission=config.pf_admission,
+        min_mcs=config.min_mcs,
+        rank_policy=config.rank_policy,
+        seed_first=config.first_seed,
+        seeds=config.seeds,
+        warmup_slots=config.warmup_slots,
+        measurement_slots=config.measurement_slots,
+        association="strongest long-term reference power",
+        uplink_timing="serving-site first arrival; relative geometric delay at other sites",
+        dmrs_gain_mapping="mismatched APP bit metrics to modulation-matched AWGN",
+        srs_period_ms=80,
+        full_sweep_ms=400,
+        csi_release_delay_slots=6 if config.srs_model == "pilot_ls" else 1,
+        max_grant_prbs=65,
+        system_bandwidth_mhz=100,
+        ue_channel_bandwidth_mhz=25,
+        bs_height_m=25,
+        isd_m=500,
+        indoor_fraction=0.0 if config.outdoor_only else 0.8,
+        high_loss_fraction_of_indoor=None if config.outdoor_only else 0.2,
+        ue_environment="outdoor" if config.outdoor_only else "mixed",
+        o2i_penetration="disabled" if config.outdoor_only else "mixed low/high loss",
+        outdoor_mixed_speeds=config.outdoor_mixed_speeds,
+        indoor_kmh=None if config.outdoor_mixed_speeds else 3,
+        outdoor_kmh=None if config.outdoor_mixed_speeds else 30,
+        bs_panel=[16, 8, 2],
+        ue_ports=4,
+        ranks=[1, 2, 3, 4],
+        tx_power=f"open-loop PUSCH capped at {config.max_power_dbm:g} dBm",
+        receiver="MMSE-IRC",
+        band_prbs=list(BANDS),
+        frequency_sample_weights=list(FREQUENCIES),
+        device=config.device,
+        channel_model=config.channel_model,
+        simulation_sha256=model_hash,
+        torch=str(torch.__version__),
+        seed_signature_prefix=base_signature,
+        srs_csi=srs_csi,
+        dmrs_csi=dmrs_csi,
+        srs_model=config.srs_model,
+        srs_nmse_db=-15 if srs_csi == "rce" and config.srs_model == "fixed_nmse" else None,
+        dmrs_model=config.dmrs_model,
+        rank1_rescue=config.rank1_rescue,
+        dmrs_pilot_re=6,
+        dmrs_pilot_boost_db=float(10 * np.log10(2)) if config.dmrs_model == "nr_ls" else 0.0,
+        dmrs_cdm_groups_without_data=2,
+        dmrs_interference_covariance="known",
+        dmrs_rce_rx_beamspace_dim=16,
+        dmrs_data_timing=(
+            STRATIFIED_DATA_TIMING if config.dmrs_model == "nr_ls" else SLOT_CONSTANT_DATA_TIMING
+        ),
+        dmrs_rce_model=(
+            "SRS-selected DFT ports, local PRB type-1 LS, PCI=sector, type A l=2, n_SCID=0, common CRB0"
+            if config.dmrs_model == "nr_ls"
+            else "SRS-selected DFT ports, Gaussian intercell pilot projections"
+        ),
+    )
+    if config.outdoor_mixed_speeds:
+        record["outdoor_speed_fractions"] = {"3": 0.8, "30": 0.2}
+    if config.mu_irc:
+        del record["dmrs_rce_rx_beamspace_dim"]
+        record.update(
+            mu_irc=True,
+            mu_prediction=config.mu_prediction,
+            ruu_estimator="dmrs_residual",
+            dmrs_interference_covariance="dmrs_residual",
+            rx_beamspace_dim=16,
+            dmrs_local_prbs=3,
+            dmrs_rce_model="adaptive central-PRB and three-PRB LS, estimated complex decision gain",
+            pilot_symbol=2,
+            dmrs_re_model=NATIVE_DMRS_RE_MODEL,
+            dmrs_data_timing=STRATIFIED_DATA_TIMING,
+            olla_contexts=(
+                ["solo1", "solo2", "solo3", "solo4", "mu1", "mu2"]
+                if config.mu_prediction == "receiver"
+                else ["per_ue"]
+            ),
+        )
+        if config.mu_prediction == "receiver":
+            record.update(
+                srs_forecast="two observed CFR snapshots, per-UE Doppler correlation",
+                harq_pair_score="incremental expected bits after conditional Chase combining",
+            )
+    if config.srs_model == "pilot_ls":
+        from sls.r19_srs_pilots import srs_hop_resources
+
+        origins, widths = srs_hop_resources(BANDS)
+        record.update(
+            srs_first_slot=3,
+            srs_symbol=13,
+            srs_comb=2,
+            srs_ports=4,
+            srs_bandwidth_prbs=list(widths),
+            srs_start_prbs=list(origins),
+            srs_estimator="full_hop_delay_ls",
+            srs_scheduling="three-sector reuse phases plus local comb overflow",
+            srs_power=f"P0 and alpha shared with PUSCH, actual SRS width, total {config.max_power_dbm:g} dBm cap",
+            srs_noise_estimation="full-hop delay LS, empirical Bayes angular SNR mixture and posterior variance",
+            srs_sequence="PCI mod 30, base cyclic shift 0, sequence hopping disabled",
+            srs_timing="last UL symbol of synchronized special slot; no PUSCH in that slot",
+        )
+    return record
+
+
+def _execute_modes(
+    config: SimulationConfig,
+    modes: Sequence[tuple[str, str]],
+    output_dir: Path | None,
+    *,
+    is_sweep: bool,
+    resume: bool,
+    verbose: bool,
+):
+    torch.set_num_threads(min(3, os.cpu_count() or 1))
+    net_cfg = config.network_config()
+    model_hash = simulation_hash(
+        config.pf_admission, config.mu_irc, config.srs_model, config.mu_prediction, config.min_mcs
+    )
+    base_signature = _seed_signature_prefix(config, model_hash)
+    link = BandLink(band_prbs=BANDS, min_mcs=config.min_mcs, target=net_cfg.bler_target)
+
+    mode_dirs = {}
+    mode_configs = {}
+    for srs, dmrs in modes:
+        cfg_dict = _configuration_record(config, srs, dmrs, model_hash, base_signature)
+        mode_configs[srs, dmrs] = cfg_dict
+        if output_dir is not None:
+            mdir = output_dir / case_name(srs, dmrs) if is_sweep else output_dir
+            (mdir / "seeds").mkdir(parents=True, exist_ok=True)
+            save_json(mdir / "configuration.json", cfg_dict)
+            mode_dirs[srs, dmrs] = mdir
+
+    records = {mode: [] for mode in modes}
+    for seed in config.seed_range:
+        signatures = {(srs, dmrs): base_signature + [f"srs-{srs}", f"dmrs-{dmrs}"] for srs, dmrs in modes}
+        cached = {}
+        if output_dir is not None and resume:
+            for srs, dmrs in modes:
+                seed_path = mode_dirs[srs, dmrs] / "seeds" / f"seed_{seed}.json"
+                cached[srs, dmrs] = resumable_seed(
+                    seed_path,
+                    seed,
+                    signatures[srs, dmrs],
+                    srs,
+                    dmrs,
+                    config.srs_model,
+                    only_full=config.only_full,
+                    num_users=net_cfg.num_users,
+                )
+        cached_drops = {row["drop_fingerprint_sha256"] for row in cached.values() if row is not None}
+        channel = None
+        if len(cached_drops) != 1 or len(cached) != len(modes) or any(row is None for row in cached.values()):
+            channel = draw_channel(
+                seed,
+                config.device,
+                config.channel_model,
+                net_cfg,
+                config.outdoor_only,
+                config.outdoor_mixed_speeds,
+            )
+            fingerprint = drop_fingerprint(channel)
+        else:
+            fingerprint = next(iter(cached_drops))
+
+        for srs, dmrs in modes:
+            row = cached.get((srs, dmrs))
+            reused = row is not None and row["drop_fingerprint_sha256"] == fingerprint
+            if not reused:
+                row = simulate(
+                    seed,
+                    config.warmup_slots,
+                    config.measurement_slots,
+                    config.device,
+                    link,
+                    config.channel_model,
+                    net_cfg,
+                    config.rank_policy,
+                    config.only_full,
+                    config.probe_slots,
+                    config.trace_slots,
+                    config.pf_admission,
+                    config.outdoor_only,
+                    config.outdoor_mixed_speeds,
+                    srs,
+                    dmrs,
+                    channel,
+                    config.dmrs_model,
+                    config.rank1_rescue,
+                    config.mu_irc,
+                    config.srs_model,
+                    config.mu_prediction,
+                )
+                row.update(signature=signatures[srs, dmrs], drop_fingerprint_sha256=fingerprint)
+                row["payload_sha256"] = seed_payload_sha256(row)
+                if output_dir is not None:
+                    save_json(mode_dirs[srs, dmrs] / "seeds" / f"seed_{seed}.json", row)
+            if verbose:
+                tag = "cached" if reused else f"{row['runtime_seconds']:.1f} s"
+                print(f"seed {seed} SRS {srs} DMRS {dmrs} complete ({tag})", flush=True)
+            records[srs, dmrs].append(row)
+    return mode_dirs, mode_configs, records
+
+
+def run_simulation(
+    config: SimulationConfig,
+    output_dir: str | Path | None = None,
+    *,
+    resume: bool = True,
+    generate_report: bool = True,
+    verbose: bool = True,
+) -> dict:
+    """Run a single (srs_csi, dmrs_csi) configuration with optional atomic caching and reporting."""
+    out = Path(output_dir) if output_dir is not None else None
+    mode = (config.srs_csi, config.dmrs_csi)
+    _, configs, records = _execute_modes(
+        config, [mode], out, is_sweep=False, resume=resume, verbose=verbose
+    )
+    rows = records[mode]
+    cfg_dict = configs[mode]
+    if out is not None and generate_report:
+        summary = save_single_report(out, rows)
+    else:
+        summary = summarize_single_run(rows, config=cfg_dict)
+    result = {"configuration": cfg_dict, "records": rows, "summary": summary}
+    if out is not None:
+        result["output_dir"] = str(out)
+    return result
+
+
+def run_csi_sweep(
+    config: SimulationConfig,
+    output_dir: str | Path,
+    *,
+    resume: bool = True,
+    generate_report: bool = True,
+    verbose: bool = True,
+) -> dict:
+    """Run all four paired (SRS ICE/RCE x DMRS ICE/RCE) modes on identical channel drops."""
+    out = Path(output_dir)
+    mode_dirs, configs, records = _execute_modes(
+        config, CSI_MODES, out, is_sweep=True, resume=resume, verbose=verbose
+    )
+    if generate_report:
+        for mode, mdir in mode_dirs.items():
+            save_single_report(mdir, records[mode])
+        summary = save_csi_report(out)
+    else:
+        summary = {
+            case_name(*mode): summarize_single_run(records[mode], config=configs[mode])
+            for mode in CSI_MODES
+        }
+    return {
+        "output_dir": str(out),
+        "modes": {case_name(*mode): str(mdir) for mode, mdir in mode_dirs.items()},
+        "records": {case_name(*mode): records[mode] for mode in CSI_MODES},
+        "summary": summary,
+    }
+
+
+def _default_output_dir(preset_name: str | None, config: SimulationConfig, csi_sweep: bool) -> Path:
+    stem = preset_name or (
+        f"r19_{'outdoor' if config.outdoor_only else 'mixed'}_{config.users_per_sector}ue_s{config.seeds}"
+    )
+    if csi_sweep:
+        stem += "_csi_sweep"
+    else:
+        stem += f"_{case_name(config.srs_csi, config.dmrs_csi)}"
+    return Path("results") / stem
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="run_pusch_sls.py",
+        description="5G NR Rel-19 6.7 GHz UMa 256R x 4T Uplink PUSCH System-Level Simulator",
+    )
+    parser.add_argument("--preset", choices=tuple(PRESETS), default=None, help="Named configuration preset")
+    parser.add_argument("--list-presets", action="store_true", help="Print built-in presets and exit")
+    parser.add_argument("--csi-sweep", action="store_true", help="Run all 4 paired SRS x DMRS CSI modes")
+    parser.add_argument("--srs-csi", choices=("ice", "rce"), default=None)
+    parser.add_argument("--dmrs-csi", choices=("ice", "rce"), default=None)
+    parser.add_argument("--srs-model", choices=("pilot_ls", "fixed_nmse"), default=None)
+    parser.add_argument("--dmrs-model", choices=("nr_ls", "legacy_ls"), default=None)
+    parser.add_argument("--mu-irc", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--mu-prediction", choices=("receiver", "single_user"), default=None)
+    parser.add_argument("--rank-policy", choices=("capacity", "goodput", "headroom"), default=None)
+    parser.add_argument("--channel-model", choices=("exact", "four-group"), default=None)
+    parser.add_argument("--pf-admission", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--rank1-rescue", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--outdoor-only", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--outdoor-mixed-speeds", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--only-full", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--min-mcs", type=int, choices=(0, 3), default=None)
+    parser.add_argument("--floor-probe-ms", type=float, default=None)
+    parser.add_argument("--no-floor-probe", action="store_true", help="Disable floor-probe interval gating")
+    parser.add_argument("--trace-slots", type=int, default=None)
+    parser.add_argument("--users-per-sector", type=int, default=None)
+    parser.add_argument("--first-seed", type=int, default=None)
+    parser.add_argument("--seeds", type=int, default=None)
+    parser.add_argument("--warmup-slots", type=int, default=None)
+    parser.add_argument("--measure-slots", type=int, default=None)
+    parser.add_argument("--p0-dbm", type=float, default=None)
+    parser.add_argument("--alpha", type=float, default=None)
+    parser.add_argument("--max-power-dbm", type=float, default=None)
+    parser.add_argument("--noise-figure-db", type=float, default=None)
+    parser.add_argument("--device", default=None, help="Compute device: auto, cpu, cuda, cuda:<idx>")
+    parser.add_argument("--output", type=Path, default=None, help="Output directory for seeds and reports")
+    parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--report-only", action="store_true", help="Regenerate report from --output without simulating")
+    return parser
+
+
+def _print_presets() -> None:
+    print("Built-in presets:")
+    for name, cfg in PRESETS.items():
+        env = "outdoor-mixed-3/30" if cfg.outdoor_mixed_speeds else ("outdoor" if cfg.outdoor_only else "80%-indoor/20%-outdoor")
+        print(
+            f"  {name:<14} seeds={cfg.seeds} ({cfg.first_seed}..{cfg.first_seed + cfg.seeds - 1}) "
+            f"ue/sec={cfg.users_per_sector:<2} warm={cfg.warmup_slots:<4} meas={cfg.measurement_slots:<4} "
+            f"mu_irc={str(cfg.mu_irc):<5} srs={cfg.srs_model:<10} env={env} traffic={'+'.join(cfg.traffic_modes)}"
+        )
+
+
+def cli_main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.list_presets:
+        _print_presets()
+        return 0
+    if args.report_only:
+        if args.output is None:
+            parser.error("--report-only requires --output")
+        out = Path(args.output)
+        is_sweep = args.csi_sweep or all((out / case_name(*m)).is_dir() for m in CSI_MODES)
+        if is_sweep:
+            save_csi_report(out)
+        else:
+            save_single_report(out)
+        return 0
+
+    base = PRESETS[args.preset] if args.preset else SimulationConfig()
+    overrides = {}
+    mapping = {
+        "first_seed": args.first_seed,
+        "seeds": args.seeds,
+        "warmup_slots": args.warmup_slots,
+        "measurement_slots": args.measure_slots,
+        "device": args.device,
+        "channel_model": args.channel_model,
+        "users_per_sector": args.users_per_sector,
+        "p0_dbm": args.p0_dbm,
+        "alpha": args.alpha,
+        "max_power_dbm": args.max_power_dbm,
+        "noise_figure_db": args.noise_figure_db,
+        "rank_policy": args.rank_policy,
+        "outdoor_only": args.outdoor_only,
+        "outdoor_mixed_speeds": args.outdoor_mixed_speeds,
+        "srs_csi": args.srs_csi,
+        "dmrs_csi": args.dmrs_csi,
+        "srs_model": args.srs_model,
+        "dmrs_model": args.dmrs_model,
+        "mu_irc": args.mu_irc,
+        "mu_prediction": args.mu_prediction,
+        "pf_admission": args.pf_admission,
+        "rank1_rescue": args.rank1_rescue,
+        "min_mcs": args.min_mcs,
+        "trace_slots": args.trace_slots,
+    }
+    for key, val in mapping.items():
+        if val is not None:
+            overrides[key] = val
+    if args.no_floor_probe and args.floor_probe_ms is not None:
+        parser.error("cannot pass both --floor-probe-ms and --no-floor-probe")
+    if args.no_floor_probe:
+        overrides["floor_probe_ms"] = None
+    elif args.floor_probe_ms is not None:
+        overrides["floor_probe_ms"] = args.floor_probe_ms
+    if args.only_full is not None:
+        overrides["traffic_modes"] = ("full_buffer",) if args.only_full else ("full_buffer", "ftp3")
+    if args.mu_irc is False and args.mu_prediction is None:
+        overrides["mu_prediction"] = "single_user"
+    if args.srs_model == "fixed_nmse" and args.mu_prediction is None:
+        overrides["mu_prediction"] = "single_user"
+    if args.outdoor_only is False and args.outdoor_mixed_speeds is None:
+        overrides["outdoor_mixed_speeds"] = False
+
+    try:
+        config = replace(base, **overrides)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    out = args.output or _default_output_dir(args.preset, config, args.csi_sweep)
+    if args.csi_sweep:
+        run_csi_sweep(config, out, resume=args.resume, generate_report=True)
+    else:
+        run_simulation(config, out, resume=args.resume, generate_report=True)
+    return 0
