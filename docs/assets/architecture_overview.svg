@@ -1,0 +1,214 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="System Architecture and Causal TDD DDDSU Pipeline">
+  <defs>
+    <linearGradient id="hdr-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#1E293B" />
+    </linearGradient>
+    <clipPath id="outer-clip">
+      <rect x="1" y="1" width="1198" height="538" rx="16" ry="16" />
+    </clipPath>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569" />
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#7C3AED" />
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0D9488" />
+    </marker>
+  </defs>
+
+  <g clip-path="url(#outer-clip)">
+    <!-- Clean light-card canvas readable on both GitHub light & dark themes -->
+    <rect x="0" y="0" width="1200" height="540" fill="#F8FAFC" />
+
+    <!-- Top Header Band -->
+    <rect x="0" y="0" width="1200" height="54" fill="url(#hdr-grad)" />
+    <text x="28" y="34" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="18.5" font-weight="700" fill="#F8FAFC">System Architecture &amp; Causal TDD (DDDSU) Pipeline</text>
+    <text x="1172" y="33" text-anchor="end" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#94A3B8">3GPP Rel-19  ·  6.7 GHz UMa  ·  256R × 4T  ·  100 MHz / 273 PRB</text>
+
+    <!-- ================= LEFT SECTION: 5 ARCHITECTURE TIERS ================= -->
+    <!-- Tier 5: Indigo -->
+    <g>
+      <rect x="28" y="72" width="742" height="72" rx="10" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1.3" />
+      <rect x="28" y="72" width="7" height="72" rx="3" fill="#4F46E5" />
+      <text x="48" y="95" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#312E81">Tier 5 · CLI, Python API &amp; Reporting</text>
+      <text x="756" y="94" text-anchor="end" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="11" fill="#4F46E5">Entrypoints · Presets · ECDF &amp; Bootstrap CI</text>
+      <g font-family="'Cascadia Code', 'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="600" fill="#3730A3">
+        <rect x="48" y="108" width="136" height="24" rx="6" fill="#FFFFFF" stroke="#A5B4FC" stroke-width="1" />
+        <text x="116" y="124" text-anchor="middle">run_pusch_sls.py</text>
+
+        <rect x="194" y="108" width="102" height="24" rx="6" fill="#FFFFFF" stroke="#A5B4FC" stroke-width="1" />
+        <text x="245" y="124" text-anchor="middle">sls/api.py</text>
+
+        <rect x="306" y="108" width="118" height="24" rx="6" fill="#FFFFFF" stroke="#A5B4FC" stroke-width="1" />
+        <text x="365" y="124" text-anchor="middle">sls/engine.py</text>
+
+        <rect x="434" y="108" width="138" height="24" rx="6" fill="#FFFFFF" stroke="#A5B4FC" stroke-width="1" />
+        <text x="503" y="124" text-anchor="middle">sls/reporting.py</text>
+
+        <rect x="582" y="108" width="174" height="24" rx="6" fill="#E0E7FF" stroke="#A5B4FC" stroke-width="1" />
+        <text x="669" y="124" text-anchor="middle" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif">Atomic JSON &amp; Resume</text>
+      </g>
+    </g>
+
+    <!-- Connector Tier 5 -> Tier 4 -->
+    <line x1="399" y1="144" x2="399" y2="162" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow-slate)" />
+
+    <!-- Tier 4: Teal -->
+    <g>
+      <rect x="28" y="165" width="742" height="72" rx="10" fill="#F0FDFA" stroke="#99F6E4" stroke-width="1.3" />
+      <rect x="28" y="165" width="7" height="72" rx="3" fill="#0D9488" />
+      <text x="48" y="188" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#134E4A">Tier 4 · Causal State, Prediction &amp; MAC Loop</text>
+      <text x="756" y="187" text-anchor="end" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="11" fill="#0F766E">Zero-Leakage Grants · Solo/Pair PF</text>
+      <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#115E59">
+        <rect x="48" y="201" width="176" height="24" rx="6" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1" />
+        <text x="136" y="217" text-anchor="middle">CausalMuCovariance (256D)</text>
+
+        <rect x="232" y="201" width="164" height="24" rx="6" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1" />
+        <text x="314" y="217" text-anchor="middle">MatchedPrediction (J0²)</text>
+
+        <rect x="404" y="201" width="108" height="24" rx="6" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1" />
+        <text x="458" y="217" text-anchor="middle">PairScheduler</text>
+
+        <rect x="520" y="201" width="106" height="24" rx="6" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1" />
+        <text x="573" y="217" text-anchor="middle">6-Context OLLA</text>
+
+        <rect x="634" y="201" width="122" height="24" rx="6" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1" />
+        <text x="695" y="217" text-anchor="middle">4-Proc Chase HARQ</text>
+      </g>
+    </g>
+
+    <!-- Bidirectional Connector Tier 4 <-> Tier 3 -->
+    <line x1="365" y1="237" x2="365" y2="255" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow-slate)" />
+    <text x="357" y="250" text-anchor="end" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="9.5" fill="#64748B">Grants &amp; MCS</text>
+    <line x1="433" y1="258" x2="433" y2="240" stroke="#0D9488" stroke-width="1.6" marker-end="url(#arrow-teal)" />
+    <text x="441" y="250" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="9.5" fill="#0F766E">Post-PUSCH Ruu &amp; ACK</text>
+
+    <!-- Tier 3: Blue -->
+    <g>
+      <rect x="28" y="258" width="742" height="72" rx="10" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1.3" />
+      <rect x="28" y="258" width="7" height="72" rx="3" fill="#2563EB" />
+      <text x="48" y="281" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#1E3A8A">Tier 3 · Pilot Estimation, MU-IRC &amp; Link Abstraction</text>
+      <text x="756" y="280" text-anchor="end" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="11" fill="#1D4ED8">Beamspace Detection · BICM Decoding</text>
+      <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#1E40AF">
+        <rect x="48" y="294" width="154" height="24" rx="6" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1" />
+        <text x="125" y="309.5" text-anchor="middle">Physical SRS (128-Beam EB)</text>
+
+        <rect x="210" y="294" width="198" height="24" rx="6" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1" />
+        <text x="309" y="309.5" text-anchor="middle">16D Joint MMSE-IRC + 24-DoF Ruu</text>
+
+        <rect x="416" y="294" width="146" height="24" rx="6" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1" />
+        <text x="489" y="309.5" text-anchor="middle">Mismatched APP Soft-QAM</text>
+
+        <rect x="570" y="294" width="186" height="24" rx="6" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1" />
+        <text x="663" y="309.5" text-anchor="middle">3-Stratum EESM + MCS 0–28 LUT</text>
+      </g>
+    </g>
+
+    <!-- Connector Tier 2 -> Tier 3 -->
+    <line x1="399" y1="351" x2="399" y2="333" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow-slate)" />
+    <text x="409" y="346" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="9.5" fill="#64748B">Ray-Level CFR &amp; Pilot REs</text>
+
+    <!-- Tier 2: Amber -->
+    <g>
+      <rect x="28" y="351" width="742" height="72" rx="10" fill="#FFFBEB" stroke="#FDE68A" stroke-width="1.3" />
+      <rect x="28" y="351" width="7" height="72" rx="3" fill="#D97706" />
+      <text x="48" y="374" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#78350F">Tier 2 · Exact Ray-Level Channel &amp; 3GPP Pilots</text>
+      <text x="756" y="373" text-anchor="end" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="11" fill="#B45309">Sionna TR 38.901 · 7-Site / 21-Sector</text>
+      <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#92400E">
+        <rect x="48" y="387" width="286" height="24" rx="6" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1" />
+        <text x="191" y="402.5" text-anchor="middle">R19ExactChannel (6.7 GHz UMa 256R × 4T)</text>
+
+        <rect x="344" y="387" width="198" height="24" rx="6" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1" />
+        <text x="443" y="402.5" text-anchor="middle">TS 38.211 Type-1 DMRS (Gold/OCC)</text>
+
+        <rect x="552" y="387" width="204" height="24" rx="6" fill="#FFFFFF" stroke="#FCD34D" stroke-width="1" />
+        <text x="654" y="402.5" text-anchor="middle">Comb-2 5-Hop ZC SRS (3-PRB Overlap)</text>
+      </g>
+    </g>
+
+    <!-- Zero-feedback Audit Tap Tier 3/2 -> Tier 1 -->
+    <line x1="399" y1="423" x2="399" y2="441" stroke="#7C3AED" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-purple)" />
+    <text x="409" y="436" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="9.5" fill="#7C3AED">Read-Only Side Tap (Zero Control Feedback)</text>
+
+    <!-- Tier 1: Purple -->
+    <g>
+      <rect x="28" y="444" width="742" height="72" rx="10" fill="#FAF5FF" stroke="#DDD6FE" stroke-width="1.3" />
+      <rect x="28" y="444" width="7" height="72" rx="3" fill="#7C3AED" />
+      <text x="48" y="467" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#4C1D95">Tier 1 · Zero-Feedback Physics Audits</text>
+      <text x="756" y="466" text-anchor="end" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="11" fill="#6D28D9">Sampled Every 80 ms on Matched MU Grants</text>
+      <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#5B21B6">
+        <rect x="48" y="480" width="346" height="24" rx="6" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1" />
+        <text x="221" y="496" text-anchor="middle">Receiver Ladder: 256R ≥ 16D Oracle ≥ ICE Ruu ≥ RCE Ruu</text>
+
+        <rect x="404" y="480" width="352" height="24" rx="6" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1" />
+        <text x="580" y="496" text-anchor="middle">Capacity Oracle: Rx Rate ≤ Fixed Precoder ≤ Optimal Log-Det</text>
+      </g>
+    </g>
+
+    <!-- ================= RIGHT SECTION: CAUSAL SLOT TIMELINE ================= -->
+    <g>
+      <rect x="796" y="72" width="376" height="444" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.4" />
+      <path d="M 796 84 A 12 12 0 0 1 808 72 L 1160 72 A 12 12 0 0 1 1172 84 L 1172 108 L 796 108 Z" fill="#F1F5F9" />
+      <line x1="796" y1="108" x2="1172" y2="108" stroke="#E2E8F0" stroke-width="1" />
+      <text x="812" y="95" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0F172A">Causal Slot Timeline (DDDSU)</text>
+      <rect x="1062" y="81" width="96" height="20" rx="10" fill="#E2E8F0" />
+      <text x="1110" y="94.5" text-anchor="middle" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#334155">30 kHz · 0.5 ms</text>
+
+      <!-- Step 1: S-Slot SRS -->
+      <rect x="812" y="122" width="332" height="62" rx="8" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.2" />
+      <rect x="822" y="135" width="30" height="36" rx="6" fill="#D97706" />
+      <text x="837" y="157" text-anchor="middle" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">S3</text>
+      <text x="862" y="144" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#78350F">S-Slot Sounding (slot % 5 == 3, sym 13)</text>
+      <text x="862" y="162" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10.5" fill="#92400E">Staggered 5-hop SRS → 6-slot release delay</text>
+      <text x="862" y="176" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10" fill="#B45309">S3 report first visible at U9 (80 ms period)</text>
+
+      <line x1="978" y1="184" x2="978" y2="198" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow-slate)" />
+
+      <!-- Step 2: U-Slot Step 1 -->
+      <rect x="812" y="200" width="332" height="62" rx="8" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.2" />
+      <rect x="822" y="213" width="30" height="36" rx="6" fill="#0D9488" />
+      <text x="837" y="235" text-anchor="middle" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">U1</text>
+      <text x="862" y="222" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#134E4A">U-Slot Step 1 · Freeze Causal History</text>
+      <text x="862" y="240" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10.5" fill="#115E59">Query CausalMuCovariance (slot &gt; last_observed)</text>
+      <text x="862" y="254" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10" fill="#0F766E">80 ms half-life EWMA · 256D DFT interference</text>
+
+      <line x1="978" y1="262" x2="978" y2="276" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow-slate)" />
+
+      <!-- Step 3: U-Slot Step 2 -->
+      <rect x="812" y="278" width="332" height="62" rx="8" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.2" />
+      <rect x="822" y="291" width="30" height="36" rx="6" fill="#4F46E5" />
+      <text x="837" y="313" text-anchor="middle" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">U2</text>
+      <text x="862" y="300" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#312E81">U-Slot Step 2 · PairScheduler &amp; OLLA</text>
+      <text x="862" y="318" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10.5" fill="#3730A3">Solo (R1–4) vs Pair (1,1..2,2) + OLLA MCS</text>
+      <text x="862" y="332" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10" fill="#4F46E5">J0² Doppler aging · incremental Chase gain</text>
+
+      <line x1="978" y1="340" x2="978" y2="354" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow-slate)" />
+
+      <!-- Step 4: U-Slot Step 3 -->
+      <rect x="812" y="356" width="332" height="62" rx="8" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.2" />
+      <rect x="822" y="369" width="30" height="36" rx="6" fill="#2563EB" />
+      <text x="837" y="391" text-anchor="middle" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">U3</text>
+      <text x="862" y="378" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#1E3A8A">U-Slot Step 3 · 16D MU-IRC &amp; Decoding</text>
+      <text x="862" y="396" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10.5" fill="#1E40AF">16D MU-IRC + 3-stratum (sym 3/7/11) Soft-QAM</text>
+      <text x="862" y="410" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10" fill="#2563EB">Weighted 5/4/4 → EESM → Chase HARQ draw</text>
+
+      <line x1="978" y1="418" x2="978" y2="432" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow-slate)" />
+
+      <!-- Step 5: U-Slot Step 4 -->
+      <rect x="812" y="434" width="332" height="66" rx="8" fill="#FAF5FF" stroke="#C4B5FD" stroke-width="1.2" />
+      <rect x="822" y="449" width="30" height="36" rx="6" fill="#7C3AED" />
+      <text x="837" y="471" text-anchor="middle" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">U4</text>
+      <text x="862" y="456" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#4C1D95">U-Slot Step 4 · Post-PUSCH Feedback</text>
+      <text x="862" y="474" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10.5" fill="#5B21B6">observe(Ruu − I) + 2-UL-slot delayed ACK/NACK</text>
+      <text x="862" y="489" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10" fill="#6D28D9">Updates causal history &amp; OLLA for future U-slots</text>
+
+      <!-- Causal feedback loop along right edge from U4 back to U1 -->
+      <path d="M 1144 467 L 1160 467 L 1160 231 L 1148 231" fill="none" stroke="#0D9488" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-teal)" />
+    </g>
+  </g>
+
+  <!-- Outer card border -->
+  <rect x="1" y="1" width="1198" height="538" rx="16" ry="16" fill="none" stroke="#CBD5E1" stroke-width="2" />
+</svg>

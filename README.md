@@ -1,158 +1,155 @@
-# nr-pusch-sls-sionna
+<div align="center">
 
-**5G NR Release 19（6.7 GHz UMa、256R×4T）上行 PUSCH 端到端系统级仿真器（Sionna + PyTorch）**
+<img src="docs/assets/hero_banner.svg" alt="nr-pusch-sls-sionna" width="100%" />
 
-本项目提供一个轻量、可复现、物理层严格对齐 3GPP Release 19 的上行 PUSCH 系统级仿真框架（SLS），专为研究 **SRS 与 DM-RS 非理想信道估计（RCE vs ICE）**、**16 维波束域多用户联合 MMSE-IRC 接收机**、**失配软判决 QAM 链路抽象** 以及 **因果闭环 MU-MIMO 调度与 OLLA/HARQ** 而构建。
+<p>
+  <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+" />
+  <img src="https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.2+" />
+  <img src="https://img.shields.io/badge/Sionna-2.2-0D9488?style=flat-square" alt="Sionna 2.2" />
+  <img src="https://img.shields.io/badge/3GPP%20Rel--19-6.7%20GHz%20UMa-1D4ED8?style=flat-square" alt="3GPP Rel-19 6.7 GHz UMa" />
+  <img src="https://img.shields.io/badge/Array-256R%20%C3%97%204T%20MU--IRC-0284C7?style=flat-square" alt="256R x 4T MU-IRC" />
+  <img src="https://img.shields.io/badge/Tests-152%20Passing-059669?style=flat-square" alt="152 Tests Passing" />
+  <img src="https://img.shields.io/badge/Compute-CUDA%20%26%20CPU-475569?style=flat-square" alt="CUDA and CPU" />
+</p>
 
----
+<p>
+  <strong>面向 3GPP Release 19（6.7 GHz UMa、256R×4T）的端到端 5G NR 上行 PUSCH 系统级仿真器</strong><br />
+  集成物理跳频 SRS、Type-1 DM-RS、16D 波束域联合 MMSE-IRC、失配软判决 QAM 与零信息泄露因果调度闭环
+</p>
 
-## 核心特性
+<p>
+  <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
+  <a href="#核心亮点">核心亮点</a> &nbsp;·&nbsp;
+  <a href="#10-种子基准">10 种子基准</a> &nbsp;·&nbsp;
+  <a href="docs/architecture.md">架构设计</a> &nbsp;·&nbsp;
+  <a href="docs/physical_models.md">物理模型</a> &nbsp;·&nbsp;
+  <a href="docs/api_and_cli.md">CLI &amp; API</a>
+</p>
 
-- **6.7 GHz UMa 256R×4T 精确多径信道**：基于 3GPP TR 38.901 v19.2 UMa（7 站 21 扇区、ISD = 500 m、六边形环绕、100 MHz / 273 PRB、30 kHz SCS、TDD `DDDSU`），通过 `R19ExactChannel` 实现可分离空间导向矢量与精确逐路径多普勒/时延相位合成，同时支持 CPU 与 CUDA 加速。
-- **物理层 4 端口 Comb-2 跳频 SRS（`pilot_ls`）**：严格按 TS 38.211 合成 5 跳 Zadoff-Chu 序列（含末跳 3-PRB 重叠干扰与相关热噪声），采用时延受限核插值最小二乘 + 零空间干扰探针 + 128 维波束域经验贝叶斯 EM 维纳估计与宽带特征预编码。
-- **Type-1 单符号 DM-RS 与 16 维波束域联合 MMSE-IRC**：严格实现 symbol 2、2 无数据 CDM 组、+3.01 dB 功率提升与逐 RE 复相位合成；在局部 3-PRB 窗口构建本小区 4 端口正交补的 **24 自由度分层复数 Ledoit-Wolf `R_uu` 估计**（ICE 与 RCE 共用同一 `R_uu` 流程）及噪声自适应曲率平滑信道估计。
-- **失配 BICM APP 软判决 QAM 与整时隙链路抽象**：利用 `soft_decision_sinr`（对齐 Sionna BP `llr_max = 20.0`）精确量化幅度/相位及干扰方差失配损失；按符号 `(3, 7, 11)` 权重 `(5, 4, 4)/13` 进行三时域分层 EESM 聚合、NR Table 1 MCS 0–28（含 BG2/BG1 校准接缝）BLER 查表与 4 进程 Chase HARQ 合并。
-- **零信息泄露因果调度与物理不变量校验**：结合 256 维公共 DFT 坐标因果 `R_uu` 历史（80 ms 半衰期）、$J_0^2$ 多普勒老化接收机匹配 MU 预测、单用户/双用户配对 PF 调度与 6 上下文独立 OLLA；运行期零反馈抽检 256R/16D 参考阶梯与 $\log\det$ 容量上界。
-- **高易用 CLI / Python API 与原子断点续跑**：内置 4 套开箱即用预设、单模式与 4 条件成对 CSI 扫描、源码与配置双重 SHA-256 指纹校验以及一键输出出版级 ECDF 图、CSV、JSON 与 Markdown 报告。
-
----
-
-## 仓库结构
-
-```text
-nr-pusch-sls-sionna/
-├── README.md                  # 项目概览、快速上手与 10 种子基准结果
-├── pyproject.toml             # PEP 621 打包配置与 `pusch-sls` CLI 入口
-├── run_pusch_sls.py           # 独立命令行仿真入口脚本
-├── sls/
-│   ├── __init__.py            # 顶层公开 Python API 导出
-│   ├── __main__.py            # `python -m sls` 模块入口
-│   ├── api.py                 # SimulationConfig / PRESETS / run_simulation / run_csi_sweep / CLI
-│   ├── engine.py              # R19 端到端主仿真引擎、信道撒点、代码指纹与断点续跑
-│   ├── reporting.py           # 单模式与 4 条件成对自助法统计、ECDF 校验与绘图
-│   ├── r19_channel.py         # 6.7 GHz UMa 256R×4T 拓扑与信道构建
-│   ├── r19_exact.py           # 精确逐路径可分离波束域 / 逐 RE DM-RS / 全跳 SRS 缩并
-│   ├── r19_srs_pilots.py      # TS 38.211 Comb-2 4 端口 5 跳 SRS 序列与滤波器
-│   ├── r19_srs.py             # 物理 SRS 探测与 128 维波束域经验贝叶斯估计
-│   ├── r19_dmrs.py            # TS 38.211 Type-1 DM-RS Gold+OCC 导频与 3 分层数据网格
-│   ├── r19_mu_irc.py          # 24-DoF 分层 Ledoit-Wolf Ruu、自适应平滑与联合 MMSE-IRC
-│   ├── r19_mu_radio.py        # 多用户物理层收发编排与 16D 波束投影
-│   ├── r19_receiver.py        # 开环功控、热噪声归一化与接收机公共状态
-│   ├── r19_soft_qam.py        # 失配 BICM APP 软判决 QAM 等效 SINR 映射
-│   ├── r19_link.py            # NR Table 1 TBS、防下溢 EESM 与多码块 BLER
-│   ├── r19_low_mcs.py         # MCS 0–2 校准查找与多码块合成
-│   ├── pusch_bler_table.py    # Sionna Table 1 + 大码块校准锚点与 BG2/BG1 分界
-│   ├── pusch_low_lookup.py    # 底层低 MCS 与 13-PRB 拟合查表辅助
-│   ├── r19_causal_covariance.py # 256D DFT 因果干扰协方差历史与保对角 PSD 投影
-│   ├── r19_mu_prediction.py   # 8 方向选择与 J0^2 老化接收机匹配 MU 预测
-│   ├── r19_pair_scheduler.py  # 单用户 / 双用户配对 PF 调度与重传增量评分
-│   ├── r19_pf_admission.py    # PF 准入控制、最低 MCS 兜底与单流抢救
-│   ├── r19_mu_reference.py    # 零反馈 256R >= 16D Oracle >= ICE 阶梯审计
-│   ├── r19_mu_oracle.py       # 零反馈固定/最优预编码器 log-det 容量上界审计
-│   ├── r19_feedback_trace.py  # 预测误差与 OLLA 轨迹诊断
-│   ├── link_adapt.py          # 6 上下文独立 OLLA 闭环
-│   ├── harq.py                # 4 进程异步 Chase HARQ 状态机
-│   ├── traffic.py             # Full-Buffer 与 3GPP FTP3 业务缓存
-│   ├── tdd_traffic.py         # DDDSU TDD 帧日历
-│   ├── config.py              # 基础网络配置数据类
-│   └── data/                  # 链路级 AWGN 校准 JSON（low_mcs / pusch_cb / r19_grant）
-├── docs/
-│   ├── architecture.md        # 系统分层架构、TDD 时序图与模块职责清单
-│   ├── physical_models.md     # 物理层、导频估计、接收机、软判决与调度数学模型
-│   ├── api_and_cli.md         # 完整 CLI 参数、PRESETS、Python API 与输出格式手册
-│   └── assets/
-│       └── ue_thp_cdf.png     # 10 种子 4 条件室外基准实测 CDF 图
-└── tests/                     # 物理不变量、链路抽象、API 与端到端回归测试套件
-```
+</div>
 
 ---
 
-## 环境安装
+## 核心亮点
 
-- **Python**：`>= 3.10`
-- **核心依赖**：`torch >= 2.2`、`sionna >= 2.0`（已在 Sionna 2.2.1 + PyTorch CUDA/CPU 环境完整验证）、`numpy >= 1.26`、`scipy >= 1.11`、`matplotlib >= 3.8`
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>6.7 GHz UMa 256R×4T 精确多径信道</strong><br />
+      基于 3GPP TR 38.901 v19.2（7 站 21 扇区、ISD = 500 m、环绕拓扑、100 MHz / 273 PRB、TDD <code>DDDSU</code>），通过 <code>R19ExactChannel</code> 精确存储可分离空间导向矢量与逐路径多普勒/时延相位，支持 CUDA 与 CPU 无缝运行。
+    </td>
+    <td width="50%" valign="top">
+      <strong>TS 38.211 物理跳频 SRS + 经验贝叶斯</strong><br />
+      严格按 4 端口 Comb-2、5 跳 Zadoff-Chu（含末跳 3-PRB 重叠与相关热噪声）合成物理导频；经时延受限核插值最小二乘、零空间干扰探针与 128 维波束域 EM 维纳收缩输出后验信道与宽带特征预编码。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Type-1 DM-RS + 16D 联合 MMSE-IRC</strong><br />
+      Symbol 2 单符号、2 无数据 CDM 组、+3.01 dB 功率提升与逐 RE 复相位合成；基于本小区 4 端口正交补构建 <strong>24 自由度分层复数 Ledoit-Wolf <code>R_uu</code></strong>（ICE/RCE 共用）及噪声自适应 3-PRB 曲率平滑信道估计。
+    </td>
+    <td width="50%" valign="top">
+      <strong>失配 APP 软判决 QAM + 3 分层 EESM</strong><br />
+      <code>soft_decision_sinr</code> 对齐 Sionna BP（<code>llr_max = 20.0</code>）精确量化幅相与方差失配；按符号 <code>(3, 7, 11)</code> 权重 <code>(5, 4, 4)/13</code> 执行三分层 EESM、NR Table 1 MCS 0–28（含 BG2/BG1 校准接缝）BLER 查表与 4 进程 Chase HARQ。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>零泄露因果调度 + 6 上下文 OLLA</strong><br />
+      256D 公共 DFT 坐标因果 <code>R_uu</code> 历史（80 ms 半衰期）、<i>J</i><sub>0</sub><sup>2</sup> 多普勒老化接收机匹配 MU 预测、单/双 UE 配对 PF 调度与 6 上下文独立 OLLA；运行期零反馈抽检 256R/16D 参考阶梯与 log-det 容量上界。
+    </td>
+    <td width="50%" valign="top">
+      <strong>友好 CLI / Python API + 原子断点续跑</strong><br />
+      内置 4 套即用预设（<code>smoke</code> / <code>quick</code> / <code>outdoor_4mode</code> / <code>mixed_210ue</code>）、单模式与 4 工况成对扫描、源码+配置+载荷三重 SHA-256 校验 <code>--resume</code>，自动输出出版级 CDF 图、CSV、JSON 与 Markdown 报告。
+    </td>
+  </tr>
+</table>
 
-推荐先按自身硬件安装对应版本的 PyTorch（CPU 或 CUDA），再以可编辑模式安装本项目：
+---
+
+## 快速开始
+
+### 1. 环境安装
+
+要求 **Python >= 3.10**、**PyTorch >= 2.2**、**Sionna >= 2.0**（已在 Sionna 2.2.1 + PyTorch CUDA/CPU 环境完整验证）。建议先按硬件安装对应版本 PyTorch，再执行可编辑安装：
 
 ```bash
-# 1. 安装项目及核心依赖（如需运行测试与静态检查，使用 .[dev]）
 pip install -e ".[dev]"
-
-# 2. 验证安装与预设列表
-python -m sls --list-presets
 ```
 
----
-
-## 30 秒快速上手
-
-### 命令行（CLI）
+### 2. 命令行（CLI）
 
 ```bash
-# 快速冒烟运行（1 种子、42 UE、10 预热 + 20 测量时隙，自动选 CUDA 或 CPU）
+# 5 秒冒烟验证（1 种子、42 UE、10 预热 + 20 测量时隙，自动选用 CUDA 或 CPU）
 python run_pusch_sls.py --preset smoke --output results/smoke_demo
 
-# 快速 4 条件成对 CSI 扫描（2 种子、84 UE，生成 4 曲线 CDF 与自助法对比报告）
+# 2 种子快速 4 工况成对 CSI 扫描（输出 4 曲线 CDF 与成对自助法报告）
 python run_pusch_sls.py --preset quick --csi-sweep --output results/quick_4mode
 ```
 
-安装后也可直接使用 `pusch-sls` 或 `python -m sls` 替代 `python run_pusch_sls.py`。
+安装后亦可直接使用 `python -m sls ...` 或 `pusch-sls ...`（与 `run_pusch_sls.py` 完全等价）。
 
-### Python API
+### 3. Python API
 
 ```python
 from sls import preset_config, run_simulation, run_csi_sweep
 
-# 单模式内存仿真（不写盘）
+# 单模式内存仿真（不落盘）
 cfg = preset_config("smoke", srs_csi="rce", dmrs_csi="rce", device="auto")
-out = run_simulation(cfg, output_dir=None, verbose=False)
-print(f"UE P50 = {out['summary']['quantiles_mbps']['p50']:.3f} Mbps, System = {out['summary']['system_mbps']:.2f} Mbps")
+res = run_simulation(cfg, output_dir=None, verbose=False)
+print(f"UE P50 = {res['summary']['quantiles_mbps']['p50']:.3f} Mbps, System = {res['summary']['system_mbps']:.2f} Mbps")
 
-# 4 条件成对 CSI 扫描（自动原子保存种子与生成报告）
+# 4 条件成对 CSI 扫描（原子保存单种子缓存 + 自动绘制报告）
 sweep_cfg = preset_config("quick", device="auto")
 sweep = run_csi_sweep(sweep_cfg, output_dir="results/quick_4mode", resume=True)
 ```
 
+> [!TIP]
+> 运行 `python -m sls --list-presets` 查看全部内置预设详情；已有实验目录可直接通过 `python run_pusch_sls.py --report-only --output <dir>` 无重跑重新汇总并出图。完整参数见 [CLI & API 参考手册](docs/api_and_cli.md)。
+
 ---
 
-## 10 种子 4 条件基准结果（6.7 GHz UMa 256R×4T 纯室外）
+## 10 种子基准
 
-以下结果来自内置 `outdoor_4mode` 基准配置：10 个独立种子（`42..51`），每种子 210 个室外 UE（168 个 `3 km/h` + 42 个 `30 km/h`，每曲线汇总 2,100 个 UE 样本），4 s 预热 + 4 s 测量（`8000 + 8000` slots），$P_0 = -96\ \text{dBm}$、$\alpha = 0.8$、$P_{\max} = 17\ \text{dBm}$，16D 波束域联合 MU-IRC、物理 SRS（`pilot_ls`）、Type-1 原生逐 RE DM-RS（`nr_ls`）、接收机匹配 MU 预测与 MCS 0–28。同一随机种子在四种 CSI 组合下共享完全相同的物理信道撒点。
+> **基准配置（`outdoor_4mode`）**：10 个独立种子（`42..51`） · 每种子 210 个纯室外 UE（80% `3 km/h` + 20% `30 km/h`，每曲线 2,100 UE 样本） · `4 s` 预热 + `4 s` 测量（`8000 + 8000` slots） · $P_0 = -96\ \text{dBm},\; \alpha = 0.8,\; P_{\max} = 17\ \text{dBm}$ · 16D 波束域联合 MU-IRC · 物理 SRS (`pilot_ls`) · Type-1 逐 RE DM-RS (`nr_ls`) · 接收机匹配 MU 预测 · MCS 0–28。同一随机种子在四种 CSI 组合下严格共享同一物理信道撒点。
 
-![SRS 与 DM-RS 四种组合的 UE 上行有效吞吐率 CDF](docs/assets/ue_thp_cdf.png)
+<p align="center">
+  <img src="docs/assets/ue_thp_cdf.png" alt="SRS 与 DM-RS 四种组合的 UE 上行有效吞吐率 CDF" width="88%" /><br />
+  <em>图 1：纯室外 210 UE × 10 种子（每曲线 2,100 UE 观测）在四种 SRS / DM-RS 信道估计组合下的 UE 上行有效吞吐率经验 CDF。</em>
+</p>
+
+<p align="center">
+  <img src="docs/assets/benchmark_dashboard.png" alt="10 种子 4 条件对比与 SRS 经验贝叶斯去噪仪表板" width="100%" /><br />
+  <em>图 2：10 种子成对基准三联仪表板 — (a) 四工况 UE 分位数与系统平均吞吐量；(b) 单因子切换系统吞吐量相对变化及 95% 成对自助法置信区间；(c) 物理 SRS 经验贝叶斯波束域去噪增益（NMSE P5 / P50 / P95）。</em>
+</p>
 
 ### 核心吞吐量与误块率（单位：Mbit/s）
 
 | SRS / DMRS | UE P5 | UE P50 | UE P95 | UE 均值 | 系统均值 | 零吞吐 UE | 首传 BLER | 含重传 BLER |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `ICE / ICE` | 6.067 | 19.803 | 40.594 | 21.024 | 4415.06 | 0 | 8.785% | 8.233% |
-| `ICE / RCE` | 3.760 | 16.250 | 38.401 | 18.076 | 3795.93 | 0 | 9.184% | 8.977% |
-| `RCE / ICE` | 5.735 | 19.883 | 40.670 | 21.018 | 4413.84 | 0 | 8.793% | 8.257% |
-| `RCE / RCE` | 3.564 | 16.256 | 38.560 | 18.088 | 3798.53 | 0 | 9.187% | 9.001% |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ICE / ICE` | 6.067 | 19.803 | 40.594 | 21.024 | **4415.06** | 0 | 8.785% | 8.233% |
+| `ICE / RCE` | 3.760 | 16.250 | 38.401 | 18.076 | **3795.93** | 0 | 9.184% | 8.977% |
+| `RCE / ICE` | 5.735 | 19.883 | 40.670 | 21.018 | **4413.84** | 0 | 8.793% | 8.257% |
+| `RCE / RCE` | 3.564 | 16.256 | 38.560 | 18.088 | **3798.53** | 0 | 9.187% | 9.001% |
 
-### 成对系统吞吐量变化（10 种子 4,000 次配对自助法 95% CI）
+### 单因子成对相对变化（10 种子 4,000 次配对自助法 95% CI）
 
-| 起点（SRS / DMRS） | 终点（SRS / DMRS） | 系统吞吐变化 | 配对 95% 置信区间 |
-| --- | --- | --- | --- |
-| `ICE / ICE` | `RCE / ICE` | `-0.03%` | `[-0.13%, +0.07%]` |
-| `ICE / RCE` | `RCE / RCE` | `+0.07%` | `[-0.09%, +0.22%]` |
-| `ICE / ICE` | `ICE / RCE` | `-14.02%` | `[-14.74%, -13.30%]` |
-| `RCE / ICE` | `RCE / RCE` | `-13.94%` | `[-14.71%, -13.17%]` |
+| 切换方向（起点 → 终点） | 评估维度 | 相对变化 | 配对 95% 置信区间 |
+| :--- | :--- | ---: | ---: |
+| `ICE / ICE` → `RCE / ICE` | 系统平均吞吐量（SRS 效应，固定 DM-RS ICE） | **-0.03%** | `[-0.13%, +0.07%]` |
+| `ICE / RCE` → `RCE / RCE` | 系统平均吞吐量（SRS 效应，固定 DM-RS RCE） | **+0.07%** | `[-0.09%, +0.22%]` |
+| `ICE / ICE` → `ICE / RCE` | 系统平均吞吐量（DM-RS 效应，固定 SRS ICE） | **-14.02%** | `[-14.74%, -13.30%]` |
+| `RCE / ICE` → `RCE / RCE` | 系统平均吞吐量（DM-RS 效应，固定 SRS RCE） | **-13.94%** | `[-14.71%, -13.17%]` |
+| 固定 DM-RS `ICE`（SRS ICE → RCE） | UE 分位数（P5 / P50 / P95） | **-5.48%** / +0.40% / +0.19% | `[-10.66%, -3.00%]` / `[-0.07%, +1.37%]` / `[-0.72%, +0.80%]` |
+| 固定 DM-RS `RCE`（SRS ICE → RCE） | UE 分位数（P5 / P50 / P95） | **-5.23%** / +0.04% / +0.41% | `[-10.36%, +0.66%]` / `[-0.87%, +1.75%]` / `[-0.40%, +1.35%]` |
 
-### 固定 DM-RS 切换 SRS ICE → RCE 的 UE 分位数变化（配对 95% CI）
+> [!IMPORTANT]
+> **三项核心物理发现与验证结论**
+> 1. **SRS 经验贝叶斯去噪消除系统级均值损失**：128 维波束域 EM 维纳收缩将全体 2,100 个 UE 的中位 SRS NMSE 从原始 LS 的 `-2.35 dB` 压低至 **`-8.86 dB`**，使 SRS RCE 对系统平均吞吐量影响收敛在 `±0.1%` 以内（损耗主要集中于边缘 P5 约 `-5.2% ~ -5.5%`）；约 **`-14.0%`** 的系统吞吐损失几乎完全由 DM-RS 信道估计失配主导。
+> 2. **高密 MU-MIMO 配对与频谱利用**：四工况下双 UE 同频配对率达 **`85.91% – 88.09%`**（配对 TB 占比 `92.42% – 93.67%`），物理 PRB 利用率 **`96.69% – 96.84%`**。
+> 3. **接收机匹配预测与物理容量上界 100% 通过**：联合接收机预测加权 MAE 仅 **`2.32 – 2.81 dB`**（较传统单用户预测 `5.18 – 7.39 dB` 降幅超 50%）；全部 **`6,000 / 6,000`** 个抽检多用户授权观测点均严格满足 `接收机和速率 <= 固定预编码 log-det <= 最优预编码 log-det` 上界。
 
-| 固定 DM-RS | UE P5 变化 | UE P50 变化 | UE P95 变化 |
-| --- | --- | --- | --- |
-| `ICE` | `-5.48% [-10.66%, -3.00%]` | `+0.40% [-0.07%, +1.37%]` | `+0.19% [-0.72%, +0.80%]` |
-| `RCE` | `-5.23% [-10.36%, +0.66%]` | `+0.04% [-0.87%, +1.75%]` | `+0.41% [-0.40%, +1.35%]` |
-
-### 关键物理诊断摘要
-
-- **SRS 经验贝叶斯去噪增益**：物理 SRS 经 128 维波束域经验贝叶斯维纳收缩后，全体 2,100 个 UE 的中位 NMSE 从原始 LS 的 `-2.35 dB` 改善至 **`-8.86 dB`**，使 SRS RCE 对系统均值吞吐影响收敛至 `±0.1%` 量级，损耗主要体现在边缘 UE（P5 约 `-5.2% ~ -5.5%`）；而 DM-RS 导频信道估计失配主导了约 **`-14.0%`** 的系统吞吐损失。
-- **MU-MIMO 配对与频谱利用**：四工况下有发送小区-频带-时隙的双 UE 同频配对率达 **`85.91% – 88.09%`**（配对 TB 占比 `92.42% – 93.67%`），物理 PRB 利用率 **`96.69% – 96.84%`**。
-- **接收机匹配预测与物理上界校验**：新联合接收机预测加权 MAE 为 **`2.32 – 2.81 dB`**（较传统单用户预测 `5.18 – 7.39 dB` 下降超一半）；全部 **`6,000 / 6,000`** 个抽检多用户授权观测点均严格满足 `接收机和速率 <= 固定预编码器 log-det <= 最优预编码器 log-det` 容量上界。
-
-### 一键复现完整 10 种子 4 条件基准
+**一键复现完整 10 种子 4 条件基准**：
 
 ```bash
 python run_pusch_sls.py --preset outdoor_4mode --csi-sweep --device cuda:0 --output results/outdoor_4mode_full --resume
@@ -160,13 +157,89 @@ python run_pusch_sls.py --preset outdoor_4mode --csi-sweep --device cuda:0 --out
 
 ---
 
-## 文档与测试
+## 仓库概览
 
-- **系统架构与时序设计**：[docs/architecture.md](docs/architecture.md)
-- **物理层与系统级数学模型**：[docs/physical_models.md](docs/physical_models.md)
-- **CLI、内置预设与 Python API 参考**：[docs/api_and_cli.md](docs/api_and_cli.md)
+| 路径 | 职责说明 |
+| :--- | :--- |
+| [`run_pusch_sls.py`](run_pusch_sls.py) · [`pyproject.toml`](pyproject.toml) | 命令行主入口、PEP 621 打包配置与 `pusch-sls` 脚本注册 |
+| [`sls/api.py`](sls/api.py) · [`sls/engine.py`](sls/engine.py) · [`sls/reporting.py`](sls/reporting.py) | `SimulationConfig`、`PRESETS`、端到端主仿真循环、成对自助法统计与绘图报告 |
+| [`sls/r19_*.py`](sls/) | 6.7 GHz UMa 精确多径信道、物理 SRS/DM-RS、16D MU-IRC、失配软判决 QAM、因果预测、配对调度与反事实审计 |
+| [`sls/data/`](sls/data/) | 3 份链路级 AWGN 校准只读表（`low_mcs_awgn.json`、`pusch_cb_awgn.json`、`r19_grant_awgn.json`） |
+| [`docs/`](docs/) | 架构设计、物理与数学模型说明书、CLI/API 参考手册及可视化资产（`docs/assets/`） |
+| [`tests/`](tests/) | 29 个单元测试与回归测试模块（含与原生基准的逐比特等价性校验） |
 
-运行测试套件（推荐关闭字节码缓存以保持工作树整洁）：
+<details>
+<summary>展开查看完整模块目录（30 个 <code>sls/*.py</code> 源码模块 + 校准数据）</summary>
+
+```text
+nr-pusch-sls-sionna/
+├── README.md                    # 项目主页、快速上手与 10 种子基准
+├── pyproject.toml               # 依赖声明、pytest 配置与 pusch-sls 入口
+├── run_pusch_sls.py             # 独立 CLI 入口脚本
+├── sls/
+│   ├── __init__.py              # 顶层公开 Python API 导出（32 个公开符号）
+│   ├── __main__.py              # `python -m sls` 模块入口
+│   ├── api.py                   # SimulationConfig / PRESETS / run_simulation / run_csi_sweep / CLI
+│   ├── engine.py                # R19 端到端主仿真引擎、信道撒点、代码指纹与断点续跑
+│   ├── reporting.py             # 单模式与 4 条件成对自助法统计、ECDF 校验与绘图
+│   ├── config.py                # 基础网络配置数据类
+│   ├── tdd_traffic.py           # DDDSU TDD 帧日历
+│   ├── traffic.py               # Full-Buffer 与 3GPP FTP3 业务缓存
+│   ├── harq.py                  # 4 进程异步 Chase HARQ 状态机
+│   ├── link_adapt.py            # 6 上下文独立 OLLA 闭环
+│   ├── pusch_bler_table.py      # Sionna Table 1 + 大码块校准锚点与 BG2/BG1 分界
+│   ├── pusch_low_lookup.py      # 底层低 MCS 与 13-PRB 拟合查表辅助
+│   ├── r19_low_mcs.py           # MCS 0–2 校准查找与多码块合成
+│   ├── r19_link.py              # NR Table 1 TBS、防下溢 EESM 与多码块 BLER
+│   ├── r19_channel.py           # 6.7 GHz UMa 256R×4T 拓扑与信道构建
+│   ├── r19_exact.py             # 精确逐路径可分离波束域 / 逐 RE DM-RS / 全跳 SRS 缩并
+│   ├── r19_dmrs.py              # TS 38.211 Type-1 DM-RS Gold+OCC 导频与 3 分层数据网格
+│   ├── r19_srs_pilots.py        # TS 38.211 Comb-2 4 端口 5 跳 SRS 序列与滤波器
+│   ├── r19_srs.py               # 物理 SRS 探测与 128 维波束域经验贝叶斯估计
+│   ├── r19_causal_covariance.py # 256D DFT 因果干扰协方差历史与保对角 PSD 投影
+│   ├── r19_mu_irc.py            # 24-DoF 分层 Ledoit-Wolf Ruu、自适应平滑与联合 MMSE-IRC
+│   ├── r19_mu_prediction.py     # 8 方向选择与 J0^2 老化接收机匹配 MU 预测
+│   ├── r19_mu_radio.py          # 多用户物理层收发编排与 16D 波束投影
+│   ├── r19_mu_reference.py      # 零反馈 256R >= 16D Oracle >= ICE 阶梯审计
+│   ├── r19_mu_oracle.py         # 零反馈固定/最优预编码器 log-det 容量上界审计
+│   ├── r19_receiver.py          # 开环功控、热噪声归一化与接收机公共状态
+│   ├── r19_soft_qam.py          # 失配 BICM APP 软判决 QAM 等效 SINR 映射
+│   ├── r19_pf_admission.py      # PF 准入控制、最低 MCS 兜底与单流抢救
+│   ├── r19_pair_scheduler.py    # 单用户 / 双用户配对 PF 调度与重传增量评分
+│   ├── r19_feedback_trace.py    # 预测误差与 OLLA 轨迹诊断
+│   └── data/                    # low_mcs_awgn.json · pusch_cb_awgn.json · r19_grant_awgn.json
+├── docs/
+│   ├── architecture.md          # 系统分层架构、TDD 因果时序与模块索引
+│   ├── physical_models.md       # 完整物理层、接收机与调度数学模型说明书
+│   ├── api_and_cli.md           # CLI 全部 40 参数、预设、Python API 与输出格式手册
+│   └── assets/                  # hero_banner.svg · architecture_overview.svg · ue_thp_cdf.png · benchmark_dashboard.png
+└── tests/                       # 29 个测试模块（152 passed, 112 subtests passed）
+```
+
+</details>
+
+---
+
+## 文档导航与测试
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <strong><a href="docs/architecture.md">系统架构与时序设计</a></strong><br />
+      五层解耦架构图、TDD <code>DDDSU</code> 因果流水线、全模块源码索引与双 SHA-256 断点续跑机制。
+    </td>
+    <td width="33%" valign="top">
+      <strong><a href="docs/physical_models.md">物理与数学模型说明书</a></strong><br />
+      6.7 GHz UMa 精确多径分解、物理 SRS/DM-RS 估计、16D MU-IRC、失配软判决 QAM 与因果调度公式。
+    </td>
+    <td width="33%" valign="top">
+      <strong><a href="docs/api_and_cli.md">CLI &amp; Python API 手册</a></strong><br />
+      任务速查表、4 套内置预设、全部 40 项命令行参数、<code>SimulationConfig</code> 约束与输出 JSON/CSV 规范。
+    </td>
+  </tr>
+</table>
+
+运行完整测试套件（共 152 项用例 + 112 项子测试，覆盖物理不变量、链路抽象、API/CLI、报告与逐比特等价性）：
 
 ```bash
 pytest

@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="1200" height="280" role="img" aria-label="nr-pusch-sls-sionna: 5G NR Release 19 6.7 GHz UMa 256Rx4T Uplink PUSCH System-Level Simulator">
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1220" />
+      <stop offset="55%" stop-color="#0F2744" />
+      <stop offset="100%" stop-color="#0C3B4E" />
+    </linearGradient>
+    <linearGradient id="accent-line" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#34D399" />
+    </linearGradient>
+    <radialGradient id="glow-right" cx="78%" cy="48%" r="36%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.18" />
+      <stop offset="65%" stop-color="#0EA5E9" stop-opacity="0.05" />
+      <stop offset="100%" stop-color="#0B1220" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="beam-grad-1" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.48" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.04" />
+    </linearGradient>
+    <linearGradient id="beam-grad-2" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.42" />
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.04" />
+    </linearGradient>
+    <pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#94A3B8" fill-opacity="0.12" />
+    </pattern>
+    <clipPath id="card-clip">
+      <rect x="1" y="1" width="1198" height="278" rx="18" ry="18" />
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#card-clip)">
+    <!-- Deep slate to midnight teal canvas -->
+    <rect x="0" y="0" width="1200" height="280" fill="url(#bg-grad)" />
+    <rect x="0" y="0" width="1200" height="280" fill="url(#dot-grid)" />
+    <rect x="0" y="0" width="1200" height="280" fill="url(#glow-right)" />
+
+    <!-- Subtle top highlight sheen -->
+    <line x1="24" y1="2" x2="1176" y2="2" stroke="#38BDF8" stroke-opacity="0.28" stroke-width="1.5" />
+
+    <!-- Left typography stack -->
+    <text x="52" y="58" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" letter-spacing="1.6" fill="#38BDF8">3GPP RELEASE 19  ·  6.7 GHz UMa  ·  256R × 4T UPLINK SLS</text>
+
+    <text x="52" y="116" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="44" font-weight="800" letter-spacing="-0.6" fill="#F8FAFC">nr-pusch-sls-sionna</text>
+
+    <text x="52" y="154" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="400" fill="#CBD5E1">End-to-End 5G NR PUSCH System-Level Simulator with MU-IRC, Physical SRS/DMRS &amp; Soft-QAM</text>
+
+    <rect x="52" y="174" width="92" height="3.5" rx="1.75" fill="url(#accent-line)" />
+
+    <!-- Four clean capability pills -->
+    <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#E2E8F0">
+      <rect x="52" y="202" width="166" height="32" rx="16" fill="#0B192E" fill-opacity="0.82" stroke="#294D73" stroke-width="1.2" />
+      <circle cx="70" cy="218" r="4" fill="#38BDF8" />
+      <text x="82" y="222.5">Sionna 2.2 + PyTorch</text>
+
+      <rect x="230" y="202" width="176" height="32" rx="16" fill="#0B192E" fill-opacity="0.82" stroke="#294D73" stroke-width="1.2" />
+      <circle cx="248" cy="218" r="4" fill="#34D399" />
+      <text x="260" y="222.5">16D Beamspace MU-IRC</text>
+
+      <rect x="418" y="202" width="162" height="32" rx="16" fill="#0B192E" fill-opacity="0.82" stroke="#294D73" stroke-width="1.2" />
+      <circle cx="436" cy="218" r="4" fill="#FB923C" />
+      <text x="448" y="222.5">Empirical Bayes SRS</text>
+
+      <rect x="592" y="202" width="166" height="32" rx="16" fill="#0B192E" fill-opacity="0.82" stroke="#294D73" stroke-width="1.2" />
+      <circle cx="610" cy="218" r="4" fill="#C084FC" />
+      <text x="622" y="222.5">CUDA &amp; CPU Verified</text>
+    </g>
+
+    <!-- Right engineering vector visual card -->
+    <rect x="790" y="28" width="366" height="224" rx="14" fill="#081326" fill-opacity="0.72" stroke="#1E3A5F" stroke-width="1.3" />
+
+    <!-- Left sub-visual: 256R dual-pol antenna beam fan -->
+    <g>
+      <text x="808" y="50" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.8" fill="#7DD3FC">BEAMSPACE 256R → 16D</text>
+      <!-- Beam fan origin (832, 198) -->
+      <path d="M 832 198 L 822 80 A 118 118 0 0 1 856 82 Z" fill="url(#beam-grad-1)" />
+      <path d="M 832 198 L 854 83 A 118 118 0 0 1 890 95 Z" fill="url(#beam-grad-2)" />
+      <path d="M 832 198 L 888 96 A 118 118 0 0 1 922 121 Z" fill="url(#beam-grad-1)" />
+      <path d="M 832 198 L 920 123 A 118 118 0 0 1 942 158 Z" fill="url(#beam-grad-2)" />
+      <!-- Concentric range arcs -->
+      <path d="M 818 158 A 42 42 0 0 1 872 184" fill="none" stroke="#38BDF8" stroke-opacity="0.32" stroke-width="1" stroke-dasharray="3 3" />
+      <path d="M 816 122 A 78 78 0 0 1 908 178" fill="none" stroke="#38BDF8" stroke-opacity="0.28" stroke-width="1" stroke-dasharray="3 3" />
+      <path d="M 816 86 A 114 114 0 0 1 942 172" fill="none" stroke="#34D399" stroke-opacity="0.26" stroke-width="1" stroke-dasharray="3 3" />
+      <!-- Dual-pol BS array icon -->
+      <rect x="814" y="196" width="36" height="22" rx="4" fill="#132A4A" stroke="#38BDF8" stroke-width="1.3" />
+      <line x1="822" y1="201" x2="830" y2="213" stroke="#38BDF8" stroke-width="1.3" />
+      <line x1="830" y1="201" x2="822" y2="213" stroke="#34D399" stroke-width="1.3" />
+      <line x1="834" y1="201" x2="842" y2="213" stroke="#38BDF8" stroke-width="1.3" />
+      <line x1="842" y1="201" x2="834" y2="213" stroke="#34D399" stroke-width="1.3" />
+      <text x="858" y="211" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#94A3B8">16×8×2 Panel</text>
+      <!-- Two paired MU UEs -->
+      <circle cx="888" cy="112" r="4.5" fill="#FB923C" stroke="#081326" stroke-width="1.2" />
+      <circle cx="924" cy="148" r="4.5" fill="#C084FC" stroke="#081326" stroke-width="1.2" />
+      <text x="808" y="236" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10" fill="#64748B">Joint MU-IRC · 24-DoF Ruu</text>
+    </g>
+
+    <!-- Vertical divider inside right card -->
+    <line x1="958" y1="42" x2="958" y2="238" stroke="#1E3A5F" stroke-width="1" />
+
+    <!-- Right sub-visual: 4-condition ECDF silhouette -->
+    <g>
+      <text x="974" y="50" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.8" fill="#7DD3FC">4-MODE UE ECDF</text>
+
+      <!-- Subtle plot grid -->
+      <g stroke="#1E3A5F" stroke-width="0.8">
+        <line x1="974" y1="74" x2="1138" y2="74" />
+        <line x1="974" y1="108" x2="1138" y2="108" />
+        <line x1="974" y1="142" x2="1138" y2="142" />
+        <line x1="974" y1="176" x2="1138" y2="176" />
+        <line x1="1015" y1="68" x2="1015" y2="206" />
+        <line x1="1056" y1="68" x2="1056" y2="206" />
+        <line x1="1097" y1="68" x2="1097" y2="206" />
+      </g>
+      <!-- Axes -->
+      <polyline points="974,66 974,206 1140,206" fill="none" stroke="#475569" stroke-width="1.3" />
+
+      <!-- 4 smooth ECDF silhouettes (Okabe-Ito bright tones matching benchmark) -->
+      <!-- ICE / ICE (solid sky blue) -->
+      <path d="M 974 206 C 994 205, 1018 190, 1044 148 C 1068 109, 1094 82, 1136 72" fill="none" stroke="#38BDF8" stroke-width="2.2" />
+      <!-- RCE / ICE (dash-dot emerald, closely tracking ICE/ICE) -->
+      <path d="M 974 206 C 992 204, 1016 189, 1043 149 C 1067 110, 1095 83, 1136 73" fill="none" stroke="#34D399" stroke-width="1.8" stroke-dasharray="7 3 2 3" />
+      <!-- ICE / RCE (dashed amber-orange, shifted left) -->
+      <path d="M 974 206 C 988 202, 1005 184, 1028 144 C 1052 104, 1082 80, 1132 72" fill="none" stroke="#FB923C" stroke-width="2.1" stroke-dasharray="6 3" />
+      <!-- RCE / RCE (dotted purple, closely tracking ICE/RCE) -->
+      <path d="M 974 206 C 986 201, 1004 183, 1027 145 C 1051 105, 1084 81, 1132 73" fill="none" stroke="#C084FC" stroke-width="2" stroke-dasharray="2.5 3" />
+
+      <!-- Compact legend row below axes -->
+      <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="9.5" fill="#94A3B8">
+        <line x1="974" y1="222" x2="988" y2="222" stroke="#38BDF8" stroke-width="2" />
+        <text x="992" y="225">I/I</text>
+        <line x1="1014" y1="222" x2="1028" y2="222" stroke="#FB923C" stroke-width="2" stroke-dasharray="4 2" />
+        <text x="1032" y="225">I/R</text>
+        <line x1="1056" y1="222" x2="1070" y2="222" stroke="#34D399" stroke-width="2" stroke-dasharray="4 2 1.5 2" />
+        <text x="1074" y="225">R/I</text>
+        <line x1="1098" y1="222" x2="1112" y2="222" stroke="#C084FC" stroke-width="2" stroke-dasharray="2 2" />
+        <text x="1116" y="225">R/R</text>
+      </g>
+      <text x="1057" y="240" text-anchor="middle" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="9.5" fill="#64748B">UE Goodput (Mbit/s)</text>
+    </g>
+  </g>
+
+  <!-- Crisp outer border -->
+  <rect x="1" y="1" width="1198" height="278" rx="18" ry="18" fill="none" stroke="#1E3A5F" stroke-width="2" />
+</svg>
