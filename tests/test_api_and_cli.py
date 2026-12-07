@@ -93,13 +93,22 @@ class ApiAndCliTest(unittest.TestCase):
             dict(mu_irc=True, rank_policy="headroom", mu_prediction="single_user"),
             dict(mu_irc=False, mu_prediction="receiver"),
             dict(mu_irc=True, srs_model="fixed_nmse", mu_prediction="receiver"),
+            dict(dmrs_symbols=3),
+            dict(dmrs_symbols=2, mu_irc=False, mu_prediction="single_user"),
+            dict(precoding="zf"),
+            dict(precoding="svd", codebook_subset="nonCoherent"),
+            dict(precoding="svd", full_power_mode="mode1"),
+            dict(precoding="codebook", codebook_subset="unknown"),
+            dict(precoding="codebook", full_power_mode="mode2"),
+            dict(ruu_mode="quadratic"),
+            dict(ruu_mode="linear", mu_irc=False, mu_prediction="single_user"),
         ]
         for kwargs in invalid_kwargs:
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 SimulationConfig(device="cpu", **kwargs)
 
     def test_presets_and_preset_config_overrides(self):
-        self.assertEqual(set(PRESETS), {"smoke", "quick", "outdoor_4mode", "mixed_210ue"})
+        self.assertEqual(set(PRESETS), {"smoke", "quick", "outdoor_4mode", "mixed_210ue", "high_fidelity"})
         smoke = preset_config("smoke", device="cpu", seeds=2, only_full=False)
         self.assertEqual(smoke.seeds, 2)
         self.assertEqual(smoke.traffic_modes, ("full_buffer", "ftp3"))
@@ -107,6 +116,12 @@ class ApiAndCliTest(unittest.TestCase):
         self.assertEqual(PRESETS["outdoor_4mode"].seeds, 10)
         self.assertEqual(PRESETS["outdoor_4mode"].users_per_sector, 10)
         self.assertEqual(PRESETS["mixed_210ue"].traffic_modes, ("full_buffer", "ftp3"))
+        hifi = PRESETS["high_fidelity"]
+        self.assertEqual(
+            (hifi.dmrs_symbols, hifi.ruu_mode, hifi.precoding, hifi.codebook_subset, hifi.full_power_mode),
+            (2, "linear", "codebook", "partialAndNonCoherent", "mode1"),
+        )
+        self.assertEqual(hifi.network_config().re_per_prb, 144)
         with self.assertRaises(ValueError):
             preset_config("nonexistent_preset")
         with self.assertRaises(ValueError):
@@ -260,6 +275,105 @@ class ApiAndCliTest(unittest.TestCase):
             self.assertEqual(captured[0].mu_prediction, "single_user")
             self.assertFalse(captured[0].outdoor_only)
             self.assertFalse(captured[0].outdoor_mixed_speeds)
+
+            # High-fidelity CLI smoke run (2-sym DMRS + linear Ruu + 3GPP codebook mode1) + --precoding svd override.
+            hf_out = Path(tmp) / "cli_hifi"
+            rc_hf = cli_main(
+                [
+                    "--preset",
+                    "high_fidelity",
+                    "--seeds",
+                    "1",
+                    "--users-per-sector",
+                    "2",
+                    "--warmup-slots",
+                    "5",
+                    "--measure-slots",
+                    "10",
+                    "--trace-slots",
+                    "0",
+                    "--no-floor-probe",
+                    "--device",
+                    dev,
+                    "--output",
+                    str(hf_out),
+                ]
+            )
+            self.assertEqual(rc_hf, 0)
+            hf_cfg = json.loads((hf_out / "configuration.json").read_text(encoding="utf8"))
+            self.assertEqual(hf_cfg["dmrs_symbols"], 2)
+            self.assertEqual(hf_cfg["ruu_mode"], "linear")
+            self.assertEqual(hf_cfg["precoding"], "codebook")
+            self.assertEqual(hf_cfg["codebook_subset"], "partialAndNonCoherent")
+            self.assertEqual(hf_cfg["full_power_mode"], "mode1")
+            self.assertEqual(hf_cfg["network"]["re_per_prb"], 144)
+            readme = (hf_out / "README.md").read_text(encoding="utf8")
+            self.assertIn("2-symbol (144 RE/PRB)", readme)
+            self.assertIn("`linear`", readme)
+            with patch("sls.api.run_simulation", side_effect=fake_run):
+                self.assertEqual(
+                    cli_main(["--preset", "high_fidelity", "--precoding", "svd", "--output", str(hf_out)]),
+                    0,
+                )
+            self.assertEqual(captured[-1].precoding, "svd")
+            self.assertEqual(captured[-1].full_power_mode, "full")
+
+        for bad_argv in (
+            ["--preset", "smoke", "--csi-sweep", "--workers", "0"],
+            ["--preset", "smoke", "--csi-sweep", "--workers", "5"],
+            ["--preset", "smoke", "--torch-threads", "0"],
+        ):
+            with self.subTest(argv=bad_argv), self.assertRaises(SystemExit) as ctx:
+                cli_main(bad_argv)
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_run_csi_sweep_parallel_workers_matches_serial_bit_for_bit(self):
+        dev = resolve_device("auto")
+        cfg = preset_config(
+            "high_fidelity",
+            device=dev,
+            seeds=1,
+            users_per_sector=2,
+            warmup_slots=5,
+            measurement_slots=10,
+            trace_slots=0,
+            floor_probe_ms=None,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out_serial = Path(tmp) / "serial"
+            out_parallel = Path(tmp) / "parallel"
+            for bad_workers in (0, 5, True):
+                with self.subTest(workers=bad_workers), self.assertRaises(ValueError):
+                    run_csi_sweep(cfg, out_serial, workers=bad_workers, generate_report=False, verbose=False)
+            with self.assertRaises(ValueError):
+                run_csi_sweep(cfg, out_serial, workers=2, torch_threads=0, generate_report=False, verbose=False)
+
+            res_serial = run_csi_sweep(
+                cfg, out_serial, resume=False, generate_report=False, verbose=False, workers=1
+            )
+            res_parallel = run_csi_sweep(
+                cfg, out_parallel, resume=False, generate_report=False, verbose=False, workers=2, torch_threads=2
+            )
+            for srs, dmrs in CSI_MODES:
+                key = case_name(srs, dmrs)
+                a = dict(res_serial["records"][key][0])
+                b = dict(res_parallel["records"][key][0])
+                for volatile in ("runtime_seconds", "payload_sha256"):
+                    a.pop(volatile, None)
+                    b.pop(volatile, None)
+                self.assertEqual(a, b, msg=f"Parallel workers=2 diverged from serial on {key}")
+
+            # Cache produced by workers=2 must be 100% resumable by workers=1 without re-simulating.
+            with patch("sls.api.simulate", side_effect=AssertionError("expected cache hit across worker counts")):
+                resumed = run_csi_sweep(
+                    cfg, out_parallel, resume=True, generate_report=False, verbose=False, workers=1
+                )
+            for srs, dmrs in CSI_MODES:
+                key = case_name(srs, dmrs)
+                self.assertEqual(
+                    resumed["records"][key][0]["cases"]["full_buffer"]["ue_bits"],
+                    res_serial["records"][key][0]["cases"]["full_buffer"]["ue_bits"],
+                )
 
 
 if __name__ == "__main__":

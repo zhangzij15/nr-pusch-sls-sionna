@@ -84,7 +84,7 @@ class HarqManager:
             _, token = self.awaiting_release.popleft()
             traffic.release(token)
 
-    def plan(self, ul_index, active_unreserved, *, retry_allowed=None, spatial_retries=False):
+    def plan(self, ul_index, active_unreserved, *, retry_allowed=None, spatial_retries=False, fd_occ=False):
         if self._slot is not None:
             raise RuntimeError("Finish the previous HARQ scheduling decision before planning again")
         self._slot = ul_index
@@ -105,8 +105,14 @@ class HarqManager:
                 continue
             eligible[ue] = False
             group = 15
+            if spatial_retries and fd_occ and (
+                    tb.rank == 1 and tb.dmrs_port_start not in (0, 1, 2, 3)
+                    or tb.rank == 2 and tb.dmrs_port_start not in (0, 2)
+                    or tb.rank in (3, 4) and tb.dmrs_port_start != 0):
+                raise ValueError("invalid FD-OCC port reservation")
             if spatial_retries and tb.rank in (1, 2):
-                group = 3 << tb.dmrs_port_start
+                width = (1 << tb.rank) - 1 if fd_occ else 3
+                group = width << tb.dmrs_port_start
             if ue in self._retries or (busy[sector, tb.prbs] & group).any():
                 continue
             self._retries[ue] = tb

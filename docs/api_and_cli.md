@@ -8,7 +8,7 @@
 
 - [1. 命令行接口（CLI）与常见场景速查](#1-命令行接口cli与常见场景速查)
 - [2. 内置预设（`PRESETS`）对照表](#2-内置预设presets对照表)
-- [3. 完整 CLI 参数分组手册（40 项）](#3-完整-cli-参数分组手册40-项)
+- [3. 完整 CLI 参数分组手册（47 项）](#3-完整-cli-参数分组手册47-项)
 - [4. Python 高层编程接口](#4-python-高层编程接口)
 - [5. 输出目录、断点续跑与数据模式](#5-输出目录断点续跑与数据模式)
 
@@ -31,6 +31,7 @@ pusch-sls [OPTIONS]          # 通过 `pip install -e .` 安装后可用
 | **5 秒冒烟验证环境与端到端链路** | `python run_pusch_sls.py --preset smoke --output results/smoke_demo` |
 | **2 种子快速 4 工况 CSI 对照扫描** | `python run_pusch_sls.py --preset quick --csi-sweep --output results/quick_4mode` |
 | **完整复现 10 种子 210 UE 室外 4 条件基准** | `python run_pusch_sls.py --preset outdoor_4mode --csi-sweep --device cuda:0 --output results/outdoor_4mode_full --resume` |
+| **运行高保真模式（双符号 DMRS + 线性 `R_uu` + 3GPP 码本，2 路共享信道并行）** | `python run_pusch_sls.py --preset high_fidelity --csi-sweep --workers 2 --device cuda:0 --output results/hifi_4mode --resume` |
 | **单工况自定义功控并在 CPU 上运行** | `python run_pusch_sls.py --preset quick --srs-csi rce --dmrs-csi rce --p0-dbm -100 --device cpu --output results/custom_p0` |
 | **不重跑仿真，仅从已有目录重绘图表与报告** | `python run_pusch_sls.py --report-only --output results/outdoor_4mode_full` |
 | **查看全部内置预设及核心参数摘要** | `python run_pusch_sls.py --list-presets` |
@@ -46,33 +47,39 @@ pusch-sls [OPTIONS]          # 通过 `pip install -e .` 安装后可用
 | `smoke` | `1` (`42`) | `2` (`42`) | `10 / 20` | 室外 3/30 km/h · Full-Buffer | `mu_irc=True`, `pilot_ls`, `nr_ls`, `receiver` | `(-96, 0.8)` · `capacity` | 安装验收与快速冒烟（数秒） |
 | `quick` | `2` (`42..43`) | `4` (`84`) | `200 / 400` | 室外 3/30 km/h · Full-Buffer | `mu_irc=True`, `pilot_ls`, `nr_ls`, `receiver` | `(-96, 0.8)` · `capacity` | 调参预演与快速 4 工况对比 |
 | `outdoor_4mode` | `10` (`42..51`) | `10` (`210`) | `8000 / 8000` | 室外 3/30 km/h · Full-Buffer | `mu_irc=True`, `pilot_ls`, `nr_ls`, `receiver` | `(-96, 0.8)` · `capacity` | 完整 10 种子室外基准复现 |
+| `high_fidelity` | `2` (`42..43`) | `10` (`210`) | `8000 / 8000` | 室外 3/30 km/h · Full-Buffer | `dmrs=2 (144 RE)`, `ruu=linear`, `codebook (partialAndNonCoherent/mode1)` | `(-96, 0.8)` · `capacity` | 双符号 FD-OCC + 色散线性 `R_uu` + 3GPP 码本高保真对照 |
 | `mixed_210ue` | `10` (`42..51`) | `10` (`210`) | `800 / 5000` | 80% 室内 / 20% 室外 · FB + FTP3 | `mu_irc=False`, `fixed_nmse`, `nr_ls`, `single_user` (`rce/ice`) | `(-102, 0.9)` · `headroom` | 混合室内外多业务功控对比 |
 
 > 补充差异：`smoke` 与 `mixed_210ue` 默认关闭诊断窗与探针门控（`trace_slots=0`, `floor_probe_ms=None`）；`quick` 与 `outdoor_4mode` 默认启用 `floor_probe_ms=400.0` 及 `trace_slots=200` / `2000`。
 
 ---
 
-## 3. 完整 CLI 参数分组手册（40 项）
+## 3. 完整 CLI 参数分组手册（47 项）
 
-以下 5 组表格涵盖 [`sls/api.py`](../sls/api.py) `build_arg_parser()` 定义的全部 40 个 CLI 标志（含 `BooleanOptionalAction` 的肯定/否定成对形式）。
+以下 5 组表格涵盖 [`sls/api.py`](../sls/api.py) `build_arg_parser()` 定义的全部 47 个 CLI 标志（含 `BooleanOptionalAction` 的肯定/否定成对形式）。
 
 ### 3.1 预设与扫描模式（5 项）
 
 | 参数 | 类型 / 可选值 | 说明 |
 | --- | --- | --- |
-| `--preset` | `{smoke, quick, outdoor_4mode, mixed_210ue}` | 选用内置预设配置作为基准 |
+| `--preset` | `{smoke, quick, outdoor_4mode, high_fidelity, mixed_210ue}` | 选用内置预设配置作为基准 |
 | `--list-presets` | flag | 打印全部内置预设摘要并退出 |
 | `--csi-sweep` | flag | 在相同信道撒点上运行全部 4 种成对 `(SRS ICE/RCE) × (DMRS ICE/RCE)` 模式并生成总对照报告 |
 | `--srs-csi` | `{ice, rce}` | 单模式下的 SRS 信道估计模式（默认随基准配置） |
 | `--dmrs-csi` | `{ice, rce}` | 单模式下的 DM-RS 信道估计模式（默认随基准配置） |
 
-### 3.2 物理模型与接收机（7 项）
+### 3.2 物理模型与接收机（12 项）
 
 | 参数 | 类型 / 可选值 | 说明 |
 | --- | --- | --- |
 | `--srs-model` | `{pilot_ls, fixed_nmse}` | TS 38.211 物理导频估计（含邻区污染）或固定 `-15 dB` NMSE 对比抽象 |
 | `--dmrs-model` | `{nr_ls, legacy_ls}` | TS 38.211 Type-1 导频估计或传统高斯投影近似 |
-| `--mu-irc` / `--no-mu-irc` | bool | 启用/关闭 16 维波束域联合 MMSE-IRC 接收机与同扇区双用户配对 |
+| `--dmrs-symbols` | `{1, 2}` | 前置 Type-1 DM-RS 符号数：`1`（156 RE/PRB，单/双 UE 配对）或 `2`（144 RE/PRB 实测校准，FD-OCC 最多 4 UE 共享） |
+| `--precoding` | `{svd, codebook}` | 上行预编码模式：宽带连续 SVD 特征基或 3GPP TS 38.211 4 端口 TPMI 码本 |
+| `--codebook-subset` | `{fullyAndPartialAndNonCoherent, partialAndNonCoherent, nonCoherent}` | TS 38.331 码本子集（需 `--precoding codebook`） |
+| `--full-power-mode` | `{full, mode1}` | TS 38.213 §7.1.1 上行功率缩放：`full`（理想总功率）或 `mode1`（$\rho/4$ 单 PA 限幅，需 `--precoding codebook`） |
+| `--ruu-mode` | `{flat, linear}` | DM-RS 残差协方差零空间：`flat`（`24×sym` DoF）或 `linear`（线性频域斜率正交补，`12×sym` DoF，防色散自零陷） |
+| `--mu-irc` / `--no-mu-irc` | bool | 启用/关闭 16 维波束域联合 MMSE-IRC 接收机与同扇区多用户复用 |
 | `--mu-prediction` | `{receiver, single_user}` | 接收机匹配多用户联合预测（因果 `R_uu` + $J_0^2$ 老化）或传统单用户预测 |
 | `--rank-policy` | `{capacity, goodput, headroom}` | 空间秩选择策略（启用 `--mu-irc` 时须为 `capacity`） |
 | `--channel-model` | `{exact, four-group}` | 精确逐路径多普勒信道（`R19ExactChannel`）或非服务 4 组多普勒聚类加速信道 |
@@ -105,19 +112,22 @@ pusch-sls [OPTIONS]          # 通过 `pip install -e .` 安装后可用
 | `--max-power-dbm` | float | 终端最大总发射功率上限 $P_{\max}$（dBm） |
 | `--noise-figure-db` | float | 基站接收机噪声系数 NF（dB） |
 
-### 3.5 设备、输出与断点续跑（5 项）
+### 3.5 设备、并发、输出与断点续跑（7 项）
 
 | 参数 | 类型 / 可选值 | 说明 |
 | --- | --- | --- |
 | `--device` | str | 计算设备：`auto`（有 CUDA 自动选 `cuda:0`，否则 `cpu`）、`cpu`、`cuda` 或 `cuda:<idx>` |
+| `--workers` | int (`1..4`) | `--csi-sweep` 模式下同一种子内共享单份只读信道并发推进的 CSI 模式数（默认 `1`；8 GB GPU 推荐 `2`，实测提速 `1.33–1.40×` 且与串行逐比特一致） |
+| `--torch-threads` | int (`>= 1`) | 覆写 PyTorch CPU 算子内线程数（默认串行 `3` / 并行 `4`） |
 | `--output` | path | 结果输出目录；省略时自动生成至 `results/<preset_or_tag>_<mode>` |
-| `--resume` / `--no-resume` | bool | 默认启用 `--resume`，自动复用通过哈希与指纹校验的已有 `seeds/seed_<N>.json` |
+| `--resume` / `--no-resume` | bool | 默认启用 `--resume`，自动复用通过哈希与指纹校验的已有 `seeds/seed_<N>.json`（`--workers` 不同也完全互通） |
 | `--report-only` | flag | 不运行仿真，仅从 `--output` 已有种子重新生成图、CSV、JSON 与 Markdown 报告（须配合 `--output`） |
 
 > [!TIP]
 > **CLI 自动联动规则**（见 [`sls/api.py`](../sls/api.py) `cli_main`）：为避免逐项手填依赖参数，CLI 在检测到以下覆写时自动对齐关联字段：
-> - 显式传入 `--no-mu-irc` 且未指定 `--mu-prediction` → 自动设为 `single_user`；
-> - 显式传入 `--srs-model fixed_nmse` 且未指定 `--mu-prediction` → 自动设为 `single_user`；
+> - 显式传入 `--no-mu-irc` 且未指定 `--mu-prediction`/`--ruu-mode`/`--dmrs-symbols` → 自动设为 `single_user`/`flat`/`1`；
+> - 显式传入 `--srs-model fixed_nmse` 且未指定 `--mu-prediction`/`--dmrs-symbols` → 自动设为 `single_user`/`1`；
+> - 显式传入 `--precoding svd` 且未指定 `--codebook-subset`/`--full-power-mode` → 自动重置为默认全集与 `full`；
 > - 显式传入 `--no-outdoor-only` 且未指定 `--outdoor-mixed-speeds` → 自动设为 `False`。
 
 ---
@@ -147,7 +157,7 @@ pusch-sls [OPTIONS]          # 通过 `pip install -e .` 安装后可用
 > - `trace_slots > 0` 时，`trace_slots` 与 `warmup_slots` 均须为 TDD 周期 `5` 的整数倍。
 
 <details>
-<summary>展开查看 <code>SimulationConfig</code> 全部 26 个字段默认值</summary>
+<summary>展开查看 <code>SimulationConfig</code> 全部 31 个字段默认值</summary>
 
 | 字段 | 默认值 | 字段 | 默认值 |
 | --- | --- | --- | --- |
@@ -164,6 +174,9 @@ pusch-sls [OPTIONS]          # 通过 `pip install -e .` 安装后可用
 | `noise_figure_db` | `5.0` | `min_mcs` | `0` |
 | `rank_policy` | `"capacity"` | `floor_probe_ms` | `400.0` |
 | `traffic_modes` | `("full_buffer",)` | `trace_slots` | `2000` |
+| `dmrs_symbols` | `1` | `precoding` | `"svd"` |
+| `codebook_subset` | `"fullyAndPartialAndNonCoherent"` | `full_power_mode` | `"full"` |
+| `ruu_mode` | `"flat"` | | |
 
 </details>
 
@@ -173,8 +186,8 @@ pusch-sls [OPTIONS]          # 通过 `pip install -e .` 安装后可用
 | --- | --- | --- |
 | `PRESETS` / `preset_config(name, **overrides)` | [`sls/api.py`](../sls/api.py) | 基于内置预设生成 `SimulationConfig`，支持覆写任意字段及 `only_full` 别名 |
 | `resolve_device(device)` | [`sls/api.py`](../sls/api.py) | 规范化 `auto` / `cpu` / `cuda` / `cuda:<idx>` 设备字符串 |
-| `run_simulation(config, output_dir=None, *, resume=True, generate_report=True, verbose=True)` | [`sls/api.py`](../sls/api.py) | 运行单一 `(srs_csi, dmrs_csi)` 配置；`output_dir=None` 为纯内存模式；返回 `{"configuration", "records", "summary", ["output_dir"]}` |
-| `run_csi_sweep(config, output_dir, *, resume=True, generate_report=True, verbose=True)` | [`sls/api.py`](../sls/api.py) | 在相同物理撒点上运行全部 4 种成对模式并生成子目录与总对照报告；返回 `{"output_dir", "modes", "records", "summary"}` |
+| `run_simulation(config, output_dir=None, *, resume=True, generate_report=True, verbose=True, torch_threads=None)` | [`sls/api.py`](../sls/api.py) | 运行单一 `(srs_csi, dmrs_csi)` 配置；`output_dir=None` 为纯内存模式；返回 `{"configuration", "records", "summary", ["output_dir"]}` |
+| `run_csi_sweep(config, output_dir, *, resume=True, generate_report=True, verbose=True, workers=1, torch_threads=None)` | [`sls/api.py`](../sls/api.py) | 在相同物理撒点上运行全部 4 种成对模式（支持 `workers=1..4` 共享信道并发且逐比特一致）并生成子目录与总对照报告；返回 `{"output_dir", "modes", "records", "summary"}` |
 | `cli_main(argv=None)` | [`sls/api.py`](../sls/api.py) | 以编程方式调用完整命令行入口，返回进程退出码 `0` |
 | `summarize_single_run(rows, *, traffic="full_buffer", config=None)` | [`sls/reporting.py`](../sls/reporting.py) | 聚合 UE 分位数、均值、系统吞吐量、零速率比例、初传/总 BLER、秩占比、分速度统计及可选 MU/SRS/Oracle 诊断 |
 | `summarize_csi_sweep(output_dir, *, traffic="full_buffer")` | [`sls/reporting.py`](../sls/reporting.py) | 跨 4 子目录校验 `drop_fingerprint_sha256` 与种子一致性，返回 `(summary_dict, curves_dict)` |
@@ -184,6 +197,7 @@ pusch-sls [OPTIONS]          # 通过 `pip install -e .` 安装后可用
 | `load_seed_records` / `read_seed` / `verify_saved_ecdf` / `seed_payload_sha256` | [`sls/reporting.py`](../sls/reporting.py) | 种子读取、SHA-256 载荷校验与 ECDF CSV 逐阶梯精度核验（容差 `1e-12`） |
 | `CSI_MODES` / `case_name` / `step_points` / `ecdf_quantiles` / `parameter_text` / `power_signature` | [`sls/reporting.py`](../sls/reporting.py) | 模式命名、阶梯 ECDF 工具与 `-0.0` 规范化参数标签工具 |
 | `simulate` / `draw_channel` / `drop_fingerprint` / `simulation_hash` / `TrafficCase` / `BANDS` / `FREQUENCIES` / `NETWORK` / `SimConfig` | [`sls/engine.py`](../sls/engine.py) / [`sls/config.py`](../sls/config.py) | 底层单种子执行引擎、信道抽样、物理指纹与代码版本哈希接口 |
+| `CODEBOOK_SUBSETS` / `FULL_POWER_MODES` / `codebook_matrices` / `select_tpmi` | [`sls/r19_ul_codebook.py`](../sls/r19_ul_codebook.py) | 3GPP TS 38.211 4 端口 62-TPMI 上行码本查询与宽带加权容量最优 TPMI 选择器 |
 
 ### 4.3 Runnable Python 示例
 
@@ -259,7 +273,7 @@ print(
 
 1. JSON 可解析且 `payload_sha256` 与 `seed_payload_sha256(record)` 完全一致；
 2. `seed`、`srs_csi`、`dmrs_csi`、`srs_model` 及完整 `signature`（`seed_signature_prefix + ["srs-<mode>", "dmrs-<mode>"]`）完全匹配；
-3. `signature[0]` 携带的 `simulation_sha256` 一致（覆盖 [`sls/engine.py`](../sls/engine.py)、全部启用的核心 `sls/` 模块源码、3 份 `sls/data/*.json`、Sionna `PDSCH_table1.json` 及 `sionna`/`torch`/`numpy`/`scipy` 版本号）；
+3. `signature[0]` 携带的 `simulation_sha256` 一致（覆盖 [`sls/engine.py`](../sls/engine.py)、全部启用的核心 `sls/` 模块源码、对应 RE/PRB 校准 `sls/data/*.json`、Sionna `PDSCH_table1.json` 及 `sionna`/`torch`/`numpy`/`scipy` 版本号）；
 4. `warmup_seconds`、`measurement_seconds`、`device`、业务集及 UE 总数一致，且能通过 `summarize_single_run` 完整性校验；
 5. 在 `--csi-sweep` 模式下，4 种模式在同一 `seed` 上必须具有完全相同的 64 位十六进制 `drop_fingerprint_sha256`，确保成对统计严格基于同一物理撒点。
 

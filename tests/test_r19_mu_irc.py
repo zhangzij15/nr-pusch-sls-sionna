@@ -200,6 +200,74 @@ class MultiuserIrcTest(unittest.TestCase):
                                   dmrs_csi="rce", **kwargs)
         torch.testing.assert_close(a, replay.flip(0))
 
+    def test_external_port_mapping_supports_double_dmrs_wide_ports_and_guards(self):
+        dtype = torch.complex128
+        g = torch.Generator().manual_seed(314)
+        local = torch.randn((2, 2, 8, 4), dtype=dtype, generator=g)
+        external = torch.randn((2, 2, 8, 8), dtype=dtype, generator=g)
+        external[0, ..., :4] = 0
+        external[1, ..., 4:] = 0
+        mask = torch.ones((2, 4), dtype=torch.bool)
+        grids, _ = _training_pilots((9,), 2, 7, torch.device("cpu"), dmrs_symbols=2)
+        ext_map_2d = np.array([[0, 1, 2, 3], [0, 1, 4, 5]], dtype=int)
+        ext_map_3d = np.broadcast_to(ext_map_2d, (2, 2, 4)).copy()
+        tx_cell0 = grids[0, :, :, 0, [0, 1, 2, 3]].to(dtype)
+        tx_cell1 = grids[0, :, :, 1, [0, 1, 4, 5]].to(dtype)
+        tx_all = torch.cat((tx_cell0, tx_cell1), dim=-2)
+        own = torch.stack((tx_cell0, tx_cell1), dim=0)
+        obs = external.unsqueeze(-3) @ tx_all.unsqueeze(0) + local.unsqueeze(-3) @ own
+        kw = dict(band_prbs=(9,), slot=7, seed=19, dmrs_csi="rce", num_cells=2,
+                  dmrs_symbols=2, port_mapping=ext_map_2d, return_diagnostics=True)
+        out_2d, diag_2d = mu_pusch_sinr(local, external, mask, [0, 0], [0, 1],
+                                        external_port_mapping=ext_map_2d, **kw)
+        out_3d, diag_3d = mu_pusch_sinr(local, external, mask, [0, 0], [0, 1],
+                                        external_port_mapping=ext_map_3d, **kw)
+        out_ref, diag_ref = mu_pusch_sinr(local, external, mask, [0, 0], [0, 1],
+                                          pilot_observation=obs, **kw)
+        torch.testing.assert_close(out_2d, out_ref)
+        torch.testing.assert_close(out_3d, out_ref)
+        torch.testing.assert_close(diag_2d["covariance_nmse"], diag_ref["covariance_nmse"])
+        torch.testing.assert_close(diag_3d["ls_nmse"], diag_ref["ls_nmse"])
+        with self.assertRaises(ValueError):
+            mu_pusch_sinr(local, external, mask, [0, 0], [0, 1],
+                          pilot_observation=obs, external_port_mapping=ext_map_2d, **kw)
+
+    def test_linear_ruu_mode_nulls_linear_slope_preserves_white_noise_and_cuts_dispersive_leakage(self):
+        rng = torch.Generator().manual_seed(2026)
+        df_subcarrier = (torch.arange(12, dtype=torch.float64) - 5.5) / 2.0
+        offset_hz = (torch.arange(12, dtype=torch.float64) - 5.5) * 30000.0
+        for dmrs_symbols in (1, 2):
+            grids_f, null_f = _training_pilots((13,), 2, 5, torch.device("cpu"), dmrs_symbols, "flat")
+            grids_l, null_l = _training_pilots((13,), 2, 5, torch.device("cpu"), dmrs_symbols, "linear")
+            torch.testing.assert_close(grids_f, grids_l)
+            q_flat = null_f[0, 0, :, 1].to(torch.complex128)
+            q_lin = null_l[0, 0, :, 1].to(torch.complex128)
+            self.assertEqual(q_lin.shape, (3, 12 * dmrs_symbols, 4 * dmrs_symbols))
+            eye = torch.eye(4 * dmrs_symbols, dtype=torch.complex128).expand(3, -1, -1)
+            torch.testing.assert_close(q_lin.mH @ q_lin, eye, rtol=1e-6, atol=1e-6)
+            df_full = df_subcarrier.repeat(dmrs_symbols)
+            for ports in (([0, 1, 2, 3],) if dmrs_symbols == 1 else ([0, 1, 2, 3], [0, 1, 4, 5])):
+                own = grids_l[0, 0, :, 1, ports].to(torch.complex128)
+                h0 = torch.randn((3, 8, 4), dtype=torch.complex128, generator=rng)
+                h1 = torch.randn((3, 8, 4), dtype=torch.complex128, generator=rng)
+                y_linear = h0 @ own + h1 @ (own * df_full)
+                leak_lin = (y_linear @ q_lin).abs().square().sum() / y_linear.abs().square().sum()
+                self.assertLess(leak_lin.item(), 1e-12)
+            own03 = grids_l[0, 0, :, 1, :4].to(torch.complex128)
+            h_base = torch.randn((3, 8, 4), dtype=torch.complex128, generator=rng)
+            for tau_s, min_reduction_db in ((0.3e-6, 20.0), (1.5e-6, 9.0)):
+                phase = torch.exp(-2j * torch.pi * tau_s * offset_hz).repeat(dmrs_symbols)
+                y_disp = (h_base @ own03) * phase
+                leak_disp_flat = (y_disp @ q_flat).abs().square().sum() / y_disp.abs().square().sum()
+                leak_disp_lin = (y_disp @ q_lin).abs().square().sum() / y_disp.abs().square().sum()
+                self.assertGreater(10.0 * np.log10((leak_disp_flat / leak_disp_lin).item()), min_reduction_db)
+            local = torch.randn((1, 2, 8, 4), dtype=torch.complex64, generator=rng)
+            ext = torch.zeros_like(local)
+            _, diag = mu_pusch_sinr(local, ext, [[1, 1, 1, 1]], [0], [0], band_prbs=(13,), slot=5,
+                                    seed=11, dmrs_csi="rce", num_cells=1, dmrs_symbols=dmrs_symbols,
+                                    ruu_mode="linear", return_diagnostics=True)
+            self.assertEqual(diag["covariance_snapshots"], 12 * dmrs_symbols)
+
 
 if __name__ == "__main__":
     unittest.main()

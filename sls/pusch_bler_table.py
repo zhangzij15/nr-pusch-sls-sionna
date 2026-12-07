@@ -14,15 +14,20 @@ DATA = Path(__file__).parent / "data" / "pusch_cb_awgn.json"
 MAX_BG2_CB_BITS = 3840
 
 
-@lru_cache(maxsize=1)
-def measured_grant_profiles():
+@lru_cache(maxsize=4)
+def measured_grant_profiles(re_per_prb=156):
     """Independent AWGN fits for the three calibrated single-code-block grants."""
-    data = json.loads((DATA.parent / "r19_grant_awgn.json").read_text(encoding="utf8"))
+    if (isinstance(re_per_prb, bool) or not isinstance(re_per_prb, (int, np.integer))
+            or int(re_per_prb) not in (156, 144)):
+        raise ValueError("Measured exact-grant PUSCH calibration exists only for 156 or 144 data RE/PRB")
+    re_per_prb = int(re_per_prb)
+    name = "r19_grant_awgn.json" if re_per_prb == 156 else "r19_grant_awgn_144.json"
+    data = json.loads((DATA.parent / name).read_text(encoding="utf8"))
     profiles = tuple(data["curves"])
     if sorted(row["mcs"] for row in profiles) != [4, 14, 19]:
         raise ValueError("Incomplete exact-grant PUSCH calibration")
     for row in profiles:
-        if (row["coded_bits"] != 13 * 156 * row["qm"] or row["cb_bits"] <= 0 or row["tbs_bits"] <= 0
+        if (row["coded_bits"] != 13 * re_per_prb * row["qm"] or row["cb_bits"] <= 0 or row["tbs_bits"] <= 0
                 or not np.isfinite([row["midpoint_db"], row["logit_slope_per_db"]]).all()
                 or row["logit_slope_per_db"] <= 0):
             raise ValueError(f"Invalid exact-grant PUSCH calibration for MCS {row['mcs']}")

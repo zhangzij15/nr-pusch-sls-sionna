@@ -2,8 +2,8 @@
 
 Train on the representative PRB and two adjacent PRBs within each half-band.
 Fit the central data PRB using noise-adaptive smoothing across the three
-local PRBs. Covariance training uses the orthogonal complement of all
-four home DM-RS ports on each PRB, including unused home ports.
+local PRBs. Covariance training removes the four home frequency-domain
+codes per PRB and DM-RS symbol, including unused codes.
 """
 from functools import lru_cache
 
@@ -14,23 +14,30 @@ from sionna.phy.mimo import lmmse_matrix
 from .r19_dmrs import DMRS_NOISE_VARIANCE, representative_prbs, type1_pilot_grids
 
 
-@lru_cache(maxsize=32)
-def _training_pilots(widths, num_cells, slot_in_frame, device):
+@lru_cache(maxsize=64)
+def _training_pilots(widths, num_cells, slot_in_frame, device, dmrs_symbols=1, ruu_mode="flat"):
     if min(widths) < 6:
         raise ValueError("Three covariance-training PRBs must fit in each half-band")
+    if ruu_mode not in ("flat", "linear"):
+        raise ValueError("ruu_mode must be 'flat' or 'linear'")
     prbs = representative_prbs(widths)[:, None] + np.array([-1, 0, 1])
-    pilot = type1_pilot_grids(prbs.ravel(), num_cells, slot_in_frame)
-    pilot = pilot.reshape(len(widths), 2, 3, num_cells, 4, 12)
-    # Noise in an orthonormal complement has unit variance in each of its
-    # eight independent coordinates. The central LS observation is orthogonal
-    # to all of them, so its thermal errors do not train its own IRC weights.
-    # Keep the two disjoint frequency combs in separate residual strata.
-    # Mixing their snapshots hides the heteroscedasticity of a 1/2-layer interferer.
-    nullspace = np.zeros((*pilot.shape[:-2],12,8), dtype=np.complex64)
+    pilot = type1_pilot_grids(prbs.ravel(), num_cells, slot_in_frame, dmrs_symbols)
+    pilot = pilot.reshape(len(widths), 2, 3, num_cells, 4 * dmrs_symbols, 12 * dmrs_symbols)
+    # Project each symbol separately so time evolution in the home CFR does
+    # not leak into the residual. On a given symbol time-OCC only changes a
+    # port's sign, so ports 0–3 span all home pilot signals on that symbol.
+    # Keep the disjoint combs as separate strata for covariance shrinkage.
+    cols = 2 if ruu_mode == "linear" else 4
+    nullspace = np.zeros((*pilot.shape[:-2], 12 * dmrs_symbols, 2 * cols * dmrs_symbols), dtype=np.complex64)
+    df = np.array([-2.5, -1.5, -0.5, 0.5, 1.5, 2.5], dtype=np.float64)
     for comb in (0, 1):
-        x = pilot[..., 2*comb:2*comb+2, comb::2]
-        q, _ = np.linalg.qr(x.conj().swapaxes(-1,-2).astype(np.complex128), mode="complete")
-        nullspace[..., comb::2, 4*comb:4*comb+4] = q[..., 2:]
+        for symbol in range(dmrs_symbols):
+            tones = slice(12 * symbol + comb, 12 * (symbol + 1), 2)
+            first = cols * (comb * dmrs_symbols + symbol)
+            x = pilot[..., 2*comb:2*comb+2, tones]
+            basis = x if ruu_mode == "flat" else np.concatenate((x, x * df), axis=-2)
+            q, _ = np.linalg.qr(basis.conj().swapaxes(-1, -2).astype(np.complex128), mode="complete")
+            nullspace[..., tones, first:first+cols] = q[..., 6 - cols:]
     return torch.as_tensor(pilot, device=device), torch.as_tensor(nullspace.copy(), device=device)
 
 
@@ -74,16 +81,17 @@ def covariance_from_snapshots(samples, *, strata=1, return_sample=False):
     return (cov, weight, sample_cov) if return_sample else (cov, weight)
 
 
-def estimate_from_pilots(observation, own_pilots, nullspace, active, *, return_sample=False):
+def estimate_from_pilots(observation, own_pilots, nullspace, active, *, return_sample=False, port_mapping=None):
     """Fit the home channel and external covariance from received pilots only.
 
-    Shapes are [..., 3 PRBs, d, 12 RE], [..., 3, 4 ports, 12],
-    [..., 3, 12, 8 residual dimensions], and [..., 4 ports].
+    Shapes are [..., 3 PRBs, d, 12*symbols], [..., 3, 4 ports, 12*symbols],
+    [..., 3, 12*symbols, residual dimensions], and [..., 4 ports].
     """
     # [PRB,beam,comb,residual] -> [beam,comb*PRB*residual].
-    projected = (observation @ nullspace).unflatten(-1,(2,4))
+    projected = (observation @ nullspace).unflatten(-1,(2,-1))
     residual = projected.movedim(-4,-2).flatten(-3)
-    per_prb = (observation @ own_pilots.mH) * DMRS_NOISE_VARIANCE
+    variance = DMRS_NOISE_VARIANCE / (own_pilots.shape[-1] // 12)
+    per_prb = (observation @ own_pilots.mH) * variance
     left, center, right = per_prb.unbind(-3)
     curvature = center - .5*(left + right)
     # The centre-minus-neighbours LS contrast has 3/2 times the noise
@@ -91,7 +99,12 @@ def estimate_from_pilots(observation, own_pilots, nullspace, active, *, return_s
     # only smooth the noise fraction of the observed contrast. The flat
     # case pools all three equally; coherent curvature is retained.
     projected_power = projected.abs().square().sum(-3).mean((-3,-1))
-    noise = (1.5 * DMRS_NOISE_VARIANCE * projected_power).repeat_interleave(2, dim=-1)
+    # Scale the LS noise by the observation's comb. The wide double-symbol
+    # set occupies comb 0 exclusively, including its time-OCC ports.
+    noise = (1.5 * variance * projected_power).repeat_interleave(2, dim=-1)
+    if port_mapping is not None:
+        comb = (port_mapping % 4) // 2
+        noise = (1.5 * variance * projected_power).gather(-1, comb[:, None, :].expand_as(noise))
     contrast = curvature.abs().square().sum(-2)
     smooth = (noise / contrast.clamp_min(torch.finfo(contrast.dtype).tiny)).clamp(max=1.)
     ls = (center - (2./3.) * smooth.unsqueeze(-2) * curvature) * active.unsqueeze(-2)
@@ -134,16 +147,17 @@ def data_sinr(weights, local, external, gain_estimate=None, modulation_order=2, 
 def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
                   slot, seed, dmrs_csi, num_cells, modulation_order=2, external_timing_s=None, pilot_local=None, pilot_external=None,
                   pilot_observation=None, physical_ports=None,
-                  return_diagnostics=False, covariance_observer=None, secondary_data=None, additional_data=None):
+                  return_diagnostics=False, covariance_observer=None, secondary_data=None, additional_data=None,
+                  dmrs_symbols=1, port_mapping=None, external_port_mapping=None, ruu_mode="flat"):
     """Synthesize received pilots, train joint IRC, then measure actual SINR.
 
     local [V,2,d,4], external [V,2,d,4*num_cells] are true effective data
     channels in the supplied semi-unitary receive basis, in thermal-noise
-    units. Pack up to two home UEs on disjoint port subsets within 0..3;
-    pad unused ports with zero. External is indexed by sector*4+port; padding
+    units. Pack up to four local layers on disjoint logical slots 0..3;
+    pad unused slots with zero. External is indexed by sector*4+logical slot; padding
     and all serving-sector columns must be zero. local_active [V,4] masks
     unused ports. bands and cells are [V]. ICE uses ideal home CSI only.
-    pilot_observation [V,2,3,d,12] supplies the noiseless, exact per-RE DMRS
+    pilot_observation [V,2,3,d,12*dmrs_symbols] supplies the noiseless, exact per-RE DMRS
     samples. Controlled tests can omit it and supply PRB-flat channels via
     pilot_local and pilot_external. Omitting all three uses the data channels.
     additional_data supplies later samples with the same layout as local and
@@ -152,17 +166,39 @@ def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
     """
     if dmrs_csi not in ("ice", "rce"):
         raise ValueError("dmrs_csi must be 'ice' or 'rce'")
+    if ruu_mode not in ("flat", "linear"):
+        raise ValueError("ruu_mode must be 'flat' or 'linear'")
     device, dtype = local.device, local.dtype
     widths = tuple(int(b) for b in band_prbs)
     bands = torch.as_tensor(bands, dtype=torch.long, device=device)
     cells = torch.as_tensor(cells, dtype=torch.long, device=device)
     active = torch.as_tensor(local_active, dtype=torch.bool, device=device)[:, None, :]
     d = local.shape[-2]
-    grids, complements = _training_pilots(widths, num_cells, int(slot) % 20, device)
+    dmrs_symbols = int(dmrs_symbols)
+    re_count = 12 * dmrs_symbols
+    grids, complements = _training_pilots(widths, num_cells, int(slot) % 20, device, dmrs_symbols, ruu_mode)
     own = grids[bands, :, :, cells].to(dtype)
+    if port_mapping is None:
+        own = own[..., :4, :]
+    else:
+        port_mapping = torch.as_tensor(port_mapping, dtype=torch.long, device=device)
+        if port_mapping.shape != (len(cells), 4) or ((port_mapping < 0) | (port_mapping >= own.size(-2))).any():
+            raise ValueError("Provide one valid DMRS port for each local layer slot")
+        index = port_mapping[:, None, None, :, None].expand(-1, 2, own.size(2), -1, re_count)
+        own = own.gather(-2, index)
     nullspace = complements[bands, :, :, cells].to(dtype)
     if pilot_observation is None:
-        tx_pilots = grids[bands].to(dtype).flatten(-3, -2)
+        if external_port_mapping is None:
+            tx_pilots = grids[bands, ..., :4, :].to(dtype).flatten(-3, -2)
+        else:
+            ext_ports = torch.as_tensor(external_port_mapping, dtype=torch.long, device=device)
+            if ext_ports.ndim == 2 and ext_ports.shape == (num_cells, 4):
+                ext_ports = ext_ports.unsqueeze(0).expand(len(cells), -1, -1)
+            if (ext_ports.shape != (len(cells), num_cells, 4)
+                    or ((ext_ports < 0) | (ext_ports >= grids.size(-2))).any()):
+                raise ValueError("Provide four valid DMRS ports for each external cell")
+            ext_index = ext_ports[:, None, None, :, :, None].expand(-1, 2, grids.size(2), -1, -1, re_count)
+            tx_pilots = grids[bands].gather(-2, ext_index).to(dtype).flatten(-3, -2)
         if (pilot_local is None) != (pilot_external is None):
             raise ValueError("Supply both three-PRB training channels together")
         if pilot_local is None:
@@ -175,47 +211,53 @@ def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
             delay = torch.as_tensor(external_timing_s, device=device, dtype=local.real.dtype)
             if delay.shape != (len(cells), external.size(-1)):
                 raise ValueError("Provide one serving-referenced delay per victim and foreign port")
-            offset_hz = 30000. * (torch.arange(12, device=device, dtype=local.real.dtype) - 5.5)
+            offset_hz = 30000. * (torch.arange(12, device=device, dtype=local.real.dtype) - 5.5).repeat(dmrs_symbols)
             phase = -2*torch.pi * delay[:, None, None, :, None] * offset_hz
             tx_pilots = tx_pilots * torch.polar(torch.ones_like(phase), phase)
         y = pilot_external @ tx_pilots + pilot_local @ own
     else:
-        if pilot_local is not None or pilot_external is not None or external_timing_s is not None:
+        if (pilot_local is not None or pilot_external is not None
+                or external_timing_s is not None or external_port_mapping is not None):
             raise ValueError("Supply either the pilot observations or the PRB-center channels")
-        if pilot_observation.shape != (*local.shape[:-2], 3, d, 12):
-            raise ValueError("Provide 12 observed pilot samples per training PRB and beam")
+        if pilot_observation.shape != (*local.shape[:-2], 3, d, re_count):
+            raise ValueError("Provide one sample per pilot RE, training PRB and beam")
         y = pilot_observation
     generator = torch.Generator(device=device).manual_seed(
         ((int(seed) ^ 0x44524D55) + int(slot) * 0x9E3779B97F4A7C15) % (1 << 63))
     # Draw once by absolute DFT port so permuting or changing the selected
     # beams preserves common thermal samples on all overlapping directions.
     port_count = d if physical_ports is None else 256
-    noise = torch.randn((len(widths),num_cells,2,3,port_count,12), device=device,
-                        dtype=dtype, generator=generator)
+    shape = (len(widths),num_cells,2,3,port_count,12)
+    noise = torch.randn(shape, device=device, dtype=dtype, generator=generator)
+    if dmrs_symbols == 2:
+        # Preserve the first-symbol noise on matched single/double grants.
+        noise = torch.cat((noise, torch.randn(shape, device=device, dtype=dtype, generator=generator)), dim=-1)
     if physical_ports is None:
         noise = noise[bands,cells]
     else:
         ports = torch.as_tensor(physical_ports,device=device,dtype=torch.long)
         noise = noise[bands[:,None],cells[:,None],:,:,ports].permute(0,2,3,1,4)
+    options = {} if port_mapping is None else dict(port_mapping=port_mapping)
     estimated, cov, shrinkage, raw_cov = estimate_from_pilots(y+noise, own, nullspace, active,
-                                                               return_sample=True)
+                                                               return_sample=True, **options)
     selected = local if dmrs_csi == "ice" else estimated
     weights = joint_weights(selected, cov)
     primary = data_sinr(weights, local, external, estimated if dmrs_csi=="rce" else None,
                         modulation_order, covariance_estimate=cov) * active
     sinr = primary
-    if secondary_data is not None:
-        groups, local2, external2, ports2 = secondary_data
+    secondary = (secondary_data,) if isinstance(secondary_data, tuple) else (secondary_data or ())
+    if secondary:
+        sinr = primary.clone()
+        q = torch.broadcast_to(torch.as_tensor(modulation_order, device=device), primary.shape)
+    for groups, local2, external2, ports2 in secondary:
         # RCE retains the very same filter learned from DMRS. ICE has
         # instantaneous local CSI on this RE, and the same measured Ruu.
         if dmrs_csi == "rce":
             w2, gain2 = weights[groups], estimated[groups]
         else:
             w2, gain2 = joint_weights(local2, cov[groups]), None
-        q = torch.broadcast_to(torch.as_tensor(modulation_order, device=device), primary.shape)
         alternate = data_sinr(w2, local2, external2, gain2, q[groups], covariance_estimate=cov[groups])
-        sinr = primary.clone()
-        sinr[groups] = torch.where(ports2, alternate, primary[groups])
+        sinr[groups] = torch.where(ports2, alternate, sinr[groups])
     if covariance_observer is not None:
         covariance_observer(raw_cov)
     result = sinr
@@ -246,7 +288,7 @@ def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
     alt = estimated if dmrs_csi == "ice" else local
     alt_sinr = data_sinr(joint_weights(alt,cov), local, external, alt if dmrs_csi=="ice" else None,
                          modulation_order, covariance_estimate=cov) * active
-    if secondary_data is not None:
+    for groups, local2, external2, ports2 in secondary:
         alternate_estimate = estimated[groups] if dmrs_csi == "ice" else local2
         alternate_gain = alternate_estimate if dmrs_csi == "ice" else None
         control = data_sinr(joint_weights(alternate_estimate, cov[groups]), local2, external2,
@@ -256,5 +298,6 @@ def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
         alt_sinr = torch.stack([alt_sinr, *later_alternate], dim=-1)
     ice, rce = (result, alt_sinr) if dmrs_csi == "ice" else (alt_sinr, result)
     return result, dict(covariance_nmse=nmse(cov, ref), shrinkage=shrinkage,
-                      ls_nmse=nmse(estimated, local), covariance_snapshots=24,
+                      ls_nmse=nmse(estimated, local),
+                      covariance_snapshots=(12 if ruu_mode == "linear" else 24) * dmrs_symbols,
                       matched_ice_sinr=ice, matched_rce_sinr=rce)

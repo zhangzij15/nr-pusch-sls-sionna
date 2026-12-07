@@ -144,6 +144,20 @@ $$
 
 对其特征分解并按特征值降序排列构成 4 维发射预编码基 $\mathbf{V}_{u,b}$；当实际调度秩为 $r \in \{1,2,3,4\}$ 时，截取前 $r$ 列构成半酉预编码矩阵（满足 $\mathbf{V}^{\mathsf{H}}\mathbf{V} = \mathbf{I}_r$）。
 
+### 2.4 3GPP TS 38.211 4 端口 UL 码本预编码与 TS 38.213 功率缩放（`precoding="codebook"`）
+
+除连续宽带 SVD 特征预编码外，[`sls/r19_ul_codebook.py`](../sls/r19_ul_codebook.py) 完整逐字实现了 **3GPP TS 38.211 v19.2 §6.3.1.5** 无变换预编码 4 天线端口全部 **62 个 TPMI 预编码矩阵**（与 Sionna `PUSCHConfig.precoding_matrix` 最大误差 `0.0`）：
+
+- **码本规模与 `codebookSubset` 划分**：
+  - Rank 1（Table 6.3.1.5-3）：28 个 TPMI（`0..3` 非相干、`4..11` 部分相干、`12..27` 全相干）；
+  - Rank 2（Table 6.3.1.5-5）：22 个 TPMI（`0..5` 非相干、`6..13` 部分相干、`14..21` 全相干）；
+  - Rank 3（Table 6.3.1.5-6）：7 个 TPMI（`0` 非相干、`1..2` 部分相干、`3..6` 全相干）；
+  - Rank 4（Table 6.3.1.5-7）：5 个 TPMI（`0` 非相干、`1..2` 部分相干、`3..4` 全相干）。
+- **TS 38.213 §7.1.1 单 PA 功率缩放（`full_power_mode`）**：记 TPMI 矩阵的非零发射端口数为 $\rho \in \{1,2,3,4\}$：
+  - `full_power_mode="full"`：全端口总功率恒等于 $P_{\text{PUSCH}}$（理想全功率 / `fullpowerMode2`）；
+  - `full_power_mode="mode1"`：严格按 TS 38.213 §7.1.1 施加单 PA 限幅比例 $\rho/4$（对应 $\rho = 1,2,3,4$ 分别回退 $-6.02 / -3.01 / -1.25 / 0\ \text{dB}$）。
+- 在 `codebook` 模式下，每个 UE 在每个子带对 4 个候选秩分别选择最大化宽带加权容量的 TPMI 矩阵 $\mathbf{W}_{u,b,r}$，`MatchedPrediction` 与物理接收机、反事实参考/容量上界校验均按实际调度秩严格对齐（`check_mu_oracle` 采用 Weyl/Fan 乘性优超上界严格覆盖 Rank-3 部分相干 TPMI 1/2 及 `mode1` 缩放）。
+
 <details>
 <summary>展开查看 SRS 核谱截断与经验贝叶斯 EM 数值细节</summary>
 
@@ -159,18 +173,21 @@ $$
 
 > **源码对应**：[`r19_dmrs.py`](../sls/r19_dmrs.py) · [`r19_mu_irc.py`](../sls/r19_mu_irc.py) · [`r19_mu_radio.py`](../sls/r19_mu_radio.py) · [`r19_mu_reference.py`](../sls/r19_mu_reference.py) · [`r19_mu_oracle.py`](../sls/r19_mu_oracle.py)
 
-### 3.1 TS 38.211 Type-1 单符号 DM-RS 与多用户端口映射
+### 3.1 TS 38.211 Type-1 单/双符号 DM-RS 与多用户端口映射
 
-| 参数 | 配置值 | 物理含义 |
+| 参数 | 单符号（`dmrs_symbols=1`，默认） | 双符号（`dmrs_symbols=2`，FD-OCC） |
 | --- | --- | --- |
-| DM-RS 类型 | Type 1，Type A，单符号（symbol 2） | CP-OFDM 正常 CP，每时隙 1 个导频符号、13 个数据符号 |
-| CDM 组配置 | 2 个无数据 CDM 组（`num_cdm_groups_without_data = 2`） | 梳齿 0（$\delta=0$）承载端口 $\{0, 1\}$；梳齿 1（$\delta=1$）承载端口 $\{2, 3\}$ |
-| 导频功率抬升 | $+3.01\ \text{dB}$（`DMRS_POWER_RATIO = 2.0`） | TS 38.214 Table 6.2.2-1；空梳齿静默，保持单 OFDM 符号总功率守恒 |
-| 序列与正交掩码 | Gold QPSK（$n_{\text{SCID}}=0$，$N_{\text{ID}}=\text{PCI}$）+ FD-OCC | 端口 $0/2$ 用 $[+1,+1]$，端口 $1/3$ 用 $[+1,-1]$；CRB 0 起编址，每端口每 PRB 6 个导频 RE |
-| 单 PRB LS 噪声方差 | $\sigma_{\text{LS}}^2 = \frac{1}{6 \times 2} = \frac{1}{12}$ | 归一化数据 RE 热噪声单位下，单 PRB 最小二乘估计噪声方差 |
-| 多用户端口分配 | 单用户占端口 $0 \dots r-1$；双用户配对分占 $\{0,1\}$ 与 $\{2,3\}$ | 配对双方各支持 1–2 流，天然占据正交 CDM 组 |
+| 时频开销 | Symbol `2`，13 数据符号（`156 RE/PRB`） | Symbols `2, 3`，12 数据符号（`144 RE/PRB`） |
+| 导频 RE 与功率 | 每端口每 PRB 6 RE，+3.01 dB 功率提升（2 无数据 CDM 组） | 每端口每 PRB 12 RE，+3.01 dB 功率提升（2 无数据 CDM 组） |
+| 合法端口集合（TS 38.212） | Solo `0..r-1`；双用户配对分占 `{0,1}` 与 `{2,3}`（Rank 2 强制单 CDM 偶对） | 共享 MU（1–4 UE，总层数 $\le 4$）分配 `{0..3}`；Solo Rank 3/4 使用 TD-OCC 宽集合 `(0,1,4)` / `(0,1,4,5)`（Table 7.3.1.1.2-14/-15 Value 1） |
+| 数据 3 分层符号与权重 | `(3, 7, 11)`，权重 `(5, 4, 4)/13` | `(4, 7, 11)`，权重 `(4, 4, 4)/12` |
+| 校准链路查找表 | `r19_grant_awgn.json` + `low_mcs_awgn.json` | 专用实测 `r19_grant_awgn_144.json` + `low_mcs_awgn_144.json`（全覆盖 24 种 MCS 0–2 授权及 MCS 4/14/19） |
 
 对于每个半带代表 PRB $p_f$，仿真在局部 3-PRB 窗口 $\{p_f - 1, p_f, p_f + 1\}$ 上，通过 `beamspace_dmrs` 合成小区内全部激活层与全部同频异小区干扰层的精确逐 RE 导频接收矩阵，再叠加独立标准复高斯热噪声。
+
+### 3.3b 色散信道线性斜率正交补残差协方差（`ruu_mode="linear"`）
+
+默认 `ruu_mode="flat"` 在每个梳齿 6 个 RE 上仅投影去除本地 2 个平坦端口码 $[x_0, x_1]$（剩余 $4 \times 2 \times 3 \times N_{\text{sym}} = 24 N_{\text{sym}}$ 自由度）。在强色散多径 NLOS 信道下，单 PRB（$360\ \text{kHz}$）内的一阶频域相位斜率会向平坦零空间泄露期望信号。启用 **`ruu_mode="linear"`** 后，接收机在每个梳齿、每个 DM-RS 符号上同时对本地平坦分量与一次频域斜率 $[x_0, x_1, \Delta f \odot x_0, \Delta f \odot x_1]$（$\Delta f = [-2.5,-1.5,-0.5,0.5,1.5,2.5]$）作完备 QR 正交补，保留 $2 \times 2 \times 3 \times N_{\text{sym}} = 12 N_{\text{sym}}$ 维无偏残差快照（仍保持 `strata = 2` 分层 Ledoit-Wolf 收缩），可将强色散 UMa 链路的自信号泄露中位数抑制约 $18.8\ \text{dB}$，协方差 NMSE 降低 $17\text{–}35\times$。
 
 ### 3.2 16 维半酉接收波束域构造
 

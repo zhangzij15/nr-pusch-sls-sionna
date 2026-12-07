@@ -83,6 +83,12 @@ def load_seed_records(directory: str | Path) -> list[dict]:
             or (declared is not None and signature != declared)
             or any(value is not None and (len(signature) <= i or signature[i] != value) for i, value in enumerate(expected))
             or any(row.get(k) != config[k] for k in ("srs_csi", "dmrs_csi") if k in config)
+            or row.get("dmrs_symbols", 1) != config.get("dmrs_symbols", 1)
+            or row.get("precoding", "svd") != config.get("precoding", "svd")
+            or row.get("codebook_subset", "fullyAndPartialAndNonCoherent")
+            != config.get("codebook_subset", "fullyAndPartialAndNonCoherent")
+            or row.get("full_power_mode", "full") != config.get("full_power_mode", "full")
+            or row.get("ruu_mode", "flat") != config.get("ruu_mode", "flat")
             or (rows and signature != rows[0].get("signature", []))
         ):
             raise ValueError(f"Seed {seed} does not match the configured run or sibling seeds")
@@ -175,8 +181,10 @@ def _optional_diagnostics(rows: list[dict], traffic: str) -> dict:
     extra = {}
 
     if all("occupied_cell_band_slots" in c.get("measurement_counts", {}) for c in cases):
-        occupied = shared = paired_ue = used_prbs = ruu_matrices = 0
+        occupied = shared = paired_ue = used_prbs = ruu_matrices = ruu_dof = 0
         all_tx = 0
+        group_counts = {2: 0, 3: 0, 4: 0}
+        has_group_counts = False
         refs = []
         for c in cases:
             m = c["measurement_counts"]
@@ -184,9 +192,14 @@ def _optional_diagnostics(rows: list[dict], traffic: str) -> dict:
             shared += int(m.get("mu_shared_cell_band_slots", 0))
             paired_ue += int(m.get("mu_shared_ue_attempts", 0))
             used_prbs += int(m.get("used_prb_slots", 0))
+            if any(f"mu_shared_groups_{size}" in m for size in (2, 3, 4)):
+                has_group_counts = True
+                for size in (2, 3, 4):
+                    group_counts[size] += int(m.get(f"mu_shared_groups_{size}", 0))
             all_tx += int(np.asarray(c.get("ue_attempt_rank_counts", 0)).sum())
             inf = c.get("interference", {})
             ruu_matrices += int(inf.get("ruu_matrix_count", 0))
+            ruu_dof += int(inf.get("ruu_residual_dof_total", 0))
             if "mu_reference" in inf:
                 arr = np.asarray(inf["mu_reference"], dtype=float)
                 if arr.size:
@@ -202,8 +215,11 @@ def _optional_diagnostics(rows: list[dict], traffic: str) -> dict:
             "paired_ue_attempt_fraction": _ratio(paired_ue, all_tx),
             "used_prb_slots": used_prbs,
             "ruu_matrix_count": ruu_matrices,
+            "ruu_residual_dof_total": ruu_dof,
             "matched_mu_sample_count": sum(len(a) for a in refs),
         }
+        if has_group_counts:
+            mu_info["shared_grants_by_ue_count"] = {str(k): v for k, v in group_counts.items()}
         if refs:
             sinr_db = np.concatenate(refs, axis=0)
             loss = sinr_db[:, :-1] - sinr_db[:, 1:]
@@ -601,6 +617,19 @@ def _md_table(headers: list[str], rows: list[list]) -> list[str]:
     return lines
 
 
+def _config_badge_line(cfg: dict) -> str:
+    dmrs_sym = cfg.get("dmrs_symbols", 1)
+    re_prb = 12 * (14 - dmrs_sym)
+    ruu_mode = cfg.get("ruu_mode", "flat")
+    precoding = cfg.get("precoding", "svd")
+    prec_txt = (
+        f"codebook (`{cfg.get('codebook_subset', 'fullyAndPartialAndNonCoherent')}`, `{cfg.get('full_power_mode', 'full')}`)"
+        if precoding == "codebook"
+        else "wideband SVD"
+    )
+    return f"DMRS: `{dmrs_sym}-symbol ({re_prb} RE/PRB)` | Ruu: `{ruu_mode}` | Precoding: {prec_txt}"
+
+
 def save_csi_report(output_dir: str | Path, *, traffic: str = "full_buffer") -> dict:
     """Write ue_thp_cdf.png, ue_thp_ecdf.csv, summary.json, and README.md for a 4-mode CSI sweep."""
     out = Path(output_dir)
@@ -647,6 +676,7 @@ def save_csi_report(output_dir: str | Path, *, traffic: str = "full_buffer") -> 
         "# 5G NR Rel-19 Uplink PUSCH CSI Sweep Summary",
         "",
         f"Seeds: `{data['seeds'][0]}..{data['seeds'][-1]}` ({len(data['seeds'])} drop(s), {n_ues:,} UE samples per curve, traffic `{traffic}`).",
+        _config_badge_line(first_cfg),
         "",
         "![UE Uplink Goodput CDF](ue_thp_cdf.png)",
         "",
@@ -705,6 +735,7 @@ def save_single_report(output_dir: str | Path, rows: list[dict] | None = None, *
         "# 5G NR Rel-19 Uplink PUSCH Single-Mode Summary",
         "",
         f"Mode: SRS `{srs.upper()}` / DMRS `{dmrs.upper()}` | Seeds: `{summary['seeds'][0]}..{summary['seeds'][-1]}` ({summary['num_seeds']} drop(s), {summary['ues']:,} UE samples).",
+        _config_badge_line(cfg),
         "",
         "![UE Uplink Goodput CDF](ue_thp_cdf.png)",
         "",

@@ -10,8 +10,15 @@ def oracle_sinr(channels, desired):
     eye = torch.eye(g.size(-1), dtype=g.dtype, device=g.device)
     # In stream space, solve only for columns corresponding to the desired
     # layers. Score each filter against the other layers and unit noise.
-    weights = g @ torch.linalg.solve(g.mH @ g + eye, eye[:, indices])
-    powers = (weights.mH @ g).abs().square()
+    rhs = eye[:, indices].expand(*g.shape[:-2], g.size(-1), len(indices))
+    weights = g @ torch.linalg.solve(g.mH @ g + eye, rhs)
+    # Elementwise reduction for single-column weights avoids multi-threaded
+    # CPU MKL batched GEMM corruption on [B, 1, M] @ [B, M, K] products.
+    if len(indices) == 1:
+        transfer = (weights.conj() * g).sum(-2).unsqueeze(-2)
+    else:
+        transfer = weights.mH @ g
+    powers = transfer.abs().square()
     own = torch.arange(len(indices), device=g.device)
     signal = powers[..., own, indices].clone()
     powers[..., own, indices] = 0.
@@ -45,7 +52,10 @@ def check_mu_reference(rx, slot, band, cell, users, ranks, starts, local, extern
     sample = 2 * int(band) + torch.arange(2, device=device)
     h = rx.channel.links(torch.as_tensor(cell, device=device), uid[:, None], sample[None, :],
                          slot if data_time is None else data_time)
-    transmit = rx.beam[uid, band].to(torch.complex128)[:, None]
+    transmit = (
+        rx.precoder_for(uid, band, torch.as_tensor(rank, device=device))
+        if hasattr(rx, "precoder_for") else rx.beam[uid, band]
+    ).to(torch.complex128)[:, None]
     scale = np.sqrt(rx.prb_w[users, band] / (rank * rx.noise_w))
     g = (h.to(torch.complex128) @ transmit) * torch.as_tensor(scale, device=device)[:, None, None, None]
     # [freq, antenna, UE*layer], retaining each actual transmitted layer.

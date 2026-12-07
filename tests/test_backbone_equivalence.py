@@ -117,6 +117,85 @@ class BackboneEquivalenceTest(unittest.TestCase):
         self.assertEqual(fb_local["interference"], fb_ref["interference"])
         self.assertEqual(local_clean, row_ref)
 
+    def test_high_fidelity_engine_matches_reference_sls_sionna_bit_for_bit(self):
+        device = resolve_device("auto")
+        seed = 42
+        warm, slots = 5, 10
+        users_per_sector = 2
+        cfg = replace(
+            NETWORK,
+            users_per_sector=users_per_sector,
+            p0_dbm=-96.0,
+            alpha=0.8,
+            min_mcs=0,
+            re_per_prb=144,
+        )
+        torch.set_num_threads(min(3, os.cpu_count() or 1))
+        link = BandLink(band_prbs=BANDS, min_mcs=0, target=cfg.bler_target, dmrs_symbols=2)
+        channel = draw_channel(seed, device, "exact", cfg, True, True)
+        row_local = simulate(
+            seed,
+            warm,
+            slots,
+            device,
+            link,
+            "exact",
+            cfg,
+            rank_policy="capacity",
+            only_full=True,
+            probe_slots=None,
+            trace_slots=0,
+            pf_admission=True,
+            outdoor_only=True,
+            outdoor_mixed_speeds=True,
+            srs_csi="rce",
+            dmrs_csi="rce",
+            channel=channel,
+            dmrs_model="nr_ls",
+            rank1_rescue=True,
+            mu_irc=True,
+            srs_model="pilot_ls",
+            mu_prediction="receiver",
+            dmrs_symbols=2,
+            precoding="codebook",
+            codebook_subset="partialAndNonCoherent",
+            full_power_mode="mode1",
+            ruu_mode="linear",
+        )
+        ref_script = (
+            "import json, os, torch; "
+            "from dataclasses import replace; "
+            "import run_r19_ue_cdf as ref; "
+            "from sls.r19_link import BandLink; "
+            "torch.set_num_threads(min(3, os.cpu_count() or 1)); "
+            f"cfg = replace(ref.NETWORK, users_per_sector={users_per_sector}, p0_dbm=-96.0, alpha=0.8, min_mcs=0, re_per_prb=144); "
+            "link = BandLink(band_prbs=ref.BANDS, min_mcs=0, target=cfg.bler_target, dmrs_symbols=2); "
+            f"ch = ref.draw_channel({seed}, {device!r}, 'exact', cfg, True, True); "
+            f"row = ref.simulate({seed}, {warm}, {slots}, {device!r}, link, 'exact', cfg, "
+            "rank_policy='capacity', only_full=True, probe_slots=None, trace_slots=0, "
+            "pf_admission=True, outdoor_only=True, outdoor_mixed_speeds=True, "
+            "srs_csi='rce', dmrs_csi='rce', channel=ch, dmrs_model='nr_ls', "
+            "rank1_rescue=True, mu_irc=True, srs_model='pilot_ls', mu_prediction='receiver', "
+            "dmrs_symbols=2, precoding='codebook', codebook_subset='partialAndNonCoherent', "
+            "full_power_mode='mode1', ruu_mode='linear'); "
+            "row.pop('runtime_seconds', None); "
+            "print(json.dumps(row, allow_nan=False))"
+        )
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", ref_script],
+            cwd=SIBLING_REPO,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        row_ref = json.loads(proc.stdout.strip().splitlines()[-1])
+        local_clean = json.loads(
+            json.dumps({k: v for k, v in row_local.items() if k != "runtime_seconds"}, allow_nan=False)
+        )
+        self.assertEqual(local_clean, row_ref)
+
 
 if __name__ == "__main__":
     unittest.main()

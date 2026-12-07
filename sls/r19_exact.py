@@ -240,8 +240,8 @@ class R19ExactChannel(R19Channel):
         return out
 
     @torch.inference_mode()
-    def beamspace_dmrs(self, cells, users, bands, directions, slot, pilots):
-        """Propagate precoded pilots [link, half, PRB, TX port, RE] at symbol 2.
+    def beamspace_dmrs(self, cells, users, bands, directions, slot, pilots, *, symbol=2):
+        """Propagate precoded pilots [link, half, PRB, TX port, RE] at a DMRS symbol.
 
         Return received samples [link, half, PRB, beam port, RE]. Apply each
         ray's delay, including serving-referenced timing, at every RE. Contract
@@ -253,7 +253,9 @@ class R19ExactChannel(R19Channel):
                 or pilots.shape not in ((len(c), 2, 1, 4, 12), (len(c), 2, 3, 4, 12))):
             raise ValueError("provide one cell, UE, band, set of eight directions and pilot grid per link")
         self._prepare_beamspace()
-        t = (slot + 2.5/14) * .0005
+        if symbol not in (2, 3):
+            raise ValueError("Type-A DMRS is on symbol 2 or 3")
+        t = (slot + (symbol + .5)/14) * .0005
         prbs = pilots.size(2)
         tones = 12 * prbs
         offset_hz = (torch.arange(tones, device=self.device, dtype=self._delays.dtype) - (tones-1)/2) * 30000.

@@ -3,6 +3,7 @@
 from sls.api import PRESETS, SimulationConfig, cli_main, preset_config, resolve_device, run_csi_sweep, run_simulation
 from sls.config import SimConfig
 from sls.engine import BANDS, FREQUENCIES, NETWORK, TrafficCase, draw_channel, drop_fingerprint, simulate, simulation_hash
+from sls.r19_ul_codebook import CODEBOOK_SUBSETS, FULL_POWER_MODES, codebook_matrices, select_tpmi
 from sls.reporting import (
     CSI_MODES,
     case_name,
@@ -24,8 +25,10 @@ from sls.reporting import (
 
 __all__ = [
     "BANDS",
+    "CODEBOOK_SUBSETS",
     "CSI_MODES",
     "FREQUENCIES",
+    "FULL_POWER_MODES",
     "NETWORK",
     "PRESETS",
     "SimConfig",
@@ -33,6 +36,7 @@ __all__ = [
     "TrafficCase",
     "case_name",
     "cli_main",
+    "codebook_matrices",
     "draw_channel",
     "drop_fingerprint",
     "ecdf_quantiles",
@@ -48,6 +52,7 @@ __all__ = [
     "save_csi_report",
     "save_single_report",
     "seed_payload_sha256",
+    "select_tpmi",
     "simulate",
     "simulation_hash",
     "srs_quantile_changes",

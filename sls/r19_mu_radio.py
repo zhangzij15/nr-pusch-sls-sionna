@@ -2,29 +2,34 @@
 import numpy as np
 import torch
 
-from .r19_dmrs import SLOT_DATA_SYMBOLS, SLOT_DATA_WEIGHTS
+from .r19_dmrs import DOUBLE_DMRS_WIDE_PORTS, slot_data_layout
 from .r19_mu_irc import _training_pilots, mu_pusch_sinr
 from .r19_mu_prediction import group_directions
 
 
 DATA_SYMBOLS = tuple(l for l in range(14) if l != 2)
+DOUBLE_DATA_SYMBOLS = tuple(l for l in DATA_SYMBOLS if l != 3)
 
 
-def fresh_symbol(slot):
-    """Stratify first transmissions over all thirteen relative data symbols."""
-    return DATA_SYMBOLS[(slot // 5) % len(DATA_SYMBOLS)]
+def fresh_symbol(slot, dmrs_symbols=1):
+    """Stratify first transmissions over the relative PUSCH data symbols."""
+    data_symbols = DATA_SYMBOLS if dmrs_symbols == 1 else DOUBLE_DATA_SYMBOLS
+    return data_symbols[(slot // 5) % len(data_symbols)]
 
 
-def symbols_for_grants(slot, sample_symbols, num_users, active):
-    symbols = np.broadcast_to(fresh_symbol(slot) if sample_symbols is None else sample_symbols, (num_users,))[active]
-    if symbols.dtype.kind not in "iu" or not np.isin(symbols, DATA_SYMBOLS).all():
+def symbols_for_grants(slot, sample_symbols, num_users, active, dmrs_symbols=1):
+    data_symbols = DATA_SYMBOLS if dmrs_symbols == 1 else DOUBLE_DATA_SYMBOLS
+    if sample_symbols is None:
+        sample_symbols = fresh_symbol(slot, dmrs_symbols)
+    symbols = np.broadcast_to(sample_symbols, (num_users,))[active]
+    if symbols.dtype.kind not in "iu" or not np.isin(symbols, data_symbols).all():
         raise ValueError("a transport block must sample an integer PUSCH data symbol")
     return symbols
 
 
-def slot_mean_sinr(samples):
+def slot_mean_sinr(samples, dmrs_symbols=1):
     """Equivalent time-averaged spectral efficiency for reporting only."""
-    return np.expm1(np.log1p(samples) @ SLOT_DATA_WEIGHTS) if samples.ndim == 4 else samples
+    return np.expm1(np.log1p(samples) @ slot_data_layout(dmrs_symbols)[1]) if samples.ndim == 4 else samples
 
 
 def sounding_beam_energy(h):
@@ -34,6 +39,12 @@ def sounding_beam_energy(h):
     return energy / energy.sum(-1, keepdim=True).clamp_min(1e-35)
 
 
+def _precoder(rx, tx, band, rank):
+    if hasattr(rx, "precoder_for"):
+        return rx.precoder_for(tx, band, rank)
+    return rx.beam[tx, band]
+
+
 def receive_dmrs(rx, slot, bands, ranks, starts, active, cells, group_bands, directions, *, center_only=False):
     """Sum the noiseless DMRS contributions at each receiving cell/band."""
     group, tx_pos = np.nonzero(group_bands[:, None] == bands[active][None, :])
@@ -41,21 +52,33 @@ def receive_dmrs(rx, slot, bands, ranks, starts, active, cells, group_bands, dir
     tensor = lambda x: torch.as_tensor(x, device=rx.device)
     band = tensor(bands[tx])
     widths = tuple(int(b) for b in rx.band_prbs)
+    dmrs_symbols = rx.dmrs_symbols
     if center_only:
+        if dmrs_symbols != 1:
+            raise ValueError("center_only requires single-symbol DMRS")
         from .r19_dmrs import dmrs_pilot_symbols
         central = dmrs_pilot_symbols(widths, rx.cells, int(slot) % 20, rx.device)
         grids = central.unflatten(-2, (rx.cells, 4)).unsqueeze(2)
     else:
-        grids, _ = _training_pilots(widths, rx.cells, int(slot) % 20, rx.device)
+        grids, _ = _training_pilots(widths, rx.cells, int(slot) % 20, rx.device, dmrs_symbols)
     grid = grids[band, :, :, tensor(rx.serving[tx])]
     layers = np.arange(4) < ranks[tx, None]
     port = np.minimum(starts[tx, None] + np.arange(4), 3)
-    index = tensor(port)[:, None, None, :, None].expand(-1, 2, grids.size(2), -1, 12)
+    if dmrs_symbols == 2:
+        wide = ranks[tx] >= 3
+        port[wide] = DOUBLE_DMRS_WIDE_PORTS
+    index = tensor(port)[:, None, None, :, None].expand(-1, 2, grids.size(2), -1, grids.size(-1))
     streams = grid.gather(-2, index) * tensor(layers)[:, None, None, :, None]
     amplitude = np.sqrt(rx.prb_w[tx, bands[tx]] / (ranks[tx] * rx.noise_w))
-    beam = rx.beam[tensor(tx), band] * tensor(amplitude.astype(np.float32))[:, None, None]
+    beam = _precoder(rx, tensor(tx), band, tensor(ranks[tx])) * tensor(amplitude.astype(np.float32))[:, None, None]
     pilots = beam[:, None, None] @ streams.to(beam.dtype)
-    received = rx.channel.beamspace_dmrs(tensor(cells[group]), tensor(tx), band, tensor(directions)[tensor(group)], slot, pilots)
+    paths = tensor(cells[group]), tensor(tx), band, tensor(directions)[tensor(group)], slot
+    if dmrs_symbols == 1:
+        received = rx.channel.beamspace_dmrs(*paths, pilots)
+    else:
+        first = rx.channel.beamspace_dmrs(*paths, pilots[..., :12])
+        second = rx.channel.beamspace_dmrs(*paths, pilots[..., 12:], symbol=3)
+        received = torch.cat((first, second), dim=-1)
 
     # Each write is unique. Summing the packed cochannel contributions avoids
     # colliding CUDA atomics and preserves replay with common noise.
@@ -70,8 +93,10 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
     """Reuse one DMRS observation per cell/band across the scored data times."""
     if whole_slot and sample_symbols is not None:
         raise ValueError("whole-slot reception fixes the representative OFDM symbols for all grants")
+    dmrs_symbols = rx.dmrs_symbols
+    slot_symbols, _ = slot_data_layout(dmrs_symbols)
     shape = (rx.users, 2, 4)
-    answer = np.zeros((*shape, len(SLOT_DATA_SYMBOLS)) if whole_slot else shape, dtype=np.float32)
+    answer = np.zeros((*shape, len(slot_symbols)) if whole_slot else shape, dtype=np.float32)
     if not len(active):
         return answer
     keys = rx.serving[active] * rx.band_count + bands[active]
@@ -80,14 +105,22 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
     n = len(groups)
     users, layer = np.nonzero(np.arange(4) < ranks[active, None])
     local_ports = starts[active[users]] + layer
-    if (max(multiplicity) > 2 or min(local_ports) < 0 or max(local_ports) >= 4 or
+    if (max(multiplicity) > 2 * dmrs_symbols or min(local_ports) < 0 or max(local_ports) >= 4 or
             np.unique(inverse[users]*4 + local_ports).size != users.size):
         raise ValueError("overlapping or out-of-range same-sector MU DMRS ports")
+    wide = ranks[active] >= 3
+    if np.any(starts[active[ranks[active] == 2]] % 2) or np.any(starts[active[wide]] != 0):
+        raise ValueError("Type 1 DMRS requires one CDM pair for rank 2 and port start 0 for rank 3 or 4")
+    port_mapping = None
+    if dmrs_symbols == 2:
+        if np.any(multiplicity[inverse[wide]] != 1):
+            raise ValueError("two-symbol DMRS requires a solo time-OCC set for rank 3 or 4")
+        port_mapping = np.tile(np.arange(4), (n, 1))
+        port_mapping[inverse[wide]] = DOUBLE_DMRS_WIDE_PORTS
     port_mask = np.zeros((n, 4), dtype=bool)
     port_mask[inverse[users], local_ports] = True
 
-    # Give each served UE its top four directions, then use the strongest
-    # remaining directions across their normalized SRS energy profiles.
+    # Use the same receive direction selection as the pre-grant forecast.
     powers = rx.spatial_srs[active, bands[active]]
     directions = group_directions(powers, inverse, n)
     tensor = lambda x: torch.as_tensor(x, device=rx.device)
@@ -99,7 +132,7 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
         h = rx.channel.beamspace_links(tensor(cells[dest]), tensor(tx), tensor(gb[dest]),
                                        tensor(directions[dest]), slot, data_symbol=tensor(symbols[group]),
                                        data_only=True)[:, :, 0]
-        effective = h @ rx.beam[tensor(tx), tensor(bands[tx])][:, None]
+        effective = h @ _precoder(rx, tensor(tx), tensor(bands[tx]), tensor(ranks[tx]))[:, None]
         amplitude = np.sqrt(rx.prb_w[tx, bands[tx]] / (ranks[tx] * rx.noise_w))
         effective *= tensor(amplitude.astype(np.float32))[:, None, None, None]
         p, stream = np.nonzero(np.arange(4) < ranks[tx, None])
@@ -114,29 +147,37 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
         external = table.permute(0, 3, 4, 1, 2).flatten(-2)
         return home, external, h, group, tx
 
-    sampled = symbols_for_grants(slot, SLOT_DATA_SYMBOLS[0] if whole_slot else sample_symbols, rx.users, active)
+    sampled = symbols_for_grants(slot, slot_symbols[0] if whole_slot else sample_symbols,
+                                 rx.users, active, dmrs_symbols)
     order = np.broadcast_to(modulation_order, (rx.users,))
     qm = np.full((n, 1, 4), 2, dtype=int)
     qm[inverse[users], 0, local_ports] = order[active[users]]
-    # Each physical group contains at most two served TBs. When their
-    # sampled symbols differ, evaluate just the extra data CFR for that group.
-    first, last = np.full(n, 14), np.full(n, -1)
+    # When home TBs use different sampled times, reuse the same DMRS
+    # observation and evaluate extra data channels only where needed.
+    first = np.full(n, 14)
     np.minimum.at(first, inverse, sampled)
-    np.maximum.at(last, inverse, sampled)
     all_groups = np.arange(n)
     home, external, h, group, tx = stream_channels(all_groups, first)
-    second = np.flatnonzero(first != last)
-    secondary_data = None
-    if len(second):
-        alt_home, alt_external, alt_h, alt_group, alt_tx = stream_channels(second, last[second])
-        second_ports = np.zeros_like(port_mask)
-        second_ports[inverse[users],local_ports] = sampled[users] != first[inverse[users]]
-        secondary_data = (tensor(second), alt_home, alt_external, tensor(second_ports[second, None]))
-    check = slot % 160 == 4 and (multiplicity == 2).any()
+    secondary_data, secondary_probes = [], []
+    pending = np.where(sampled == first[inverse], 14, sampled)
+    shared = np.flatnonzero(multiplicity >= 2)
+    check = slot % 160 == 4 and len(shared) > 0
+    while (pending < 14).any():
+        next_symbols = np.full(n, 14)
+        np.minimum.at(next_symbols, inverse, pending)
+        selected = np.flatnonzero(next_symbols < 14)
+        scores_at_time = (sampled == next_symbols[inverse])
+        observation = stream_channels(selected, next_symbols[selected])
+        ports_at_time = np.zeros_like(port_mask)
+        ports_at_time[inverse[users], local_ports] = scores_at_time[users]
+        secondary_data.append((tensor(selected), *observation[:2], tensor(ports_at_time[selected, None])))
+        if check:
+            secondary_probes.append((selected, next_symbols, observation))
+        pending[scores_at_time] = 14
     later_probes = []
 
     def later_samples():
-        for symbol in SLOT_DATA_SYMBOLS[1:]:
+        for symbol in slot_symbols[1:]:
             observation = stream_channels(all_groups, np.full(n, symbol))
             if check:
                 later_probes.append(observation)
@@ -152,13 +193,14 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
                                                                         cells, gb, directions),
                         modulation_order=tensor(qm), secondary_data=secondary_data, additional_data=additional_data,
                         physical_ports=np.concatenate((directions, directions+128), axis=-1),
-                        return_diagnostics=check, covariance_observer=record_measurement if history is not None else None)
+                        return_diagnostics=check, covariance_observer=record_measurement if history is not None else None,
+                        dmrs_symbols=dmrs_symbols, port_mapping=port_mapping,
+                        ruu_mode=getattr(rx, "ruu_mode", "flat"))
     if check:
         from .r19_mu_oracle import check_mu_oracle
         from .r19_mu_reference import check_mu_reference
         out, diag = out
-        paired = np.flatnonzero(multiplicity == 2)
-        i = paired[(slot//160) % len(paired)]
+        i = shared[(slot//160) % len(shared)]
         def check_symbol(symbol, row, local, foreign, channels, group_ids, transmitters, sample=None):
             match = inverse == i
             if sample is None:
@@ -184,12 +226,13 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
 
         primary = (home, external, h, group, tx)
         if whole_slot:
-            for sample, (symbol, observation) in enumerate(zip(SLOT_DATA_SYMBOLS, (primary, *later_probes), strict=True)):
+            for sample, (symbol, observation) in enumerate(zip(slot_symbols, (primary, *later_probes), strict=True)):
                 check_symbol(symbol, i, *observation, sample=sample)
         else:
             check_symbol(first[i], i, *primary)
-            if first[i] != last[i]:
-                check_symbol(last[i], np.searchsorted(second, i), alt_home, alt_external, alt_h, alt_group, alt_tx)
+            for selected, symbols, observation in secondary_probes:
+                if i in selected:
+                    check_symbol(symbols[i], np.searchsorted(selected, i), *observation)
     rx.ruu_matrix_count += n * 2
     post = out.cpu().numpy()
     answer[active[users], :, layer] = post[inverse[users], :, local_ports]

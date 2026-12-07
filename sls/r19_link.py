@@ -6,7 +6,7 @@ from sionna.phy.nr.utils import calculate_tb_size, decode_mcs_index
 from sionna.sys import EESM
 from .link_adapt import encodable_code_rate
 from .pusch_bler_table import PuschTable1, measured_grant_mask, measured_grant_profiles, tbler_from_cbler
-from .r19_dmrs import SLOT_DATA_WEIGHTS
+from .r19_dmrs import slot_data_layout
 
 
 def _fitted_bler(linear_sinr, midpoint, slope):
@@ -40,14 +40,14 @@ class BandLink:
     """EESM per candidate MCS for Table 1 CP-OFDM PUSCH on CPU.
 
     Each frequency sample represents the lower or upper half of one grant.
-    An odd final PRB belongs to the upper half. All 13 data symbols and all
+    An odd final PRB belongs to the upper half. All data symbols and all
     layers of the granted PRBs carry a single TB, with equal weight per RE.
     MCS 0..2 use measured BG2 QPSK link curves. MCS 3..28 use the
     Sionna category-1 curves supplemented by measured large NR code blocks
     and exact 13-PRB single-layer curves for MCS 4, 14 and 19.
     """
 
-    def __init__(self, band_prbs=(65, 65, 65, 65, 13), target=.1, *, min_mcs=0):
+    def __init__(self, band_prbs=(65, 65, 65, 65, 13), target=.1, *, min_mcs=0, dmrs_symbols=1):
         widths = np.asarray(band_prbs)
         if widths.ndim != 1 or not widths.size or widths.dtype.kind not in "iu" or (widths < 1).any():
             raise ValueError("band_prbs must give the positive integer width of every band")
@@ -58,6 +58,9 @@ class BandLink:
             raise ValueError("min_mcs must be 0 (full Table 1) or 3 (legacy)")
         self.target = target
         self.min_mcs = int(min_mcs)
+        _, self.data_weights = slot_data_layout(dmrs_symbols)
+        self.dmrs_symbols = int(dmrs_symbols)
+        self.re_per_prb = 12 * (14 - self.dmrs_symbols)
         self.widths = widths.copy()
         self.weights = np.column_stack((widths // 2, widths - widths // 2)) / widths[:, None]
         self.mcs = np.arange(self.min_mcs, 29)
@@ -71,7 +74,7 @@ class BandLink:
         self.modulation_order = np.zeros(29, dtype=int)
         self.modulation_order[self.mcs] = order.numpy()
         ranks = torch.arange(1, 5, device="cpu")[None, :, None]
-        g = 156 * torch.tensor(widths, device="cpu")[:, None, None] * ranks * order
+        g = self.re_per_prb * torch.tensor(widths, device="cpu")[:, None, None] * ranks * order
         tbs, cb, ncb, _, _, cw_lengths = calculate_tb_size(
             order.expand_as(g), rate.expand_as(g), num_coded_bits=g.int(),
             num_layers=ranks.expand_as(g), device="cpu")
@@ -105,19 +108,20 @@ class BandLink:
     def _add_measured_grants(self):
         # Scope the override to the same resource allocation as the measured
         # codeword: CBS alone does not determine its rate-matching length.
-        bands = np.flatnonzero(self.widths == 13)
         self.measured_thresholds = {}
-        self.measured_band = self.widths == 13
+        self.measured_band = (self.widths == 13) & (self.re_per_prb in (156, 144))
+        bands = np.flatnonzero(self.measured_band)
         self._grant_midpoint = np.zeros(29)
         self._grant_slope = np.zeros(29)
         if not bands.size:
             return
         db = self.snr_min + np.arange(self.tbler.shape[-1]) * self.snr_step
-        for row in measured_grant_profiles():
+        for row in measured_grant_profiles(self.re_per_prb):
             mcs = row["mcs"]
             col = mcs-self.min_mcs
             matched = measured_grant_mask(row, mcs, self.cb_size[bands, 0, col], self.num_cb[bands, 0, col],
-                                          self.tbs[bands, 0, col], self.widths[bands]*156*self.modulation_order[mcs])
+                                          self.tbs[bands, 0, col],
+                                          self.widths[bands]*self.re_per_prb*self.modulation_order[mcs])
             if not np.all(matched):
                 raise ValueError(f"Measured AWGN grant does not match 13 PRB/rank 1/MCS {mcs}")
             # A single code block carries the entire TB. Both min_mcs modes
@@ -145,7 +149,7 @@ class BandLink:
                     for kind, (e, count) in enumerate(zip(lengths, counts)):
                         key = int(mcs), int(k), int(e)
                         if key not in profiles:
-                            x, y = low_mcs_curve(*key)
+                            x, y = low_mcs_curve(*key, re_per_prb=self.re_per_prb)
                             x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
                             if (x.ndim != 1 or len(x) < 2 or y.shape != x.shape
                                     or not np.isfinite(x).all() or not np.isfinite(y).all()
@@ -203,7 +207,7 @@ class BandLink:
         x = np.asarray(x, dtype=np.float64)
         bands, ranks = np.asarray(bands), np.asarray(ranks)
         shape = (bands.size, 2, 4)
-        if (bands.ndim != 1 or ranks.shape != bands.shape or x.shape not in (shape, (*shape, len(SLOT_DATA_WEIGHTS)))
+        if (bands.ndim != 1 or ranks.shape != bands.shape or x.shape not in (shape, (*shape, len(self.data_weights)))
                 or bands.dtype.kind not in "iu" or ranks.dtype.kind not in "iu"
                 or (bands < -1).any() or (bands >= len(self.widths)).any()):
             raise ValueError("expected SINR [UE,2,4] or [UE,2,4,3], one integer band and rank per UE")
@@ -232,7 +236,7 @@ class BandLink:
         terms = np.exp(-centered[..., None] / beta[:, None, None, None, :])
         per_frequency = (terms * used_layer[..., None]).sum(axis=2)
         if whole_slot:
-            per_frequency = (per_frequency * SLOT_DATA_WEIGHTS[None, None, :, None]).sum(axis=2)
+            per_frequency = (per_frequency * self.data_weights[None, None, :, None]).sum(axis=2)
         else:
             per_frequency = per_frequency[:, :, 0]
         weighted = per_frequency * self.weights[bands, :, None]

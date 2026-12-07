@@ -61,7 +61,22 @@ def save_json(path, record):
         tmp.unlink(missing_ok=True)
 
 
-def resumable_seed(path, seed, signature, srs, dmrs, srs_model, *, only_full=True, num_users=None):
+def resumable_seed(
+    path,
+    seed,
+    signature,
+    srs,
+    dmrs,
+    srs_model,
+    *,
+    only_full=True,
+    num_users=None,
+    dmrs_symbols=1,
+    precoding="svd",
+    codebook_subset="fullyAndPartialAndNonCoherent",
+    full_power_mode="full",
+    ruu_mode="flat",
+):
     """Treat incomplete or mismatched cached results as unfinished seeds."""
     from sls.reporting import read_seed, summarize_single_run
 
@@ -76,6 +91,11 @@ def resumable_seed(path, seed, signature, srs, dmrs, srs_model, *, only_full=Tru
         row.get("seed") != seed
         or row.get("signature") != signature
         or (row.get("srs_csi"), row.get("dmrs_csi"), row.get("srs_model")) != (srs, dmrs, srs_model)
+        or row.get("dmrs_symbols", 1) != dmrs_symbols
+        or row.get("precoding", "svd") != precoding
+        or row.get("codebook_subset", "fullyAndPartialAndNonCoherent") != codebook_subset
+        or row.get("full_power_mode", "full") != full_power_mode
+        or row.get("ruu_mode", "flat") != ruu_mode
         or not isinstance(fingerprint, str)
         or re.fullmatch("[0-9a-f]{64}", fingerprint) is None
     ):
@@ -218,8 +238,16 @@ class TrafficCase:
         rank1_rescue=False,
         mu_irc=False,
         matched_mu=False,
+        *,
+        dmrs_symbols=1,
     ):
+        from sls.r19_dmrs import slot_data_layout
+
         cfg = replace(network, traffic=name, seed=seed)
+        self.data_symbols, _ = slot_data_layout(dmrs_symbols)
+        self.dmrs_symbols = dmrs_symbols
+        if dmrs_symbols == 2 and not (mu_irc and matched_mu and cfg.re_per_prb == 144):
+            raise ValueError("Two DMRS symbols require receiver-matched MU and 144 data RE per PRB")
         self.cfg = cfg
         self.traffic = (
             FTP3Traffic(cfg, seed ^ 0x345E, cohort_slots=(start, end))
@@ -353,6 +381,18 @@ class TrafficCase:
             mcs = link.select(pred, bands, ranks, self.offset)
         return bands, ranks, ports, pred, mcs, floor, rescue
 
+    def matched_scheduler(self, link):
+        if self.pair_scheduler is None:
+            if self.dmrs_symbols == 2:
+                from sls.r19_fd_occ_scheduler import FDOCCScheduler
+
+                self.pair_scheduler = FDOCCScheduler(link, self.members)
+            else:
+                from sls.r19_pair_scheduler import PairScheduler
+
+                self.pair_scheduler = PairScheduler(link, self.members)
+        return self.pair_scheduler
+
     def transmit(self, slot, ul_index, receiver, link):
         t, mac = self.traffic, self.mac
         if slot >= self.start and self.pre_window_tbs is None:
@@ -381,7 +421,9 @@ class TrafficCase:
                 self.trace.feedback(first, proposed, updated)
         beta = self.cfg.pf_beta
         self.history = np.maximum(1.0, beta * self.history + (1.0 - beta) * visible_bits)
-        retry_t, eligible = mac.plan(ul_index, t.active_mask(), spatial_retries=self.mu_irc)
+        retry_t, eligible = mac.plan(
+            ul_index, t.active_mask(), spatial_retries=self.mu_irc, fd_occ=self.dmrs_symbols == 2
+        )
         retry = retry_t.numpy()
         probe = (
             None
@@ -393,11 +435,8 @@ class TrafficCase:
             overrides[ue] = tb.rank
             ports[ue] = tb.dmrs_port_start
         if self.matched_mu:
-            if self.pair_scheduler is None:
-                from sls.r19_pair_scheduler import PairScheduler
-
-                self.pair_scheduler = PairScheduler(link, self.members)
-            grant = self.pair_scheduler.allocate(
+            scheduler = self.matched_scheduler(link)
+            grant = scheduler.allocate(
                 receiver,
                 self.history,
                 eligible.numpy(),
@@ -419,7 +458,6 @@ class TrafficCase:
                 slot, receiver, link, eligible, retry, probe, overrides, ports
             )
         prior = np.full(len(bands), -1.0)
-        from sls.r19_dmrs import SLOT_DATA_SYMBOLS
         from sls.r19_mu_radio import slot_mean_sinr
 
         for ue, tb in mac.scheduled_retries:
@@ -441,14 +479,14 @@ class TrafficCase:
                 **port_args,
             )
             if on_air.any()
-            else np.zeros((*pred.shape, len(SLOT_DATA_SYMBOLS)), dtype=pred.dtype)
+            else np.zeros((*pred.shape, len(self.data_symbols)), dtype=pred.dtype)
         )
         if self.matched_mu and slot >= self.start and (ul_index - self.first_measurement_ul) % 37 == 0:
             # Compare forecasts on identical, actually transmitted fresh rank-two layers.
             sel = self.ids[on_air & ~retry.any(1) & (ranks == 2)]
             old = receiver.pred[sel, bands[sel], 1, :, :2]
             new = pred[sel, :, :2]
-            truth = slot_mean_sinr(physical[sel, :, :2])
+            truth = slot_mean_sinr(physical[sel, :, :2], self.dmrs_symbols)
             positive = (old > 0) & (new > 0) & (truth > 0)
             if len(sel):
                 errors = [10 * (np.log10(x[positive]) - np.log10(truth[positive])) for x in (old, new)]
@@ -499,7 +537,7 @@ class TrafficCase:
         context = np.zeros(len(bands), dtype=int)
         if self.matched_mu:
             key = mac.sector[on_air] * len(BANDS) + bands[on_air]
-            context[on_air] = ranks[on_air] - 1 + 4 * (np.bincount(key)[key] == 2)
+            context[on_air] = ranks[on_air] - 1 + 4 * (np.bincount(key)[key] > 1)
             nacks = self.ids[ack == 0]
             forecast_offset = np.where(floor[nacks], 0.0, self.rank_offsets[nacks, context[nacks]])
             port_args["scheduling_forecasts"] = self.pair_scheduler.nack_forecasts(
@@ -539,8 +577,12 @@ class TrafficCase:
                 freq, multiplicity = np.unique(key, return_counts=True)
                 self.counts["used_prb_slots"] += int(np.asarray(BANDS)[freq % len(BANDS)].sum())
                 self.counts["occupied_cell_band_slots"] += len(freq)
-                self.counts["mu_shared_cell_band_slots"] += int((multiplicity == 2).sum())
-                self.counts["mu_shared_ue_attempts"] += int(multiplicity[multiplicity == 2].sum())
+                shared = multiplicity > 1
+                self.counts["mu_shared_cell_band_slots"] += int(shared.sum())
+                self.counts["mu_shared_ue_attempts"] += int(multiplicity[shared].sum())
+                if self.dmrs_symbols == 2:
+                    for size in (2, 3, 4):
+                        self.counts[f"mu_shared_groups_{size}"] += int((multiplicity == size).sum())
                 joint_layers = np.bincount(key, weights=ranks[on_air])[freq[multiplicity == 2]]
                 for count in (2, 3, 4):
                     self.counts[f"mu_pair_layers_{count}"] += int((joint_layers == count).sum())
@@ -717,21 +759,48 @@ def simulate(
     mu_irc=False,
     srs_model=None,
     mu_prediction=None,
+    *,
+    dmrs_symbols=1,
+    precoding="svd",
+    codebook_subset="fullyAndPartialAndNonCoherent",
+    full_power_mode="full",
+    ruu_mode="flat",
 ):
+    from sls.r19_dmrs import slot_data_layout
     from sls.r19_receiver import Receiver
+    from sls.r19_ul_codebook import CODEBOOK_SUBSETS, FULL_POWER_MODES
 
     started = time.perf_counter()
+    slot_data_layout(dmrs_symbols)
+    if precoding not in ("svd", "codebook"):
+        raise ValueError("precoding must be 'svd' or 'codebook'")
+    if codebook_subset not in CODEBOOK_SUBSETS:
+        raise ValueError(f"codebook_subset must be one of {CODEBOOK_SUBSETS}")
+    if full_power_mode not in FULL_POWER_MODES:
+        raise ValueError(f"full_power_mode must be one of {FULL_POWER_MODES}")
+    if precoding != "codebook" and (
+        codebook_subset != "fullyAndPartialAndNonCoherent" or full_power_mode != "full"
+    ):
+        raise ValueError("non-default codebook_subset or full_power_mode requires precoding='codebook'")
+    if ruu_mode not in ("flat", "linear"):
+        raise ValueError("ruu_mode must be 'flat' or 'linear'")
+    if ruu_mode == "linear" and not mu_irc:
+        raise ValueError("ruu_mode='linear' requires mu_irc=True")
     if (
         network.tdd_pattern != "DDDSU"
         or network.scs_hz != 30_000
         or network.num_prbs != sum(BANDS)
-        or network.re_per_prb != 156
+        or network.re_per_prb != 12 * (14 - dmrs_symbols)
         or network.scheduler != "pf"
         or network.link_adaptation != "olla"
     ):
-        raise ValueError("R19 simulation requires DDDSU, 30 kHz SCS, 273 PRBs, 156 data RE per PRB and PF/OLLA")
-    if not np.array_equal(link.widths, BANDS) or link.target != network.bler_target:
-        raise ValueError("R19 link bands and BLER target must match the radio allocation and OLLA")
+        raise ValueError("R19 simulation requires DDDSU, 30 kHz SCS, 273 PRBs, matching DMRS overhead and PF/OLLA")
+    if (
+        not np.array_equal(link.widths, BANDS)
+        or link.target != network.bler_target
+        or getattr(link, "dmrs_symbols", 1) != dmrs_symbols
+    ):
+        raise ValueError("R19 link bands, DMRS overhead and BLER target must match the radio allocation and OLLA")
     if srs_model is None:
         srs_model = "pilot_ls" if channel_model == "exact" else "fixed_nmse"
     if mu_prediction is None:
@@ -741,6 +810,14 @@ def simulate(
         matched_mu and not (mu_irc and pf_admission and rank1_rescue)
     ):
         raise ValueError("receiver-matched prediction requires MU-IRC and PF rank admission")
+    if dmrs_symbols == 2 and not (
+        matched_mu
+        and srs_model == "pilot_ls"
+        and channel_model == "exact"
+        and dmrs_model == "nr_ls"
+        and rank_policy == "capacity"
+    ):
+        raise ValueError("Two DMRS symbols require receiver-matched MU with physical Type-1 DMRS and exact propagation")
     if channel is None:
         channel = draw_channel(seed, device, channel_model, network, outdoor_only, outdoor_mixed_speeds)
     knobs = {} if rank_policy == "capacity" else dict(rank_policy=rank_policy, link=link)
@@ -761,6 +838,7 @@ def simulate(
             rank1_rescue,
             mu_irc=mu_irc,
             matched_mu=matched_mu,
+            dmrs_symbols=dmrs_symbols,
         )
         for name in names
     }
@@ -782,6 +860,11 @@ def simulate(
             mu_irc=mu_irc,
             srs_model=srs_model,
             matched_mu=matched_mu,
+            dmrs_symbols=dmrs_symbols,
+            precoding=precoding,
+            codebook_subset=codebook_subset,
+            full_power_mode=full_power_mode,
+            ruu_mode=ruu_mode,
             **knobs,
         )
         for name in names
@@ -800,7 +883,7 @@ def simulate(
             rx.update_srs(slot)
             state.transmit(slot, ul_index, rx, link)
         ul_index += 1
-    return dict(
+    record = dict(
         seed=seed,
         min_mcs=int(link.mcs[0]),
         measurement_seconds=slots * network.slot_seconds,
@@ -827,9 +910,30 @@ def simulate(
         },
         runtime_seconds=time.perf_counter() - started,
     )
+    if dmrs_symbols == 2:
+        record["dmrs_symbols"] = dmrs_symbols
+    if precoding == "codebook":
+        record["precoding"] = precoding
+        record["codebook_subset"] = codebook_subset
+        record["full_power_mode"] = full_power_mode
+    if ruu_mode == "linear":
+        record["ruu_mode"] = ruu_mode
+    return record
 
 
-def simulation_hash(pf_admission, mu_irc, srs_model, mu_prediction, min_mcs):
+def simulation_hash(
+    pf_admission,
+    mu_irc,
+    srs_model,
+    mu_prediction,
+    min_mcs,
+    *,
+    dmrs_symbols=1,
+    precoding="svd",
+    codebook_subset="fullyAndPartialAndNonCoherent",
+    full_power_mode="full",
+    ruu_mode="flat",
+):
     """Hash core engine sources, calibration data, and dependency versions for cache safety."""
     source = hashlib.sha256()
     source.update(f"table1.min_mcs={min_mcs}\n".encode())
@@ -880,4 +984,14 @@ def simulation_hash(pf_admission, mu_irc, srs_model, mu_prediction, min_mcs):
     if mu_prediction == "receiver":
         for name in ("r19_pair_scheduler.py", "r19_causal_covariance.py"):
             source.update((pkg_dir / name).read_bytes())
+    if dmrs_symbols == 2:
+        source.update(b"dmrs.symbols=2\n")
+        source.update((pkg_dir / "r19_fd_occ_scheduler.py").read_bytes())
+        source.update(cb_calibration.with_name("r19_grant_awgn_144.json").read_bytes())
+        source.update(cb_calibration.with_name("low_mcs_awgn_144.json").read_bytes())
+    if precoding == "codebook":
+        source.update(f"precoding=codebook;subset={codebook_subset};power={full_power_mode}\n".encode())
+        source.update((pkg_dir / "r19_ul_codebook.py").read_bytes())
+    if ruu_mode == "linear":
+        source.update(b"ruu-mode=linear\n")
     return source.hexdigest()

@@ -60,10 +60,7 @@ class PairScheduler:
         self.grid = np.zeros((*shape, 2, 4), dtype=np.float32)
         self.row = np.full(shape, -1, dtype=int)
         self.seen = None
-        self.past_grid = np.zeros((self.users, 2, 4))
-        self.past_effective = np.zeros(self.users)
-        self.past_adjusted = np.zeros(self.users)
-        self.past_bler = np.ones(self.users)
+        self._init_chase()
         admission = AdmissionCache(link)
         self.monotone = admission.upper_intervals
         edges = admission.thresholds
@@ -71,6 +68,12 @@ class PairScheduler:
             mid = (np.nextafter(edges, np.float32(0)).astype(float) + edges) * .5
             edges = np.where(mid.astype(np.float32) < edges, np.nextafter(mid, np.inf), mid)
         self.edges = np.where(admission.has_admissible_cell, edges, np.inf)
+
+    def _init_chase(self):
+        self.past_grid = np.zeros((self.users, 2, 4))
+        self.past_effective = np.zeros(self.users)
+        self.past_adjusted = np.zeros(self.users)
+        self.past_bler = np.ones(self.users)
 
     def _refresh(self, receiver):
         predictor = receiver.mu_prediction

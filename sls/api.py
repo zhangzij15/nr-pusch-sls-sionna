@@ -1,12 +1,14 @@
 """High-level configuration, preset, execution, and CLI API for R19 PUSCH SLS."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
 import math
 from numbers import Integral, Real
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Sequence
 
 import numpy as np
@@ -101,8 +103,15 @@ class SimulationConfig:
     min_mcs: int = 0
     floor_probe_ms: float | None = 400.0
     trace_slots: int = 2000
+    dmrs_symbols: int = 1
+    precoding: str = "svd"
+    codebook_subset: str = "fullyAndPartialAndNonCoherent"
+    full_power_mode: str = "full"
+    ruu_mode: str = "flat"
 
     def __post_init__(self):
+        from sls.r19_ul_codebook import CODEBOOK_SUBSETS, FULL_POWER_MODES
+
         object.__setattr__(self, "first_seed", _require_int(self.first_seed, "first_seed"))
         object.__setattr__(self, "seeds", _require_int(self.seeds, "seeds"))
         object.__setattr__(self, "warmup_slots", _require_int(self.warmup_slots, "warmup_slots"))
@@ -110,6 +119,7 @@ class SimulationConfig:
         object.__setattr__(self, "users_per_sector", _require_int(self.users_per_sector, "users_per_sector"))
         object.__setattr__(self, "min_mcs", _require_int(self.min_mcs, "min_mcs"))
         object.__setattr__(self, "trace_slots", _require_int(self.trace_slots, "trace_slots"))
+        object.__setattr__(self, "dmrs_symbols", _require_int(self.dmrs_symbols, "dmrs_symbols"))
 
         object.__setattr__(self, "p0_dbm", _require_float(self.p0_dbm, "p0_dbm"))
         object.__setattr__(self, "alpha", _require_float(self.alpha, "alpha"))
@@ -179,6 +189,24 @@ class SimulationConfig:
             )
         if self.mu_prediction == "receiver" and not (self.mu_irc and self.srs_model == "pilot_ls"):
             raise ValueError("mu_prediction='receiver' requires mu_irc=True and srs_model='pilot_ls'")
+        if self.dmrs_symbols not in (1, 2):
+            raise ValueError("dmrs_symbols must be 1 or 2")
+        if self.dmrs_symbols == 2 and self.mu_prediction != "receiver":
+            raise ValueError("dmrs_symbols=2 requires mu_prediction='receiver' (with mu_irc and pilot_ls)")
+        if self.precoding not in ("svd", "codebook"):
+            raise ValueError("precoding must be 'svd' or 'codebook'")
+        if self.codebook_subset not in CODEBOOK_SUBSETS:
+            raise ValueError(f"codebook_subset must be one of {CODEBOOK_SUBSETS}")
+        if self.full_power_mode not in FULL_POWER_MODES:
+            raise ValueError(f"full_power_mode must be one of {FULL_POWER_MODES}")
+        if self.precoding != "codebook" and (
+            self.codebook_subset != "fullyAndPartialAndNonCoherent" or self.full_power_mode != "full"
+        ):
+            raise ValueError("non-default codebook_subset or full_power_mode requires precoding='codebook'")
+        if self.ruu_mode not in ("flat", "linear"):
+            raise ValueError("ruu_mode must be 'flat' or 'linear'")
+        if self.ruu_mode == "linear" and not self.mu_irc:
+            raise ValueError("ruu_mode='linear' requires mu_irc=True")
 
         self.network_config()
 
@@ -205,6 +233,7 @@ class SimulationConfig:
             max_power_dbm=self.max_power_dbm,
             noise_figure_db=self.noise_figure_db,
             min_mcs=self.min_mcs,
+            re_per_prb=12 * (14 - self.dmrs_symbols),
         )
 
 
@@ -300,6 +329,34 @@ PRESETS: dict[str, SimulationConfig] = {
         rank1_rescue=False,
         min_mcs=0,
     ),
+    "high_fidelity": SimulationConfig(
+        first_seed=42,
+        seeds=2,
+        users_per_sector=10,
+        p0_dbm=-96.0,
+        alpha=0.8,
+        max_power_dbm=17.0,
+        noise_figure_db=5.0,
+        warmup_slots=8000,
+        measurement_slots=8000,
+        trace_slots=2000,
+        pf_admission=True,
+        rank1_rescue=True,
+        floor_probe_ms=400.0,
+        mu_irc=True,
+        mu_prediction="receiver",
+        srs_model="pilot_ls",
+        dmrs_model="nr_ls",
+        outdoor_only=True,
+        outdoor_mixed_speeds=True,
+        traffic_modes=("full_buffer",),
+        min_mcs=0,
+        dmrs_symbols=2,
+        precoding="codebook",
+        codebook_subset="partialAndNonCoherent",
+        full_power_mode="mode1",
+        ruu_mode="linear",
+    ),
 }
 
 
@@ -348,6 +405,12 @@ def _seed_signature_prefix(config: SimulationConfig, model_hash: str) -> list:
     ):
         if enabled:
             prefix.append(flag)
+    if config.dmrs_symbols == 2:
+        prefix.append("dmrs-symbols=2")
+    if config.precoding == "codebook":
+        prefix.append(f"precoding=codebook:{config.codebook_subset}:{config.full_power_mode}")
+    if config.ruu_mode == "linear":
+        prefix.append("ruu-mode=linear")
     prefix.append(power_signature(config.max_power_dbm, config.noise_figure_db))
     return prefix
 
@@ -451,6 +514,23 @@ def _configuration_record(
                 srs_forecast="two observed CFR snapshots, per-UE Doppler correlation",
                 harq_pair_score="incremental expected bits after conditional Chase combining",
             )
+    if config.dmrs_symbols == 2:
+        record.pop("pilot_symbol", None)
+        record.update(
+            dmrs_symbols=2,
+            pilot_symbols=[2, 3],
+            dmrs_pilot_re=12,
+            dmrs_port_allocation="fd_occ",
+            max_mu_users_per_band=4,
+        )
+    if config.precoding == "codebook":
+        record.update(
+            precoding=config.precoding,
+            codebook_subset=config.codebook_subset,
+            full_power_mode=config.full_power_mode,
+        )
+    if config.ruu_mode == "linear":
+        record["ruu_mode"] = config.ruu_mode
     if config.srs_model == "pilot_ls":
         from sls.r19_srs_pilots import srs_hop_resources
 
@@ -472,6 +552,81 @@ def _configuration_record(
     return record
 
 
+def _install_threadsafe_home(channel) -> None:
+    """Give each worker thread its own channel.home(slot) cache without mutating channel."""
+    if not hasattr(channel, "_home_omega"):
+        return
+    tls = threading.local()
+    if hasattr(channel, "_direct"):
+
+        @torch.inference_mode()
+        def _home(slot):
+            if getattr(tls, "slot", None) != slot:
+                phase = torch.polar(torch.ones_like(channel._home_omega), channel._home_omega * (slot * 0.0005))
+                nlos = (channel._home_freq * phase[:, None]) @ channel._home_rays
+                omega = channel._direct_omega[channel.serving, channel._uids]
+                direct = channel._direct[channel.serving, channel._uids]
+                los = direct * torch.polar(torch.ones_like(omega), omega * (slot * 0.0005))[:, None, None]
+                tls.cache = (nlos + los).unflatten(-1, (256, 4))
+                tls.slot = slot
+            return tls.cache
+
+    elif hasattr(channel, "_bank"):
+
+        @torch.inference_mode()
+        def _home(slot):
+            if getattr(tls, "slot", None) != slot:
+                angle = channel._home_omega * (slot * 0.0005)
+                phase = torch.polar(torch.ones_like(angle), angle)
+                nlos = (channel._home_freq * phase[:, None]) @ channel._home_rays
+                los_angle = channel._omega[channel.serving, channel._uids, -1] * (slot * 0.0005)
+                los_phase = torch.polar(torch.ones_like(los_angle), los_angle)
+                los = channel._bank[channel.serving, channel._uids, :, -1] * los_phase[:, None, None]
+                tls.cache = (nlos + los).unflatten(-1, (256, 4))
+                tls.slot = slot
+            return tls.cache
+
+    else:
+        return
+    channel.home = _home
+
+
+def _prewarm_device_caches(channel, config: SimulationConfig, num_cells: int) -> None:
+    """Materialize shared read-only GPU/CPU caches on the default stream before threading."""
+    dev = torch.device(config.device)
+    if hasattr(channel, "_prepare_beamspace"):
+        channel._prepare_beamspace()
+    if config.mu_irc:
+        from sls.r19_mu_irc import _training_pilots
+
+        widths = tuple(int(b) for b in BANDS)
+        for slot_in_frame in range(20):
+            _training_pilots(widths, num_cells, slot_in_frame, dev, config.dmrs_symbols, config.ruu_mode)
+    if config.mu_irc or config.dmrs_model == "nr_ls":
+        from sls.r19_soft_qam import _awgn_curve, _constants, _piecewise_nodes
+
+        for dtype in (torch.float32, torch.float64):
+            _piecewise_nodes(dev, dtype)
+            for order in (2, 4, 6):
+                _constants(order, dev, dtype)
+        for order in (2, 4, 6):
+            _awgn_curve(order, dev, True)
+    if config.precoding == "codebook":
+        from sls.r19_ul_codebook import codebook_matrices
+
+        for rank in (1, 2, 3, 4):
+            for dtype in (torch.complex64, torch.complex128):
+                codebook_matrices(
+                    rank,
+                    subset=config.codebook_subset,
+                    full_power_mode=config.full_power_mode,
+                    device=dev,
+                    dtype=dtype,
+                )
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+
+
 def _execute_modes(
     config: SimulationConfig,
     modes: Sequence[tuple[str, str]],
@@ -480,14 +635,39 @@ def _execute_modes(
     is_sweep: bool,
     resume: bool,
     verbose: bool,
+    workers: int = 1,
+    torch_threads: int | None = None,
 ):
-    torch.set_num_threads(min(3, os.cpu_count() or 1))
+    workers = _require_int(workers, "workers")
+    if workers < 1 or workers > 4:
+        raise ValueError("workers must be between 1 and 4")
+    if torch_threads is not None:
+        torch_threads = _require_int(torch_threads, "torch_threads")
+        if torch_threads < 1:
+            raise ValueError("torch_threads must be at least 1")
+    default_threads = min(4 if workers > 1 else 3, os.cpu_count() or 1)
+    torch.set_num_threads(default_threads if torch_threads is None else torch_threads)
+    dev = torch.device(config.device)
     net_cfg = config.network_config()
     model_hash = simulation_hash(
-        config.pf_admission, config.mu_irc, config.srs_model, config.mu_prediction, config.min_mcs
+        config.pf_admission,
+        config.mu_irc,
+        config.srs_model,
+        config.mu_prediction,
+        config.min_mcs,
+        dmrs_symbols=config.dmrs_symbols,
+        precoding=config.precoding,
+        codebook_subset=config.codebook_subset,
+        full_power_mode=config.full_power_mode,
+        ruu_mode=config.ruu_mode,
     )
     base_signature = _seed_signature_prefix(config, model_hash)
-    link = BandLink(band_prbs=BANDS, min_mcs=config.min_mcs, target=net_cfg.bler_target)
+    link = BandLink(
+        band_prbs=BANDS,
+        min_mcs=config.min_mcs,
+        target=net_cfg.bler_target,
+        dmrs_symbols=config.dmrs_symbols,
+    )
 
     mode_dirs = {}
     mode_configs = {}
@@ -516,6 +696,11 @@ def _execute_modes(
                     config.srs_model,
                     only_full=config.only_full,
                     num_users=net_cfg.num_users,
+                    dmrs_symbols=config.dmrs_symbols,
+                    precoding=config.precoding,
+                    codebook_subset=config.codebook_subset,
+                    full_power_mode=config.full_power_mode,
+                    ruu_mode=config.ruu_mode,
                 )
         cached_drops = {row["drop_fingerprint_sha256"] for row in cached.values() if row is not None}
         channel = None
@@ -532,10 +717,23 @@ def _execute_modes(
         else:
             fingerprint = next(iter(cached_drops))
 
+        pending = []
+        done_rows = {}
         for srs, dmrs in modes:
             row = cached.get((srs, dmrs))
-            reused = row is not None and row["drop_fingerprint_sha256"] == fingerprint
-            if not reused:
+            if row is not None and row["drop_fingerprint_sha256"] == fingerprint:
+                done_rows[srs, dmrs] = row
+                if verbose:
+                    print(f"seed {seed} SRS {srs} DMRS {dmrs} complete (cached)", flush=True)
+            else:
+                pending.append((srs, dmrs))
+
+        if pending:
+
+            def _run_mode(srs: str, dmrs: str):
+                # Share the default CUDA stream so PyTorch reuses a single caching
+                # allocator pool across worker threads while overlapping CPU
+                # scheduling/NumPy work with GPU kernel execution.
                 row = simulate(
                     seed,
                     config.warmup_slots,
@@ -559,15 +757,49 @@ def _execute_modes(
                     config.mu_irc,
                     config.srs_model,
                     config.mu_prediction,
+                    dmrs_symbols=config.dmrs_symbols,
+                    precoding=config.precoding,
+                    codebook_subset=config.codebook_subset,
+                    full_power_mode=config.full_power_mode,
+                    ruu_mode=config.ruu_mode,
                 )
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
                 row.update(signature=signatures[srs, dmrs], drop_fingerprint_sha256=fingerprint)
                 row["payload_sha256"] = seed_payload_sha256(row)
                 if output_dir is not None:
                     save_json(mode_dirs[srs, dmrs] / "seeds" / f"seed_{seed}.json", row)
-            if verbose:
-                tag = "cached" if reused else f"{row['runtime_seconds']:.1f} s"
-                print(f"seed {seed} SRS {srs} DMRS {dmrs} complete ({tag})", flush=True)
-            records[srs, dmrs].append(row)
+                return (srs, dmrs), row
+
+            effective_workers = min(workers, len(pending))
+            if effective_workers > 1:
+                _install_threadsafe_home(channel)
+                _prewarm_device_caches(channel, config, net_cfg.num_sectors)
+                with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+                    futures = {pool.submit(_run_mode, srs, dmrs): (srs, dmrs) for srs, dmrs in pending}
+                    for fut in as_completed(futures):
+                        key, row = fut.result()
+                        done_rows[key] = row
+                        if verbose:
+                            print(
+                                f"seed {seed} SRS {key[0]} DMRS {key[1]} complete ({row['runtime_seconds']:.1f} s)",
+                                flush=True,
+                            )
+            else:
+                for srs, dmrs in pending:
+                    key, row = _run_mode(srs, dmrs)
+                    done_rows[key] = row
+                    if verbose:
+                        print(
+                            f"seed {seed} SRS {key[0]} DMRS {key[1]} complete ({row['runtime_seconds']:.1f} s)",
+                            flush=True,
+                        )
+            del channel
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+
+        for mode in modes:
+            records[mode].append(done_rows[mode])
     return mode_dirs, mode_configs, records
 
 
@@ -578,12 +810,20 @@ def run_simulation(
     resume: bool = True,
     generate_report: bool = True,
     verbose: bool = True,
+    torch_threads: int | None = None,
 ) -> dict:
     """Run a single (srs_csi, dmrs_csi) configuration with optional atomic caching and reporting."""
     out = Path(output_dir) if output_dir is not None else None
     mode = (config.srs_csi, config.dmrs_csi)
     _, configs, records = _execute_modes(
-        config, [mode], out, is_sweep=False, resume=resume, verbose=verbose
+        config,
+        [mode],
+        out,
+        is_sweep=False,
+        resume=resume,
+        verbose=verbose,
+        workers=1,
+        torch_threads=torch_threads,
     )
     rows = records[mode]
     cfg_dict = configs[mode]
@@ -604,11 +844,20 @@ def run_csi_sweep(
     resume: bool = True,
     generate_report: bool = True,
     verbose: bool = True,
+    workers: int = 1,
+    torch_threads: int | None = None,
 ) -> dict:
     """Run all four paired (SRS ICE/RCE x DMRS ICE/RCE) modes on identical channel drops."""
     out = Path(output_dir)
     mode_dirs, configs, records = _execute_modes(
-        config, CSI_MODES, out, is_sweep=True, resume=resume, verbose=verbose
+        config,
+        CSI_MODES,
+        out,
+        is_sweep=True,
+        resume=resume,
+        verbose=verbose,
+        workers=workers,
+        torch_threads=torch_threads,
     )
     if generate_report:
         for mode, mdir in mode_dirs.items():
@@ -631,6 +880,13 @@ def _default_output_dir(preset_name: str | None, config: SimulationConfig, csi_s
     stem = preset_name or (
         f"r19_{'outdoor' if config.outdoor_only else 'mixed'}_{config.users_per_sector}ue_s{config.seeds}"
     )
+    if not preset_name:
+        if config.dmrs_symbols == 2:
+            stem += "_dmrs2"
+        if config.precoding == "codebook":
+            stem += f"_cb_{config.codebook_subset}_{config.full_power_mode}"
+        if config.ruu_mode == "linear":
+            stem += "_ruulin"
     if csi_sweep:
         stem += "_csi_sweep"
     else:
@@ -650,6 +906,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dmrs-csi", choices=("ice", "rce"), default=None)
     parser.add_argument("--srs-model", choices=("pilot_ls", "fixed_nmse"), default=None)
     parser.add_argument("--dmrs-model", choices=("nr_ls", "legacy_ls"), default=None)
+    parser.add_argument(
+        "--dmrs-symbols",
+        type=int,
+        choices=(1, 2),
+        default=None,
+        help="Front-loaded Type-1 DM-RS symbols (1=156 RE/PRB, 2=144 RE/PRB with FD-OCC up to 4 UEs)",
+    )
+    parser.add_argument(
+        "--precoding",
+        choices=("svd", "codebook"),
+        default=None,
+        help="UL transmit precoding: wideband SVD eigenmodes or 3GPP TS 38.211 4-port TPMI codebook",
+    )
+    parser.add_argument(
+        "--codebook-subset",
+        choices=("fullyAndPartialAndNonCoherent", "partialAndNonCoherent", "nonCoherent"),
+        default=None,
+        help="TS 38.331 codebookSubset (requires --precoding codebook)",
+    )
+    parser.add_argument(
+        "--full-power-mode",
+        choices=("full", "mode1"),
+        default=None,
+        help="TS 38.213 §7.1.1 UL power scaling mode (requires --precoding codebook)",
+    )
+    parser.add_argument(
+        "--ruu-mode",
+        choices=("flat", "linear"),
+        default=None,
+        help="DM-RS residual covariance nullspace: flat (24*sym DoF) or linear frequency-slope nulled (12*sym DoF)",
+    )
     parser.add_argument("--mu-irc", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--mu-prediction", choices=("receiver", "single_user"), default=None)
     parser.add_argument("--rank-policy", choices=("capacity", "goodput", "headroom"), default=None)
@@ -673,6 +960,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-power-dbm", type=float, default=None)
     parser.add_argument("--noise-figure-db", type=float, default=None)
     parser.add_argument("--device", default=None, help="Compute device: auto, cpu, cuda, cuda:<idx>")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Concurrent CSI modes per seed sharing one read-only channel in --csi-sweep (1..4; 2 recommended for 8 GB GPUs)",
+    )
+    parser.add_argument(
+        "--torch-threads",
+        type=int,
+        default=None,
+        help="Override PyTorch intra-op CPU thread count (defaults to 3 serial / 4 when --workers > 1)",
+    )
     parser.add_argument("--output", type=Path, default=None, help="Output directory for seeds and reports")
     parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--report-only", action="store_true", help="Regenerate report from --output without simulating")
@@ -683,9 +982,11 @@ def _print_presets() -> None:
     print("Built-in presets:")
     for name, cfg in PRESETS.items():
         env = "outdoor-mixed-3/30" if cfg.outdoor_mixed_speeds else ("outdoor" if cfg.outdoor_only else "80%-indoor/20%-outdoor")
+        prec = cfg.precoding if cfg.precoding == "svd" else f"cb:{cfg.codebook_subset}/{cfg.full_power_mode}"
         print(
             f"  {name:<14} seeds={cfg.seeds} ({cfg.first_seed}..{cfg.first_seed + cfg.seeds - 1}) "
             f"ue/sec={cfg.users_per_sector:<2} warm={cfg.warmup_slots:<4} meas={cfg.measurement_slots:<4} "
+            f"dmrs={cfg.dmrs_symbols} ruu={cfg.ruu_mode:<6} prec={prec} "
             f"mu_irc={str(cfg.mu_irc):<5} srs={cfg.srs_model:<10} env={env} traffic={'+'.join(cfg.traffic_modes)}"
         )
 
@@ -728,6 +1029,11 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
         "dmrs_csi": args.dmrs_csi,
         "srs_model": args.srs_model,
         "dmrs_model": args.dmrs_model,
+        "dmrs_symbols": args.dmrs_symbols,
+        "precoding": args.precoding,
+        "codebook_subset": args.codebook_subset,
+        "full_power_mode": args.full_power_mode,
+        "ruu_mode": args.ruu_mode,
         "mu_irc": args.mu_irc,
         "mu_prediction": args.mu_prediction,
         "pf_admission": args.pf_admission,
@@ -748,10 +1054,24 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
         overrides["traffic_modes"] = ("full_buffer",) if args.only_full else ("full_buffer", "ftp3")
     if args.mu_irc is False and args.mu_prediction is None:
         overrides["mu_prediction"] = "single_user"
+    if args.mu_irc is False and args.ruu_mode is None:
+        overrides["ruu_mode"] = "flat"
     if args.srs_model == "fixed_nmse" and args.mu_prediction is None:
         overrides["mu_prediction"] = "single_user"
+    if (args.mu_irc is False or args.srs_model == "fixed_nmse") and args.dmrs_symbols is None:
+        overrides["dmrs_symbols"] = 1
+    if args.precoding == "svd":
+        if args.codebook_subset is None:
+            overrides["codebook_subset"] = "fullyAndPartialAndNonCoherent"
+        if args.full_power_mode is None:
+            overrides["full_power_mode"] = "full"
     if args.outdoor_only is False and args.outdoor_mixed_speeds is None:
         overrides["outdoor_mixed_speeds"] = False
+
+    if args.workers < 1 or args.workers > 4:
+        parser.error("--workers must be between 1 and 4")
+    if args.torch_threads is not None and args.torch_threads < 1:
+        parser.error("--torch-threads must be at least 1")
 
     try:
         config = replace(base, **overrides)
@@ -760,7 +1080,20 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
 
     out = args.output or _default_output_dir(args.preset, config, args.csi_sweep)
     if args.csi_sweep:
-        run_csi_sweep(config, out, resume=args.resume, generate_report=True)
+        run_csi_sweep(
+            config,
+            out,
+            resume=args.resume,
+            generate_report=True,
+            workers=args.workers,
+            torch_threads=args.torch_threads,
+        )
     else:
-        run_simulation(config, out, resume=args.resume, generate_report=True)
+        run_simulation(
+            config,
+            out,
+            resume=args.resume,
+            generate_report=True,
+            torch_threads=args.torch_threads,
+        )
     return 0
