@@ -144,6 +144,36 @@ class SoftQamTest(unittest.TestCase):
                                              metric_variance=1e6, clip_llr=clip)
                     torch.testing.assert_close(got, expected, atol=0., rtol=5e-5)
 
+    def test_float32_extreme_variance_ratio_avoids_nan_and_matches_float64(self):
+        for order in (2, 4, 6):
+            for v, mv in ((1.0, 1e-37), (1.0, 1e-38), (1e20, 1e-25)):
+                for wanted in (10.0 + 1.0j, 10.0 + 0.0j):
+                    for clip in (True, False):
+                        with self.subTest(order=order, v=v, mv=mv, wanted=wanted, clip=clip):
+                            ref = soft_decision_sinr(
+                                torch.tensor(wanted, dtype=torch.complex128),
+                                torch.tensor(10.0 + 0.0j, dtype=torch.complex128),
+                                torch.tensor(v, dtype=torch.float64), order,
+                                metric_variance=torch.tensor(mv, dtype=torch.float64),
+                                clip_llr=clip,
+                            ).item()
+                            got = soft_decision_sinr(
+                                torch.tensor(wanted, dtype=torch.complex64),
+                                torch.tensor(10.0 + 0.0j, dtype=torch.complex64),
+                                torch.tensor(v, dtype=torch.float32), order,
+                                metric_variance=torch.tensor(mv, dtype=torch.float32),
+                                clip_llr=clip,
+                            ).item()
+                            self.assertTrue(math.isfinite(got))
+                            self.assertTrue(math.isclose(got, ref, rel_tol=1e-4, abs_tol=1e-4))
+        q4 = soft_decision_sinr(
+            torch.tensor(10.0 + 1.0j, dtype=torch.complex64),
+            torch.tensor(10.0 + 0.0j, dtype=torch.complex64),
+            torch.tensor(1.0, dtype=torch.float32), 4,
+            metric_variance=torch.tensor(1e-37, dtype=torch.float32),
+        ).item()
+        self.assertAlmostEqual(q4, 43.537, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

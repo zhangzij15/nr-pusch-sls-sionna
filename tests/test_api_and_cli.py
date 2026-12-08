@@ -375,6 +375,108 @@ class ApiAndCliTest(unittest.TestCase):
                     res_serial["records"][key][0]["cases"]["full_buffer"]["ue_bits"],
                 )
 
+    def test_prewarm_populates_srs_and_dmrs_caches_with_hits(self):
+        from sls.api import _prewarm_device_caches
+        from sls.engine import BANDS
+        from sls.r19_dmrs import dmrs_ls_projections, dmrs_pilot_symbols
+        from sls.r19_srs_pilots import full_hop_filters, overlapping_noise_roots
+
+        full_hop_filters.cache_clear()
+        overlapping_noise_roots.cache_clear()
+        dmrs_pilot_symbols.cache_clear()
+        dmrs_ls_projections.cache_clear()
+
+        cfg = preset_config("smoke", device="cpu")
+        _prewarm_device_caches(object(), cfg, 21)
+        widths = tuple(int(b) for b in BANDS)
+        dev = torch.device("cpu")
+
+        before_fh = full_hop_filters.cache_info().hits
+        full_hop_filters(widths, 0, 1, 21, dev)
+        self.assertEqual(full_hop_filters.cache_info().hits, before_fh + 1)
+
+        before_ov = overlapping_noise_roots.cache_info().hits
+        overlapping_noise_roots(widths, 3, 4, 0, 21, dev)
+        self.assertEqual(overlapping_noise_roots.cache_info().hits, before_ov + 1)
+
+        before_dp = dmrs_pilot_symbols.cache_info().hits
+        dmrs_pilot_symbols(widths, 21, 3, dev)
+        self.assertEqual(dmrs_pilot_symbols.cache_info().hits, before_dp + 1)
+
+        before_dl = dmrs_ls_projections.cache_info().hits
+        dmrs_ls_projections(widths, 21, 3, dev)
+        self.assertEqual(dmrs_ls_projections.cache_info().hits, before_dl + 1)
+
+    def test_in_memory_ftp3_schema_and_report_only_regenerates_per_mode_reports(self):
+        cfg = preset_config(
+            "smoke",
+            device="cpu",
+            warmup_slots=5,
+            measurement_slots=10,
+            only_full=False,
+        )
+        # In-memory run_simulation(output_dir=None) and generate_report=False must include "ftp3".
+        mem = run_simulation(cfg, output_dir=None, verbose=False)
+        self.assertIn("ftp3", mem["summary"])
+        self.assertEqual(mem["summary"]["ftp3"]["traffic"], "ftp3")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_single = Path(tmp) / "single_noreport"
+            no_rep = run_simulation(cfg, out_single, generate_report=False, verbose=False)
+            self.assertIn("ftp3", no_rep["summary"])
+
+            out_sweep = Path(tmp) / "dual_sweep"
+            sweep = run_csi_sweep(cfg, out_sweep, generate_report=True, verbose=False, workers=2)
+            self.assertIn("ftp3", sweep["summary"])
+            # Delete all per-mode READMEs and top-level README, then verify --report-only recreates all of them.
+            (out_sweep / "README.md").unlink()
+            for mode in CSI_MODES:
+                (out_sweep / case_name(*mode) / "README.md").unlink()
+            self.assertEqual(cli_main(["--report-only", "--output", str(out_sweep)]), 0)
+            self.assertTrue((out_sweep / "README.md").is_file())
+            for mode in CSI_MODES:
+                self.assertTrue((out_sweep / case_name(*mode) / "README.md").is_file())
+
+    def test_execute_modes_restores_torch_threads_and_cancels_futures_on_error(self):
+        import threading
+
+        cfg = preset_config("smoke", device="cpu", warmup_slots=5, measurement_slots=10)
+        prev_threads = torch.get_num_threads()
+        alt_threads = 1 if prev_threads != 1 else 2
+        started = []
+        first_seen = threading.Event()
+
+        def failing_simulate(*args, **kwargs):
+            started.append((args[14], args[15]))
+            if len(started) == 1:
+                first_seen.set()
+                raise RuntimeError("injected-worker-failure")
+            first_seen.wait(timeout=2.0)
+            raise RuntimeError("injected-worker-failure-2")
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                with (
+                    patch("sls.api.draw_channel", return_value=object()),
+                    patch("sls.api.drop_fingerprint", return_value="b" * 64),
+                    patch("sls.api._prewarm_device_caches"),
+                    patch("sls.api.simulate", side_effect=failing_simulate),
+                    self.assertRaisesRegex(RuntimeError, "injected-worker-failure"),
+                ):
+                    run_csi_sweep(
+                        cfg,
+                        Path(tmp) / "fail_sweep",
+                        resume=False,
+                        generate_report=False,
+                        verbose=False,
+                        workers=2,
+                        torch_threads=alt_threads,
+                    )
+            self.assertEqual(torch.get_num_threads(), prev_threads)
+            self.assertLessEqual(len(started), 2)
+        finally:
+            torch.set_num_threads(prev_threads)
+
 
 if __name__ == "__main__":
     unittest.main()

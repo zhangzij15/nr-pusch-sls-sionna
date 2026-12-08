@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/Sionna-2.2-0D9488?style=flat-square" alt="Sionna 2.2" />
   <img src="https://img.shields.io/badge/3GPP%20Rel--19-6.7%20GHz%20UMa-1D4ED8?style=flat-square" alt="3GPP Rel-19 6.7 GHz UMa" />
   <img src="https://img.shields.io/badge/Array-256R%20%C3%97%204T%20MU--IRC-0284C7?style=flat-square" alt="256R x 4T MU-IRC" />
-  <img src="https://img.shields.io/badge/Tests-189%20Passing-059669?style=flat-square" alt="189 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-203%20Passing-059669?style=flat-square" alt="203 Tests Passing" />
   <img src="https://img.shields.io/badge/Compute-CUDA%20%26%20CPU-475569?style=flat-square" alt="CUDA and CPU" />
 </p>
 
@@ -252,7 +252,7 @@ nr-pusch-sls-sionna/
 │   ├── physical_models.md       # 完整物理层、码本、色散 Ruu 与调度数学模型说明书
 │   ├── api_and_cli.md           # CLI 全部 47 参数、5 套预设、Python API 与输出格式手册
 │   └── assets/                  # hero_banner.svg · architecture_overview.svg · ue_thp_cdf.png · benchmark_dashboard.png · hifi_vs_baseline.png
-└── tests/                       # 33 个测试模块（189 passed, 368 subtests passed）
+└── tests/                       # 33 个测试模块（203 passed）
 ```
 
 </details>
@@ -278,7 +278,7 @@ nr-pusch-sls-sionna/
   </tr>
 </table>
 
-运行完整测试套件（共 189 项用例 + 368 项子测试，覆盖物理不变量、3GPP 码本、双符号 DM-RS、色散 `R_uu`、API/CLI、并发与逐比特等价性）：
+运行完整测试套件（共 203 项用例，覆盖物理不变量、3GPP 码本、双符号 DM-RS、色散 `R_uu`、API/CLI、并发与逐比特等价性）：
 
 ```bash
 pytest

@@ -65,7 +65,7 @@ class FDOCCScheduler(PairScheduler):
         self.sector[self.members[cell, local]] = cell
         self._init_chase()
 
-    def _choices(self, receiver, groups, offsets, probe, history, fixed_mcs, retry_bits, available_bits):
+    def _choices(self, receiver, groups, offsets, probe, history, retry, fixed_mcs, retry_bits, available_bits):
         bands = np.asarray([group[0] for group in groups], dtype=int)
         users = np.full((len(groups), _MAX_USERS), -1, dtype=int)
         ranks = np.zeros_like(users)
@@ -85,7 +85,7 @@ class FDOCCScheduler(PairScheduler):
             offset = offsets[owners, layer_count - 1 + 4 * shared]
         else:
             offset = offsets[owners]
-        locked = fixed_mcs[owners] >= 0
+        locked = retry[owners, bands[rows]]
         new = ~locked
         if new.any():
             i, j, u = rows[new], positions[new], owners[new]
@@ -105,12 +105,16 @@ class FDOCCScheduler(PairScheduler):
             weight[s, t] = bits * (1. - p) / history[u]
         if locked.any():
             i, j, u = rows[locked], positions[locked], owners[locked]
-            b, r = bands[i], layer_count[locked]
             mcs[i, j] = fixed_mcs[u]
-            col = fixed_mcs[u] - self.link.min_mcs
-            marginal = self._combined_forecast(u, sinr[i, j], b, r, col, np.power(10., offset[locked] / 10.))[-1]
-            bits = self.link.tbs[b, r - 1, col] if retry_bits is None else retry_bits[u]
-            weight[i, j] = bits * (1. - marginal / self.past_bler[u]) / history[u]
+            scored = fixed_mcs[u] >= 0
+            if scored.any():
+                si, sj, su = i[scored], j[scored], u[scored]
+                b, r = bands[si], layer_count[locked][scored]
+                col = fixed_mcs[su] - self.link.min_mcs
+                marginal = self._combined_forecast(su, sinr[si, sj], b, r, col,
+                                                   np.power(10., offset[locked][scored] / 10.))[-1]
+                bits = self.link.tbs[b, r - 1, col] if retry_bits is None else retry_bits[su]
+                weight[si, sj] = bits * (1. - marginal / self.past_bler[su]) / history[su]
         return _Options(bands, users, ranks, ports, sinr, mcs, floor, weight)
 
     def _shared_candidates(self, ready, solo_value, retry, ranks, ports):
@@ -148,7 +152,8 @@ class FDOCCScheduler(PairScheduler):
     def allocate(self, receiver, history, eligible, retry, retry_rank, retry_port, offset_db, probe,
                  *, scheduled_retries=(), available_bits=None):
         retry = np.asarray(retry, dtype=bool)
-        ready = (np.asarray(receiver.available) & np.asarray(eligible)[:, None] & ~retry.any(1)[:, None])
+        has_retry = retry.any(1)
+        ready = (np.asarray(receiver.available) & np.asarray(eligible)[:, None] & ~has_retry[:, None])
         fixed_mcs = np.full(self.users, -1, dtype=int)
         retry_bits = np.zeros(self.users, dtype=int) if available_bits is not None else None
         self.past_grid.fill(0.)
@@ -171,7 +176,7 @@ class FDOCCScheduler(PairScheduler):
         locked_bands[self.sector[r], b] = True
         u, b = np.nonzero(ready)
         solo_groups = [(band, (ue,), (rank,), (0,)) for ue, band in zip(u, b) for rank in (1, 2, 3, 4)]
-        score_args = offset_db, probe, history, fixed_mcs, retry_bits, available_bits
+        score_args = offset_db, probe, history, retry, fixed_mcs, retry_bits, available_bits
         solo = self._choices(receiver, solo_groups, *score_args)
         solo_value = np.zeros_like(ready, dtype=float)
         solo_value[u, b] = solo.weights[:, 0].reshape(-1, 4).max(1)
@@ -191,8 +196,9 @@ class FDOCCScheduler(PairScheduler):
 
         present = options.ranks > 0
         keys = self.sector[options.users[:, 0]] * self.nbands + options.bands
-        new = present & (fixed_mcs[options.users] < 0)
-        feasible = ((options.mcs >= 0) | ~present).all(1)
+        locked = present & has_retry[options.users]
+        new = present & ~locked
+        feasible = ((options.mcs >= 0) | ~new).all(1)
         solos_allowed = ~locked_bands[self.sector[solo.users[:, 0]], solo.bands]
         feasible[:len(solo.bands)] &= solos_allowed
         admissible[options.users[feasible[:, None] & new]] = True

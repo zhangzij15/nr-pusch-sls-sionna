@@ -84,3 +84,28 @@ class LinkAdaptationTests(unittest.TestCase):
         self.assertTrue(torch.any(expected_ack))
         torch.testing.assert_close(result.ack[valid], expected_ack.int())
         torch.testing.assert_close(result.delivered_bits, result.tbs_bits * (result.ack == 1))
+
+    def test_144_re_per_prb_uses_calibrated_grant_and_low_mcs_tables(self):
+        from sls.config import SimConfig
+        from sls.pusch_low_lookup import LowMCSLookup, MeasuredGrantLookup
+        from sls.r19_link import BandLink
+
+        adapter144 = LinkAdapter(SimConfig(num_prbs=13, re_per_prb=144, min_mcs=0))
+        self.assertEqual(int((adapter144.measured_grants.fit_ids != 0).sum()), 3)
+        band2 = BandLink((13,), min_mcs=0, dmrs_symbols=2)
+        alloc = torch.ones((1, 13), dtype=torch.bool)
+        for mcs, snr_db in ((0, -6.5), (1, -5.0), (2, -4.0), (4, -2.0), (14, 6.8), (19, 10.5)):
+            lin = 10.0 ** (snr_db / 10.0)
+            got = adapter144.retransmission(torch.full((1, 13), lin), alloc, torch.tensor([mcs]))
+            expected, bits = band2.probability(torch.full((1, 2, 4), lin).numpy(), [0], [1], [mcs])
+            self.assertAlmostEqual(got.tbler.item(), float(expected[0]), places=5)
+            self.assertEqual(got.tbs_bits.item(), int(bits[0]))
+        # Non-156/144 re_per_prb with min_mcs=0 stays supported without false exact-grant overrides.
+        adapter128 = LinkAdapter(SimConfig(num_prbs=13, re_per_prb=128, min_mcs=0))
+        self.assertEqual(int((adapter128.measured_grants.fit_ids != 0).sum()), 0)
+        for bad in (True, 0, -12, 144.0):
+            with self.assertRaises(ValueError):
+                MeasuredGrantLookup(0, adapter144.mcs, adapter144.cb_size, adapter144.num_cb,
+                                    adapter144.tbs, adapter144.cb_size, re_per_prb=bad)
+            with self.assertRaises(ValueError):
+                LowMCSLookup(adapter144.cb_size, adapter144.num_cb, 288, re_per_prb=bad)

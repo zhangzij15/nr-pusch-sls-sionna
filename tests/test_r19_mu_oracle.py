@@ -78,3 +78,35 @@ class SameGrantOracleTest(unittest.TestCase):
         self.sinr[:, 1] = 1e7
         with self.assertRaisesRegex(ArithmeticError, "same-grant rate bound violated"):
             self.check()
+
+    def test_codebook_rank3_accepts_all_seven_tpmis_and_rejects_zero_or_underpowered(self):
+        from sls.r19_ul_codebook import CODEBOOK_SUBSETS, FULL_POWER_MODES, codebook_matrices
+
+        h = torch.eye(16, 4, dtype=torch.complex64)[None, None].expand(1, 2, 16, 4).clone()
+        external = torch.zeros((2, 16, 0), dtype=torch.complex64)
+        sinr = torch.zeros((2, 4), dtype=torch.float32)
+
+        def run(precoder, mode):
+            rx = SimpleNamespace(noise_w=1.0, prb_w=np.array([[3.0]]), precoding="codebook",
+                                 full_power_mode=mode, precoder_for=lambda u, b, r, w=precoder: w)
+            local = torch.zeros((2, 16, 4), dtype=torch.complex64)
+            local[..., :3] = h[0] @ precoder
+            return check_mu_oracle(rx, 164, 0, 0, [0], [3], [0], h, local, external, sinr)
+
+        for mode in FULL_POWER_MODES:
+            for subset in CODEBOOK_SUBSETS:
+                cb = codebook_matrices(3, subset=subset, full_power_mode=mode, dtype=torch.complex64)
+                for idx in range(cb.shape[0]):
+                    rows = run(cb[idx], mode)
+                    self.assertTrue(all(row["semiunitarity_error"] <= 1e-5 for row in rows))
+            zero = torch.zeros((4, 3), dtype=torch.complex64)
+            half = 0.5 * codebook_matrices(3, full_power_mode=mode, dtype=torch.complex64)[0]
+            rank_def = torch.zeros((4, 3), dtype=torch.complex64)
+            rank_def[0, 0] = rank_def[1, 1] = np.sqrt(1.5)
+            for bad in (zero, half, rank_def):
+                with self.assertRaisesRegex(ValueError, "non-semiunitary"):
+                    run(bad, mode)
+        # Mode-1 TPMI 0 (trace=2.25) is underpowered for full_power_mode="full".
+        mode1_tpmi0 = codebook_matrices(3, full_power_mode="mode1", dtype=torch.complex64)[0]
+        with self.assertRaisesRegex(ValueError, "non-semiunitary"):
+            run(mode1_tpmi0, "full")

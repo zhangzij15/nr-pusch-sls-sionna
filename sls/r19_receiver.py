@@ -243,17 +243,36 @@ class Receiver:
         if ranks is None:
             raise ValueError("codebook precoding requires active ranks to select per-rank TPMI")
         if torch.is_tensor(ranks):
+            if ranks.dtype == torch.bool or ranks.is_floating_point() or ranks.is_complex():
+                raise ValueError("rank for codebook precoder must be an integer in 1..4")
             rank_idx = ranks.to(device=self.device, dtype=torch.long) - 1
             if ((rank_idx < 0) | (rank_idx >= 4)).any():
                 raise ValueError("rank for codebook precoder must lie in 1..4")
         elif isinstance(ranks, np.ndarray):
+            if ranks.dtype.kind not in "iu":
+                raise ValueError("rank for codebook precoder must be an integer in 1..4")
             rank_idx = torch.as_tensor(ranks, device=self.device, dtype=torch.long) - 1
             if ((rank_idx < 0) | (rank_idx >= 4)).any():
                 raise ValueError("rank for codebook precoder must lie in 1..4")
-        else:
+        elif isinstance(ranks, (bool, np.bool_)):
+            raise ValueError("rank for codebook precoder must be an integer in 1..4")
+        elif isinstance(ranks, (int, np.integer)):
             rank_idx = int(ranks) - 1
             if not 0 <= rank_idx < 4:
                 raise ValueError("rank for codebook precoder must lie in 1..4")
+        elif isinstance(ranks, (list, tuple)):
+            def _validate_int_seq(seq):
+                for item in seq:
+                    if isinstance(item, (list, tuple)):
+                        _validate_int_seq(item)
+                    elif isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer)):
+                        raise ValueError("rank for codebook precoder must be an integer in 1..4")
+            _validate_int_seq(ranks)
+            rank_idx = torch.as_tensor(np.asarray(ranks, dtype=np.int64), device=self.device, dtype=torch.long) - 1
+            if ((rank_idx < 0) | (rank_idx >= 4)).any():
+                raise ValueError("rank for codebook precoder must lie in 1..4")
+        else:
+            raise ValueError("rank for codebook precoder must be an integer in 1..4")
         return self.rank_beam[users, bands, rank_idx]
 
     def interference_stats(self):
@@ -340,7 +359,7 @@ class Receiver:
                 if self.rank_policy != "capacity":
                     cells = self.serving[ids]
                     age = (slot - self._loss_slot[cells,b]).clip(0)
-                    observed = (self._loss_slot[cells,b] >= 0) & (self._loss_slot[cells,b] <= slot)
+                    observed = (self._loss_slot[cells,b] >= 0) & (self._loss_slot[cells,b] < calendar_slot)
                     correction = self._loss_db[cells,b] * (np.exp(-age/40.) * observed)[:,None]
                     gram_eff = gram / _tensor(10**(correction/10),self.device)[:,:,None,None]
                 prb_ratio = _tensor(self.prb_w[ids,b] / self.noise_w, self.device)
@@ -377,12 +396,12 @@ class Receiver:
                 gain = vectors.mH[:,None] @ gram @ vectors[:,None]
                 gain *= _tensor(self.prb_w[ids,b]/self.noise_w,self.device)[:,None,None,None]
                 if self.rank_policy != "capacity":
-                    # A report can use physical residuals from the sounding slot or
-                    # earlier. The driver publishes feedback and plans the next grant
-                    # before observing its PUSCH. Decay stale dB loss over 8 UL slots.
+                    # A report can use physical residuals observed strictly before its
+                    # release slot. The driver publishes feedback and plans the next
+                    # grant before observing its PUSCH. Decay stale dB loss over 8 UL slots.
                     cells = self.serving[ids]
                     age = (slot - self._loss_slot[cells,b]).clip(0)
-                    observed = (self._loss_slot[cells,b] >= 0) & (self._loss_slot[cells,b] <= slot)
+                    observed = (self._loss_slot[cells,b] >= 0) & (self._loss_slot[cells,b] < calendar_slot)
                     correction = self._loss_db[cells,b] * (np.exp(-age/40.) * observed)[:,None]
                     gain /= _tensor(10**(correction/10),self.device)[:,:,None,None]
                 scores = []

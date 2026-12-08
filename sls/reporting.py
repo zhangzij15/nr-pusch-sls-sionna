@@ -181,7 +181,7 @@ def _optional_diagnostics(rows: list[dict], traffic: str) -> dict:
     extra = {}
 
     if all("occupied_cell_band_slots" in c.get("measurement_counts", {}) for c in cases):
-        occupied = shared = paired_ue = used_prbs = ruu_matrices = ruu_dof = 0
+        occupied = shared = shared_ue_att = used_prbs = ruu_matrices = ruu_dof = 0
         all_tx = 0
         group_counts = {2: 0, 3: 0, 4: 0}
         has_group_counts = False
@@ -190,7 +190,7 @@ def _optional_diagnostics(rows: list[dict], traffic: str) -> dict:
             m = c["measurement_counts"]
             occupied += int(m["occupied_cell_band_slots"])
             shared += int(m.get("mu_shared_cell_band_slots", 0))
-            paired_ue += int(m.get("mu_shared_ue_attempts", 0))
+            shared_ue_att += int(m.get("mu_shared_ue_attempts", 0))
             used_prbs += int(m.get("used_prb_slots", 0))
             if any(f"mu_shared_groups_{size}" in m for size in (2, 3, 4)):
                 has_group_counts = True
@@ -207,12 +207,17 @@ def _optional_diagnostics(rows: list[dict], traffic: str) -> dict:
                     arr = arr[np.isfinite(arr).all(axis=1)]
                     if arr.size:
                         refs.append(arr)
+        pair_slots = group_counts[2] if has_group_counts else shared
+        paired_ue_att = 2 * pair_slots if has_group_counts else shared_ue_att
         mu_info = {
             "occupied_cell_band_slots": occupied,
             "shared_cell_band_slots": shared,
-            "simultaneous_pair_fraction": _ratio(shared, occupied),
-            "paired_ue_attempts": paired_ue,
-            "paired_ue_attempt_fraction": _ratio(paired_ue, all_tx),
+            "simultaneous_pair_fraction": _ratio(pair_slots, occupied),
+            "paired_ue_attempts": paired_ue_att,
+            "paired_ue_attempt_fraction": _ratio(paired_ue_att, all_tx),
+            "simultaneous_mu_fraction": _ratio(shared, occupied),
+            "shared_ue_attempts": shared_ue_att,
+            "shared_ue_attempt_fraction": _ratio(shared_ue_att, all_tx),
             "used_prb_slots": used_prbs,
             "ruu_matrix_count": ruu_matrices,
             "ruu_residual_dof_total": ruu_dof,
@@ -558,10 +563,23 @@ def verify_saved_ecdf(output_dir: str | Path, curves: dict) -> int:
     return checked
 
 
+def _paired_contrasts(curves: dict[str, np.ndarray], seeds: list[int]) -> list[dict]:
+    contrasts = []
+    for a, b in ((CSI_MODES[0], CSI_MODES[2]), (CSI_MODES[1], CSI_MODES[3]),
+                 (CSI_MODES[0], CSI_MODES[1]), (CSI_MODES[2], CSI_MODES[3])):
+        ref_key, var_key = case_name(*a), case_name(*b)
+        contrasts.append({
+            "reference": ref_key,
+            "variant": var_key,
+            **paired_bootstrap_change(curves[ref_key].sum(axis=1), curves[var_key].sum(axis=1), seeds),
+        })
+    return contrasts
+
+
 def summarize_csi_sweep(output_dir: str | Path, *, traffic: str = "full_buffer") -> tuple[dict, dict[str, np.ndarray]]:
     """Load and summarize all four paired SRS x DMRS CSI-sweep subdirectories."""
     out = Path(output_dir)
-    cases, curves, configs, fingerprints = {}, {}, {}, {}
+    cases, curves, configs, fingerprints, loaded_rows = {}, {}, {}, {}, {}
     expected_seeds = None
     for srs, dmrs in CSI_MODES:
         key = case_name(srs, dmrs)
@@ -585,26 +603,32 @@ def summarize_csi_sweep(output_dir: str | Path, *, traffic: str = "full_buffer")
         cases[key] = summary
         curves[key] = _rates_matrix(rows, traffic)
         configs[key] = cfg
-
-    contrasts = []
-    for a, b in ((CSI_MODES[0], CSI_MODES[2]), (CSI_MODES[1], CSI_MODES[3]),
-                 (CSI_MODES[0], CSI_MODES[1]), (CSI_MODES[2], CSI_MODES[3])):
-        ref_key, var_key = case_name(*a), case_name(*b)
-        contrasts.append({
-            "reference": ref_key,
-            "variant": var_key,
-            **paired_bootstrap_change(curves[ref_key].sum(axis=1), curves[var_key].sum(axis=1), expected_seeds),
-        })
+        loaded_rows[key] = rows
 
     data = {
         "traffic": traffic,
         "seeds": expected_seeds,
         "configurations": configs,
         "cases": cases,
-        "paired_system_goodput_changes": contrasts,
+        "paired_system_goodput_changes": _paired_contrasts(curves, expected_seeds),
         "srs_quantile_changes": srs_quantile_changes(curves, expected_seeds),
         "drop_fingerprint_sha256": fingerprints,
     }
+    if traffic == "full_buffer" and all(
+        mode_rows and all("ftp3" in row["cases"] for row in mode_rows) for mode_rows in loaded_rows.values()
+    ):
+        ftp3_cases = {
+            key: summarize_single_run(loaded_rows[key], traffic="ftp3", config=configs[key] or None)
+            for key in cases
+        }
+        ftp3_curves = {key: _rates_matrix(loaded_rows[key], "ftp3") for key in cases}
+        data["ftp3"] = {
+            "traffic": "ftp3",
+            "seeds": expected_seeds,
+            "cases": ftp3_cases,
+            "paired_system_goodput_changes": _paired_contrasts(ftp3_curves, expected_seeds),
+            "srs_quantile_changes": srs_quantile_changes(ftp3_curves, expected_seeds),
+        }
     return data, curves
 
 

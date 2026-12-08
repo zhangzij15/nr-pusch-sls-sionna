@@ -51,7 +51,11 @@ def check_mu_oracle(rx, slot, cell, band, users, ranks, starts, channels, local,
                 rho_err = abs(diag_mean - rho_snap / 4.0) if 1 <= rho_snap <= 4 else abs(diag_mean - 1.0)
                 error = max(offdiag, trace_excess, diag_spread, rho_err)
             else:
-                error = max(offdiag, trace_excess, max(0.0, -diag.min().item()))
+                diag_sum = diag.sum().item()
+                valid_traces = (3.0,) if full_power_mode == "full" else (2.25, 3.0)
+                trace_err = min(abs(diag_sum - target) for target in valid_traces)
+                min_diag_deficit = max(0.0, 0.75 - diag.min().item())
+                error = max(offdiag, trace_excess, trace_err, min_diag_deficit)
             # Weyl/Fan multiplicative majorization: for orthogonal precoder columns
             # with diagonal Gram D = diag(d), sum log2(1 + eig_i(H W W^H H^H)) <=
             # sum log2(1 + eig_i(H^H H) * d_sorted_i) with both factors sorted ascending.

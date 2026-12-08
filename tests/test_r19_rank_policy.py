@@ -117,6 +117,48 @@ class RankPolicyTest(unittest.TestCase):
         np.testing.assert_allclose(stats["sum_intra_ue_layer_loss_db"],intra_sum,atol=.001)
         np.testing.assert_allclose(stats["sum_post_irc_loss_db"],cross_sum,atol=.001)
 
+    def test_pilot_ls_interference_loss_preserved_and_strictly_causal(self):
+        class SoundingCollinear(CollinearSectors):
+            def __init__(self):
+                super().__init__()
+                self.users = 2
+                self.subband_prbs = (32, 33)
+
+            def srs_projected_links(self, cells, users, frequencies, pilots, projection, slot):
+                return self.h[cells, users, 0] @ (pilots.transpose(-1, -2) @ projection)
+
+        b, r = np.array([0, 0]), np.ones(2, dtype=int)
+        for precoding in ("svd", "codebook"):
+            for policy in ("goodput", "headroom"):
+                with self.subTest(precoding=precoding, policy=policy):
+                    shared = Receiver(SoundingCollinear(), device="cpu", rank_policy=policy,
+                                      link=self.link, band_prbs=(65,), srs_period_slots=10,
+                                      srs_model="pilot_ls", srs_csi="ice", precoding=precoding)
+                    alone = Receiver(SoundingCollinear(), device="cpu", rank_policy=policy,
+                                     link=self.link, band_prbs=(65,), srs_period_slots=10,
+                                     srs_model="pilot_ls", srs_csi="ice", precoding=precoding)
+                    shared.update_srs(14)
+                    alone.update_srs(14)
+                    initial = shared.estimate(b, r)[0].copy()
+                    # Slot 14 PUSCH records _loss_slot=14 (> SRS slot=13, < release calendar_slot=19).
+                    shared.physical(14, b, r)
+                    alone.physical(14, b, r, airtime_mask=np.array([True, False]))
+                    self.assertEqual(shared._loss_slot[0, 0], 14)
+                    self.assertGreater(shared._loss_db[0, 0].sum(), 0.)
+                    shared.update_srs(19)
+                    alone.update_srs(19)
+                    self.assertLess(shared.estimate(b, r)[0][0, 0, 0], alone.estimate(b, r)[0][0, 0, 0])
+
+                    # Strict causality: same-slot residual (_loss_slot == calendar_slot) must not leak.
+                    causal = Receiver(SoundingCollinear(), device="cpu", rank_policy=policy,
+                                      link=self.link, band_prbs=(65,), srs_period_slots=10,
+                                      srs_model="pilot_ls", srs_csi="ice", precoding=precoding)
+                    causal.update_srs(9)
+                    causal._loss_db[:] = 20.
+                    causal._loss_slot[:] = 14
+                    causal.update_srs(14)
+                    np.testing.assert_allclose(causal.estimate(b, r)[0], initial, rtol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

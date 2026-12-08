@@ -268,6 +268,44 @@ class MultiuserIrcTest(unittest.TestCase):
                                     ruu_mode="linear", return_diagnostics=True)
             self.assertEqual(diag["covariance_snapshots"], 12 * dmrs_symbols)
 
+    def test_covariance_from_snapshots_stays_hermitian_and_above_thermal_floor_at_extreme_inr(self):
+        rng = torch.Generator().manual_seed(2027)
+        for mult in (1e3, 1e7):
+            for n in (24, 48):
+                u = torch.randn((16, 1), dtype=torch.complex64, generator=rng)
+                u = u / torch.linalg.vector_norm(u)
+                base = mult * (u @ torch.ones((1, n), dtype=torch.complex64))
+                for samples in (base, base + 1e-4 * mult * torch.randn((16, n), dtype=torch.complex64, generator=rng)):
+                    cov, weight, raw = covariance_from_snapshots(samples, strata=2, return_sample=True)
+                    self.assertEqual(cov.dtype, torch.complex64)
+                    self.assertEqual(weight.dtype, torch.float32)
+                    self.assertEqual(raw.dtype, torch.complex64)
+                    self.assertEqual((cov - cov.mH).abs().max().item(), 0.0)
+                    self.assertEqual(cov.diagonal().imag.abs().max().item(), 0.0)
+                    self.assertGreaterEqual(torch.linalg.eigvalsh(cov.cdouble())[0].item(), 1.0)
+        h = torch.randn((16, 1), dtype=torch.complex64, generator=rng)
+        h = h - (u.mH @ h) * u
+        cov_1e3, _ = covariance_from_snapshots(1e3 * (u @ torch.ones((1, 48), dtype=torch.complex64)), strata=2)
+        w = joint_weights(h, cov_1e3)
+        sinr = data_sinr(w, h, h[:, :0], h, covariance_estimate=cov_1e3)
+        self.assertTrue(torch.isfinite(sinr).all())
+        self.assertGreater(sinr.item(), 0.5 * h.abs().square().sum().item())
+
+    def test_mu_pusch_sinr_casts_mismatched_pilot_observation_dtype(self):
+        rng = torch.Generator().manual_seed(303)
+        local32 = torch.randn((1, 2, 8, 4), dtype=torch.complex64, generator=rng)
+        ext32 = torch.zeros_like(local32)
+        obs64 = torch.randn((1, 2, 3, 8, 12), dtype=torch.complex128, generator=rng)
+        kw = dict(band_prbs=(9,), slot=4, seed=11, dmrs_csi="rce", num_cells=1)
+        out32 = mu_pusch_sinr(local32, ext32, [[1, 1, 1, 1]], [0], [0], pilot_observation=obs64, **kw)
+        ref32 = mu_pusch_sinr(local32, ext32, [[1, 1, 1, 1]], [0], [0], pilot_observation=obs64.to(torch.complex64), **kw)
+        self.assertEqual(out32.dtype, torch.float32)
+        torch.testing.assert_close(out32, ref32)
+        out64 = mu_pusch_sinr(local32.cdouble(), ext32.cdouble(), [[1, 1, 1, 1]], [0], [0],
+                              pilot_observation=obs64.to(torch.complex64), **kw)
+        self.assertEqual(out64.dtype, torch.float64)
+        self.assertTrue(torch.isfinite(out64).all())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -203,7 +203,8 @@ def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_
         std = variance[selected].sqrt()
         rotated = h * (est.conj()/est.abs()) / std
         amp = est.abs() / std
-        scale = variance[selected] / metric_variance[selected]
+        scale_d = variance[selected].double() / metric_variance[selected].double()
+        scale = scale_d.to(amp.dtype)
         # With the two axes aligned, the orthogonal PAM symbol has no
         # influence on a bit metric. Allow only roundoff in this decision.
         aligned = rotated.imag.abs() <= 8*eps*rotated.real.abs()
@@ -217,13 +218,28 @@ def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_
             # Bound working memory. Use log-domain integration only in the
             # near-zero-loss tail, and double near the zero-information limit.
             subset_target = []
-            for z, a, s in zip(rotated[subset].split(128), amp[subset].split(128), scale[subset].split(128)):
-                loss = _bit_loss(z.real, z.imag, a, order, metric_scale=s, aligned=same_axes, decoder_excess=clip_llr).double()
+            for z, a, s, sd in zip(rotated[subset].split(128), amp[subset].split(128),
+                                   scale[subset].split(128), scale_d[subset].split(128)):
+                if a.dtype == torch.float32:
+                    bound = 2.0 * (z.real.abs() + z.imag.abs()) + 1.5 * a + 12.0
+                    overflow = (~torch.isfinite(s)) | (bound.double().square() * sd > 1e35)
+                else:
+                    overflow = None
+                if overflow is not None and overflow.any():
+                    loss = torch.full(a.shape, float("nan"), dtype=torch.float64, device=a.device)
+                    safe = ~overflow
+                    if safe.any():
+                        loss[safe] = _bit_loss(z.real[safe], z.imag[safe], a[safe], order,
+                                               metric_scale=s[safe], aligned=same_axes,
+                                               decoder_excess=clip_llr).double()
+                else:
+                    loss = _bit_loss(z.real, z.imag, a, order, metric_scale=s, aligned=same_axes,
+                                     decoder_excess=clip_llr).double()
                 log_loss = loss.log()
-                sensitive = (loss < 1e-25) | ((loss-zero_information).abs() < 1e-4)
+                sensitive = ~torch.isfinite(loss) | (loss < 1e-25) | ((loss-zero_information).abs() < 1e-4)
                 if sensitive.any():
                     zd, ad = z[sensitive].to(torch.complex128), a[sensitive].double()
-                    log_loss[sensitive] = _bit_loss(zd.real, zd.imag, ad, order, metric_scale=s[sensitive].double(),
+                    log_loss[sensitive] = _bit_loss(zd.real, zd.imag, ad, order, metric_scale=sd[sensitive],
                                                      aligned=same_axes, logarithmic=True, decoder_excess=clip_llr)
                 subset_target.append(-log_loss)
             target[subset] = torch.cat(subset_target)
@@ -245,7 +261,7 @@ def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_
             for block in indices.split(128):
                 if not block.numel():
                     continue
-                z, a, s = rotated[block].to(torch.complex128), amp[block].double(), scale[block].double()
+                z, a, s = rotated[block].to(torch.complex128), amp[block].double(), scale_d[block]
                 loss = _bit_loss(z.real, z.imag, a, order, metric_scale=s, aligned=same_axes,
                                  decoder_excess=clip_llr, centered=True)
                 equivalent[block] = (-loss / floor_information).clamp(0., 1.) * torch.pow(10., db[0]/10.)

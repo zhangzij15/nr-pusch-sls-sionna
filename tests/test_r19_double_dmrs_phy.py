@@ -183,3 +183,33 @@ def test_single_and_double_dmrs_port_legality_guards_and_linear_ruu_wiring():
         assert (sinr_2sym_lin[ues[0], :, :3] > 0).all()
     finally:
         torch.set_num_threads(prior)
+
+
+def test_receive_dmrs_reuses_prewarmed_training_pilots_cache_for_flat_and_linear():
+    prior = torch.get_num_threads()
+    try:
+        torch.set_num_threads(3)
+        channel = R19ExactChannel(42, device="cpu", users_per_sector=2, outdoor_only=True)
+        for ruu_mode in ("flat", "linear"):
+            rx = Receiver(channel, device="cpu", srs_model="pilot_ls", srs_csi="ice",
+                          dmrs_symbols=2, dmrs_csi="rce", mu_irc=True, ruu_mode=ruu_mode)
+            rx.update_srs(804)
+            slot = 809
+            widths = tuple(int(b) for b in rx.band_prbs)
+            _training_pilots.cache_clear()
+            _training_pilots(widths, rx.cells, slot % 20, rx.device, rx.dmrs_symbols, ruu_mode)
+            before = _training_pilots.cache_info()
+            assert before.misses == 1 and before.currsize == 1
+
+            bands = np.full(channel.users, -1, dtype=int)
+            ranks = np.zeros(channel.users, dtype=int)
+            starts = np.zeros(channel.users, dtype=int)
+            bands[0], ranks[0] = 0, 1
+            sinr = rx.physical(slot, band_by_ue=bands, ranks=ranks, dmrs_port_start=starts)
+            assert np.isfinite(sinr).all()
+            after = _training_pilots.cache_info()
+            assert after.misses == 1
+            assert after.currsize == 1
+            assert after.hits >= before.hits + 2
+    finally:
+        torch.set_num_threads(prior)

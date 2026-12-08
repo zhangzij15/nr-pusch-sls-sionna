@@ -245,6 +245,30 @@ class FDOCCScheduleTest(unittest.TestCase):
         self.assertTrue((fresh_unlocked <= unlocked.admissible).all())
         self.assertTrue((unlocked.admissible <= unlocked.free).all())
 
+    def test_omitting_scheduled_retries_preserves_retry_lock_and_co_schedules_fresh_ues(self):
+        self.retry[0, 0] = True
+        self.rank[0] = 1
+        self.ports[0] = 1
+        for retry_sinr, offsets in ((1e-6, np.zeros((4, 6))), (100., np.full((4, 6), -30.))):
+            def forecast(users, ranks, bands, level=retry_sinr):
+                values = np.zeros((*users.shape, 2, 4), dtype=np.float32)
+                values[..., 0] = np.where((ranks == 1) & (users == 0), level,
+                                          np.where(ranks == 1, 100., 0.))[..., None]
+                return values
+
+            self.rx.mu_prediction.evaluate_groups = forecast
+            grant = self.scheduler.allocate(
+                self.rx, np.ones(4), np.ones(4, dtype=bool), self.retry, self.rank, self.ports,
+                offsets, np.ones(4, dtype=bool))
+            self.assertEqual((grant.bands[0], grant.ranks[0], grant.ports[0], grant.mcs[0]), (0, 1, 1, -1))
+            self.assertFalse(grant.floor[0])
+            self.assertFalse(grant.rescue[0])
+            self.assertFalse(grant.admissible[0])
+            np.testing.assert_array_equal(grant.bands[1:], [0, 0, 0])
+            self.assertTrue((grant.mcs[1:] >= 0).all())
+            self.assertTrue(grant.admissible[1:].all())
+            self.assertEqual(set(grant.ports.tolist()), {0, 1, 2, 3})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,13 +9,18 @@ from .pusch_bler_table import measured_grant_mask, measured_grant_profiles, tble
 class MeasuredGrantLookup:
     """Index exact (MCS, K, E) fits once for each supported resource allocation."""
 
-    def __init__(self, min_mcs, candidates, cb_sizes, num_cb, tbs, coded_bits):
+    def __init__(self, min_mcs, candidates, cb_sizes, num_cb, tbs, coded_bits, re_per_prb=156):
+        if (isinstance(re_per_prb, bool) or not isinstance(re_per_prb, (int, np.integer))
+                or int(re_per_prb) <= 0):
+            raise ValueError("re_per_prb must be a positive integer")
         self.min_mcs = min_mcs
+        self.re_per_prb = int(re_per_prb)
         self.fit_ids = torch.zeros_like(cb_sizes, dtype=torch.long)
         # ID zero denotes an uncalibrated grant. Finite dummy parameters keep
         # the batched lookup on-device without synchronizing to test a mask.
         midpoints, slopes = [0.], [1.]
-        for i, row in enumerate(measured_grant_profiles(), start=1):
+        profiles = measured_grant_profiles(self.re_per_prb) if self.re_per_prb in (156, 144) else ()
+        for i, row in enumerate(profiles, start=1):
             mask = measured_grant_mask(row, candidates, cb_sizes, num_cb, tbs, coded_bits)
             self.fit_ids = torch.where(mask, i, self.fit_ids)
             midpoints.append(row["midpoint_db"])
@@ -31,9 +36,14 @@ class MeasuredGrantLookup:
 
 
 class LowMCSLookup:
-    def __init__(self, cb_sizes, num_cb, coded_bits_per_unit, max_layers=1):
+    def __init__(self, cb_sizes, num_cb, coded_bits_per_unit, max_layers=1, re_per_prb=156):
         from .r19_low_mcs import low_mcs_curve, low_mcs_source_grant
 
+        if (isinstance(re_per_prb, bool) or not isinstance(re_per_prb, (int, np.integer))
+                or int(re_per_prb) <= 0):
+            raise ValueError("re_per_prb must be a positive integer")
+        self.re_per_prb = int(re_per_prb)
+        table_re = 144 if self.re_per_prb == 144 else 156
         sizes = cb_sizes[:, :3].detach().cpu().numpy().astype(np.int64)
         blocks = num_cb[:, :3].detach().cpu().numpy().astype(np.int64)
         shape = (max_layers, len(sizes), 3, 2)
@@ -53,11 +63,11 @@ class LowMCSLookup:
                     for j, count in enumerate((n - longer, longer)):
                         if count:
                             length = (e + j) * step
-                            measured = low_mcs_source_grant(mcs, int(sizes[unit, mcs]), length)
+                            measured = low_mcs_source_grant(mcs, int(sizes[unit, mcs]), length, re_per_prb=table_re)
                             key = (mcs, *measured)
                             if key not in by_size:
                                 by_size[key] = len(curves)
-                                curves.append(low_mcs_curve(*key))
+                                curves.append(low_mcs_curve(*key, re_per_prb=table_re))
                             ids[layers - 1, unit, mcs, j] = by_size[key]
                             multiplicity[layers - 1, unit, mcs, j] = count
         width = max(len(x) for x, _ in curves)

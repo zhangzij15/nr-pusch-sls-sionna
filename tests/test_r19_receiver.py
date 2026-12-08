@@ -92,6 +92,20 @@ class ReceiverTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"one UE per sector"):
             rx.physical(1010,[2,2,2],[1,2,1])
 
+    def test_codebook_precoder_for_accepts_sequences_and_rejects_bool_or_float(self):
+        rx = Receiver(Channel(), device="cpu", precoding="codebook")
+        rx.update_srs(809)
+        expected = rx.precoder_for([0, 1, 2], [0, 1, 2], torch.tensor([1, 2, 3]))
+        torch.testing.assert_close(rx.precoder_for([0, 1, 2], [0, 1, 2], [1, 2, 3]), expected)
+        torch.testing.assert_close(rx.precoder_for([0, 1, 2], [0, 1, 2], (1, 2, 3)), expected)
+        torch.testing.assert_close(rx.precoder_for([0, 1, 2], [0, 1, 2], np.array([1, 2, 3])), expected)
+        torch.testing.assert_close(rx.precoder_for(0, 0, np.int64(2)), rx.precoder_for(0, 0, 2))
+        for bad in (True, False, np.bool_(True), 1.0, 2.5, "1", 0, 5, [True, 2], [1.0, 2],
+                    (0, 2), torch.tensor([True, False]), torch.tensor([1.0, 2.0]),
+                    np.array([True, False]), np.array([1.0, 2.0])):
+            with self.subTest(bad=bad), self.assertRaises((ValueError, TypeError)):
+                rx.precoder_for(0, 0, bad)
+
 
 if __name__ == "__main__":
     unittest.main()

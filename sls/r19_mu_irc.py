@@ -50,35 +50,39 @@ def covariance_from_snapshots(samples, *, strata=1, return_sample=False):
     or true channel is required. Unit thermal noise sets the loading floor.
     """
     d, n = samples.shape[-2:]
-    sample_cov = (samples @ samples.mH) / n
-    eye = torch.eye(d, device=samples.device, dtype=samples.dtype)
+    work_dtype = torch.complex128 if samples.is_complex() else torch.float64
+    s = samples.to(work_dtype)
+    sample_cov = (s @ s.mH) / n
+    sample_cov = 0.5 * (sample_cov + sample_cov.mH)
+    eye = torch.eye(d, device=samples.device, dtype=work_dtype)
     scale = sample_cov.diagonal(dim1=-2, dim2=-1).real.mean(-1)
     anisotropy = (sample_cov - scale[..., None, None] * eye).abs().square().sum((-1, -2))
-    norms2 = samples.abs().square().sum(-2)
+    norms2 = s.abs().square().sum(-2)
     if strata == 1:
         variance = ((1. - 1./d) * norms2.square().mean(-1) - anisotropy) / (n - 1)
     else:
         # Estimate uncertainty *within* each of the equally weighted combs.
         # A deterministic difference in their mean powers is not sampling noise.
-        groups = samples.unflatten(-1,(strata, n//strata)).transpose(-3,-2)
+        groups = s.unflatten(-1, (strata, n // strata)).transpose(-3, -2)
         comb_cov = (groups @ groups.mH) / groups.size(-1)
-        comb_mean = comb_cov.diagonal(dim1=-2,dim2=-1).real.mean(-1)
-        comb_anisotropy = (comb_cov - comb_mean[...,None,None]*eye).abs().square().sum((-2,-1))
-        fourth = norms2.unflatten(-1,(strata, n//strata)).square().mean(-1)
-        variance = (((1.-1./d)*fourth - comb_anisotropy).clamp_min(0).mean(-1)
-                    / (strata*(groups.size(-1)-1)))
-    eps = torch.finfo(scale.dtype).eps
-    weight = torch.where(anisotropy > 0, variance / anisotropy.clamp_min(eps**2), 1.).clamp(0., 1.)
-    loading = weight * scale.clamp_min(1.) + eps * d * scale.clamp_min(1.)
-    # The sample term is PSD, so only blocks with less than one unit
-    # of diagonal loading can fall below the known thermal variance.
-    needs_floor = loading < 1.
-    if needs_floor.any():
-        minimum = torch.linalg.eigvalsh(sample_cov[needs_floor].to(torch.complex128))[..., 0]
-        required = 1. - (1. - weight[needs_floor]) * minimum
-        loading[needs_floor] = torch.maximum(loading[needs_floor], required.to(loading.dtype))
-    cov = (1. - weight[..., None, None]) * sample_cov + loading[..., None, None] * eye
-    return (cov, weight, sample_cov) if return_sample else (cov, weight)
+        comb_mean = comb_cov.diagonal(dim1=-2, dim2=-1).real.mean(-1)
+        comb_anisotropy = (comb_cov - comb_mean[..., None, None] * eye).abs().square().sum((-2, -1))
+        fourth = norms2.unflatten(-1, (strata, n // strata)).square().mean(-1)
+        variance = (((1. - 1./d) * fourth - comb_anisotropy).clamp_min(0).mean(-1)
+                    / (strata * (groups.size(-1) - 1)))
+    work_eps = torch.finfo(scale.dtype).eps
+    out_eps = torch.finfo(samples.real.dtype).eps
+    weight = torch.where(anisotropy > 0, variance / anisotropy.clamp_min(work_eps**2), 1.).clamp(0., 1.)
+    jitter = out_eps * d * scale.clamp_min(1.)
+    loading = weight * scale.clamp_min(1.) + jitter
+    # Always verify the minimum eigenvalue in double precision so numerical
+    # cancellation or downcasting cannot violate the unit thermal floor.
+    minimum = torch.linalg.eigvalsh(sample_cov)[..., 0]
+    required = 1. - (1. - weight) * minimum + jitter
+    loading = torch.maximum(loading, required)
+    cov = ((1. - weight[..., None, None]) * sample_cov + loading[..., None, None] * eye).to(samples.dtype)
+    weight_out = weight.to(samples.real.dtype)
+    return (cov, weight_out, sample_cov.to(samples.dtype)) if return_sample else (cov, weight_out)
 
 
 def estimate_from_pilots(observation, own_pilots, nullspace, active, *, return_sample=False, port_mapping=None):
@@ -214,14 +218,14 @@ def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
             offset_hz = 30000. * (torch.arange(12, device=device, dtype=local.real.dtype) - 5.5).repeat(dmrs_symbols)
             phase = -2*torch.pi * delay[:, None, None, :, None] * offset_hz
             tx_pilots = tx_pilots * torch.polar(torch.ones_like(phase), phase)
-        y = pilot_external @ tx_pilots + pilot_local @ own
+        y = pilot_external.to(device=device, dtype=dtype) @ tx_pilots + pilot_local.to(device=device, dtype=dtype) @ own
     else:
         if (pilot_local is not None or pilot_external is not None
                 or external_timing_s is not None or external_port_mapping is not None):
             raise ValueError("Supply either the pilot observations or the PRB-center channels")
         if pilot_observation.shape != (*local.shape[:-2], 3, d, re_count):
             raise ValueError("Provide one sample per pilot RE, training PRB and beam")
-        y = pilot_observation
+        y = pilot_observation.to(device=device, dtype=dtype)
     generator = torch.Generator(device=device).manual_seed(
         ((int(seed) ^ 0x44524D55) + int(slot) * 0x9E3779B97F4A7C15) % (1 << 63))
     # Draw once by absolute DFT port so permuting or changing the selected

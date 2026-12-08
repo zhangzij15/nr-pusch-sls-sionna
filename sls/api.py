@@ -594,23 +594,40 @@ def _install_threadsafe_home(channel) -> None:
 def _prewarm_device_caches(channel, config: SimulationConfig, num_cells: int) -> None:
     """Materialize shared read-only GPU/CPU caches on the default stream before threading."""
     dev = torch.device(config.device)
+    if dev.type == "cuda" and dev.index is None:
+        dev = torch.device("cuda:0")
     if hasattr(channel, "_prepare_beamspace"):
         channel._prepare_beamspace()
+    widths = tuple(int(b) for b in BANDS)
     if config.mu_irc:
         from sls.r19_mu_irc import _training_pilots
 
-        widths = tuple(int(b) for b in BANDS)
         for slot_in_frame in range(20):
             _training_pilots(widths, num_cells, slot_in_frame, dev, config.dmrs_symbols, config.ruu_mode)
     if config.mu_irc or config.dmrs_model == "nr_ls":
+        from sls.r19_dmrs import dmrs_ls_projections, dmrs_pilot_symbols
         from sls.r19_soft_qam import _awgn_curve, _constants, _piecewise_nodes
 
+        for slot_in_frame in range(20):
+            dmrs_pilot_symbols(widths, num_cells, slot_in_frame, dev)
+            dmrs_ls_projections(widths, num_cells, slot_in_frame, dev)
         for dtype in (torch.float32, torch.float64):
             _piecewise_nodes(dev, dtype)
             for order in (2, 4, 6):
                 _constants(order, dev, dtype)
         for order in (2, 4, 6):
             _awgn_curve(order, dev, True)
+    if config.srs_model == "pilot_ls":
+        from sls.r19_srs_pilots import full_hop_filters, overlapping_noise_roots, srs_hop_resources
+
+        starts, hop_widths = srs_hop_resources(widths)
+        for hop in range(len(widths)):
+            for comb in (0, 1):
+                full_hop_filters(widths, hop, comb, num_cells, dev)
+        for b in range(1, len(starts)):
+            if starts[b] < starts[b - 1] + hop_widths[b - 1]:
+                for comb in (0, 1):
+                    overlapping_noise_roots(widths, b - 1, b, comb, num_cells, dev)
     if config.precoding == "codebook":
         from sls.r19_ul_codebook import codebook_matrices
 
@@ -646,161 +663,190 @@ def _execute_modes(
         if torch_threads < 1:
             raise ValueError("torch_threads must be at least 1")
     default_threads = min(4 if workers > 1 else 3, os.cpu_count() or 1)
+    prev_threads = torch.get_num_threads()
     torch.set_num_threads(default_threads if torch_threads is None else torch_threads)
-    dev = torch.device(config.device)
-    net_cfg = config.network_config()
-    model_hash = simulation_hash(
-        config.pf_admission,
-        config.mu_irc,
-        config.srs_model,
-        config.mu_prediction,
-        config.min_mcs,
-        dmrs_symbols=config.dmrs_symbols,
-        precoding=config.precoding,
-        codebook_subset=config.codebook_subset,
-        full_power_mode=config.full_power_mode,
-        ruu_mode=config.ruu_mode,
-    )
-    base_signature = _seed_signature_prefix(config, model_hash)
-    link = BandLink(
-        band_prbs=BANDS,
-        min_mcs=config.min_mcs,
-        target=net_cfg.bler_target,
-        dmrs_symbols=config.dmrs_symbols,
-    )
+    try:
+        dev = torch.device(config.device)
+        net_cfg = config.network_config()
+        model_hash = simulation_hash(
+            config.pf_admission,
+            config.mu_irc,
+            config.srs_model,
+            config.mu_prediction,
+            config.min_mcs,
+            dmrs_symbols=config.dmrs_symbols,
+            precoding=config.precoding,
+            codebook_subset=config.codebook_subset,
+            full_power_mode=config.full_power_mode,
+            ruu_mode=config.ruu_mode,
+        )
+        base_signature = _seed_signature_prefix(config, model_hash)
+        link = BandLink(
+            band_prbs=BANDS,
+            min_mcs=config.min_mcs,
+            target=net_cfg.bler_target,
+            dmrs_symbols=config.dmrs_symbols,
+        )
 
-    mode_dirs = {}
-    mode_configs = {}
-    for srs, dmrs in modes:
-        cfg_dict = _configuration_record(config, srs, dmrs, model_hash, base_signature)
-        mode_configs[srs, dmrs] = cfg_dict
-        if output_dir is not None:
-            mdir = output_dir / case_name(srs, dmrs) if is_sweep else output_dir
-            (mdir / "seeds").mkdir(parents=True, exist_ok=True)
-            save_json(mdir / "configuration.json", cfg_dict)
-            mode_dirs[srs, dmrs] = mdir
-
-    records = {mode: [] for mode in modes}
-    for seed in config.seed_range:
-        signatures = {(srs, dmrs): base_signature + [f"srs-{srs}", f"dmrs-{dmrs}"] for srs, dmrs in modes}
-        cached = {}
-        if output_dir is not None and resume:
-            for srs, dmrs in modes:
-                seed_path = mode_dirs[srs, dmrs] / "seeds" / f"seed_{seed}.json"
-                cached[srs, dmrs] = resumable_seed(
-                    seed_path,
-                    seed,
-                    signatures[srs, dmrs],
-                    srs,
-                    dmrs,
-                    config.srs_model,
-                    only_full=config.only_full,
-                    num_users=net_cfg.num_users,
-                    dmrs_symbols=config.dmrs_symbols,
-                    precoding=config.precoding,
-                    codebook_subset=config.codebook_subset,
-                    full_power_mode=config.full_power_mode,
-                    ruu_mode=config.ruu_mode,
-                )
-        cached_drops = {row["drop_fingerprint_sha256"] for row in cached.values() if row is not None}
-        channel = None
-        if len(cached_drops) != 1 or len(cached) != len(modes) or any(row is None for row in cached.values()):
-            channel = draw_channel(
-                seed,
-                config.device,
-                config.channel_model,
-                net_cfg,
-                config.outdoor_only,
-                config.outdoor_mixed_speeds,
-            )
-            fingerprint = drop_fingerprint(channel)
-        else:
-            fingerprint = next(iter(cached_drops))
-
-        pending = []
-        done_rows = {}
+        mode_dirs = {}
+        mode_configs = {}
         for srs, dmrs in modes:
-            row = cached.get((srs, dmrs))
-            if row is not None and row["drop_fingerprint_sha256"] == fingerprint:
-                done_rows[srs, dmrs] = row
-                if verbose:
-                    print(f"seed {seed} SRS {srs} DMRS {dmrs} complete (cached)", flush=True)
-            else:
-                pending.append((srs, dmrs))
+            cfg_dict = _configuration_record(config, srs, dmrs, model_hash, base_signature)
+            mode_configs[srs, dmrs] = cfg_dict
+            if output_dir is not None:
+                mdir = output_dir / case_name(srs, dmrs) if is_sweep else output_dir
+                (mdir / "seeds").mkdir(parents=True, exist_ok=True)
+                save_json(mdir / "configuration.json", cfg_dict)
+                mode_dirs[srs, dmrs] = mdir
 
-        if pending:
+        records = {mode: [] for mode in modes}
+        for seed in config.seed_range:
+            signatures = {(srs, dmrs): base_signature + [f"srs-{srs}", f"dmrs-{dmrs}"] for srs, dmrs in modes}
+            cached = {}
+            if output_dir is not None and resume:
+                for srs, dmrs in modes:
+                    seed_path = mode_dirs[srs, dmrs] / "seeds" / f"seed_{seed}.json"
+                    cached[srs, dmrs] = resumable_seed(
+                        seed_path,
+                        seed,
+                        signatures[srs, dmrs],
+                        srs,
+                        dmrs,
+                        config.srs_model,
+                        only_full=config.only_full,
+                        num_users=net_cfg.num_users,
+                        dmrs_symbols=config.dmrs_symbols,
+                        precoding=config.precoding,
+                        codebook_subset=config.codebook_subset,
+                        full_power_mode=config.full_power_mode,
+                        ruu_mode=config.ruu_mode,
+                    )
+            cached_drops = {row["drop_fingerprint_sha256"] for row in cached.values() if row is not None}
+            channel = None
+            try:
+                if len(cached_drops) != 1 or len(cached) != len(modes) or any(row is None for row in cached.values()):
+                    channel = draw_channel(
+                        seed,
+                        config.device,
+                        config.channel_model,
+                        net_cfg,
+                        config.outdoor_only,
+                        config.outdoor_mixed_speeds,
+                    )
+                    fingerprint = drop_fingerprint(channel)
+                else:
+                    fingerprint = next(iter(cached_drops))
 
-            def _run_mode(srs: str, dmrs: str):
-                # Share the default CUDA stream so PyTorch reuses a single caching
-                # allocator pool across worker threads while overlapping CPU
-                # scheduling/NumPy work with GPU kernel execution.
-                row = simulate(
-                    seed,
-                    config.warmup_slots,
-                    config.measurement_slots,
-                    config.device,
-                    link,
-                    config.channel_model,
-                    net_cfg,
-                    config.rank_policy,
-                    config.only_full,
-                    config.probe_slots,
-                    config.trace_slots,
-                    config.pf_admission,
-                    config.outdoor_only,
-                    config.outdoor_mixed_speeds,
-                    srs,
-                    dmrs,
-                    channel,
-                    config.dmrs_model,
-                    config.rank1_rescue,
-                    config.mu_irc,
-                    config.srs_model,
-                    config.mu_prediction,
-                    dmrs_symbols=config.dmrs_symbols,
-                    precoding=config.precoding,
-                    codebook_subset=config.codebook_subset,
-                    full_power_mode=config.full_power_mode,
-                    ruu_mode=config.ruu_mode,
-                )
-                if dev.type == "cuda":
-                    torch.cuda.synchronize(dev)
-                row.update(signature=signatures[srs, dmrs], drop_fingerprint_sha256=fingerprint)
-                row["payload_sha256"] = seed_payload_sha256(row)
-                if output_dir is not None:
-                    save_json(mode_dirs[srs, dmrs] / "seeds" / f"seed_{seed}.json", row)
-                return (srs, dmrs), row
-
-            effective_workers = min(workers, len(pending))
-            if effective_workers > 1:
-                _install_threadsafe_home(channel)
-                _prewarm_device_caches(channel, config, net_cfg.num_sectors)
-                with ThreadPoolExecutor(max_workers=effective_workers) as pool:
-                    futures = {pool.submit(_run_mode, srs, dmrs): (srs, dmrs) for srs, dmrs in pending}
-                    for fut in as_completed(futures):
-                        key, row = fut.result()
-                        done_rows[key] = row
+                pending = []
+                done_rows = {}
+                for srs, dmrs in modes:
+                    row = cached.get((srs, dmrs))
+                    if row is not None and row["drop_fingerprint_sha256"] == fingerprint:
+                        done_rows[srs, dmrs] = row
                         if verbose:
-                            print(
-                                f"seed {seed} SRS {key[0]} DMRS {key[1]} complete ({row['runtime_seconds']:.1f} s)",
-                                flush=True,
-                            )
-            else:
-                for srs, dmrs in pending:
-                    key, row = _run_mode(srs, dmrs)
-                    done_rows[key] = row
-                    if verbose:
-                        print(
-                            f"seed {seed} SRS {key[0]} DMRS {key[1]} complete ({row['runtime_seconds']:.1f} s)",
-                            flush=True,
-                        )
-            del channel
-            if dev.type == "cuda":
-                torch.cuda.empty_cache()
+                            print(f"seed {seed} SRS {srs} DMRS {dmrs} complete (cached)", flush=True)
+                    else:
+                        pending.append((srs, dmrs))
 
-        for mode in modes:
-            records[mode].append(done_rows[mode])
-    return mode_dirs, mode_configs, records
+                if pending:
+                    abort = threading.Event()
+
+                    def _run_mode(srs: str, dmrs: str, shared_channel):
+                        if abort.is_set():
+                            return None
+                        try:
+                            # Share the default CUDA stream so PyTorch reuses a single caching
+                            # allocator pool across worker threads while overlapping CPU
+                            # scheduling/NumPy work with GPU kernel execution.
+                            row = simulate(
+                                seed,
+                                config.warmup_slots,
+                                config.measurement_slots,
+                                config.device,
+                                link,
+                                config.channel_model,
+                                net_cfg,
+                                config.rank_policy,
+                                config.only_full,
+                                config.probe_slots,
+                                config.trace_slots,
+                                config.pf_admission,
+                                config.outdoor_only,
+                                config.outdoor_mixed_speeds,
+                                srs,
+                                dmrs,
+                                shared_channel,
+                                config.dmrs_model,
+                                config.rank1_rescue,
+                                config.mu_irc,
+                                config.srs_model,
+                                config.mu_prediction,
+                                dmrs_symbols=config.dmrs_symbols,
+                                precoding=config.precoding,
+                                codebook_subset=config.codebook_subset,
+                                full_power_mode=config.full_power_mode,
+                                ruu_mode=config.ruu_mode,
+                            )
+                            if dev.type == "cuda":
+                                torch.cuda.synchronize(dev)
+                            row.update(signature=signatures[srs, dmrs], drop_fingerprint_sha256=fingerprint)
+                            row["payload_sha256"] = seed_payload_sha256(row)
+                            if output_dir is not None:
+                                save_json(mode_dirs[srs, dmrs] / "seeds" / f"seed_{seed}.json", row)
+                            return (srs, dmrs), row
+                        except BaseException:
+                            abort.set()
+                            raise
+
+                    effective_workers = min(workers, len(pending))
+                    if effective_workers > 1:
+                        _install_threadsafe_home(channel)
+                        _prewarm_device_caches(channel, config, net_cfg.num_sectors)
+                        pool = ThreadPoolExecutor(max_workers=effective_workers)
+                        futures = {}
+                        try:
+                            futures = {
+                                pool.submit(_run_mode, srs, dmrs, channel): (srs, dmrs) for srs, dmrs in pending
+                            }
+                            for fut in as_completed(futures):
+                                result = fut.result()
+                                if result is None:
+                                    continue
+                                key, row = result
+                                done_rows[key] = row
+                                if verbose:
+                                    print(
+                                        f"seed {seed} SRS {key[0]} DMRS {key[1]} complete ({row['runtime_seconds']:.1f} s)",
+                                        flush=True,
+                                    )
+                        except BaseException:
+                            abort.set()
+                            for fut in futures:
+                                fut.cancel()
+                            pool.shutdown(wait=True, cancel_futures=True)
+                            raise
+                        else:
+                            pool.shutdown(wait=True)
+                    else:
+                        for srs, dmrs in pending:
+                            key, row = _run_mode(srs, dmrs, channel)
+                            done_rows[key] = row
+                            if verbose:
+                                print(
+                                    f"seed {seed} SRS {key[0]} DMRS {key[1]} complete ({row['runtime_seconds']:.1f} s)",
+                                    flush=True,
+                                )
+            finally:
+                if channel is not None:
+                    channel = None
+                    if dev.type == "cuda":
+                        torch.cuda.empty_cache()
+
+            for mode in modes:
+                records[mode].append(done_rows[mode])
+        return mode_dirs, mode_configs, records
+    finally:
+        torch.set_num_threads(prev_threads)
 
 
 def run_simulation(
@@ -831,6 +877,8 @@ def run_simulation(
         summary = save_single_report(out, rows)
     else:
         summary = summarize_single_run(rows, config=cfg_dict)
+        if not config.only_full and rows and "ftp3" in rows[0]["cases"]:
+            summary["ftp3"] = summarize_single_run(rows, traffic="ftp3", config=cfg_dict)
     result = {"configuration": cfg_dict, "records": rows, "summary": summary}
     if out is not None:
         result["output_dir"] = str(out)
@@ -864,10 +912,12 @@ def run_csi_sweep(
             save_single_report(mdir, records[mode])
         summary = save_csi_report(out)
     else:
-        summary = {
-            case_name(*mode): summarize_single_run(records[mode], config=configs[mode])
-            for mode in CSI_MODES
-        }
+        summary = {}
+        for mode in CSI_MODES:
+            mode_sum = summarize_single_run(records[mode], config=configs[mode])
+            if not config.only_full and records[mode] and "ftp3" in records[mode][0]["cases"]:
+                mode_sum["ftp3"] = summarize_single_run(records[mode], traffic="ftp3", config=configs[mode])
+            summary[case_name(*mode)] = mode_sum
     return {
         "output_dir": str(out),
         "modes": {case_name(*mode): str(mdir) for mode, mdir in mode_dirs.items()},
@@ -1003,6 +1053,8 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
         out = Path(args.output)
         is_sweep = args.csi_sweep or all((out / case_name(*m)).is_dir() for m in CSI_MODES)
         if is_sweep:
+            for mode in CSI_MODES:
+                save_single_report(out / case_name(*mode))
             save_csi_report(out)
         else:
             save_single_report(out)

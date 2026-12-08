@@ -82,8 +82,8 @@ class LinkAdapter:
         )
         self.encodable = encodable_code_rate(self.cb_size, cw_lengths)
         self.measured_grants = MeasuredGrantLookup(self.min_mcs, self.mcs, self.cb_size, self.num_cb,
-                                                   self.tbs, coded_bits)
-        self.low = (LowMCSLookup(self.cb_size, self.num_cb, 2 * cfg.re_per_prb)
+                                                   self.tbs, coded_bits, re_per_prb=cfg.re_per_prb)
+        self.low = (LowMCSLookup(self.cb_size, self.num_cb, 2 * cfg.re_per_prb, re_per_prb=cfg.re_per_prb)
                     if self.min_mcs == 0 else None)
 
     @staticmethod

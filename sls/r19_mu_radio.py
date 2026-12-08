@@ -60,7 +60,8 @@ def receive_dmrs(rx, slot, bands, ranks, starts, active, cells, group_bands, dir
         central = dmrs_pilot_symbols(widths, rx.cells, int(slot) % 20, rx.device)
         grids = central.unflatten(-2, (rx.cells, 4)).unsqueeze(2)
     else:
-        grids, _ = _training_pilots(widths, rx.cells, int(slot) % 20, rx.device, dmrs_symbols)
+        grids, _ = _training_pilots(widths, rx.cells, int(slot) % 20, rx.device, dmrs_symbols,
+                                    getattr(rx, "ruu_mode", "flat"))
     grid = grids[band, :, :, tensor(rx.serving[tx])]
     layers = np.arange(4) < ranks[tx, None]
     port = np.minimum(starts[tx, None] + np.arange(4), 3)

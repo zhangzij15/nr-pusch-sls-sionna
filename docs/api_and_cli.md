@@ -121,7 +121,7 @@ pusch-sls [OPTIONS]          # 通过 `pip install -e .` 安装后可用
 | `--torch-threads` | int (`>= 1`) | 覆写 PyTorch CPU 算子内线程数（默认串行 `3` / 并行 `4`） |
 | `--output` | path | 结果输出目录；省略时自动生成至 `results/<preset_or_tag>_<mode>` |
 | `--resume` / `--no-resume` | bool | 默认启用 `--resume`，自动复用通过哈希与指纹校验的已有 `seeds/seed_<N>.json`（`--workers` 不同也完全互通） |
-| `--report-only` | flag | 不运行仿真，仅从 `--output` 已有种子重新生成图、CSV、JSON 与 Markdown 报告（须配合 `--output`） |
+| `--report-only` | flag | 不运行仿真，仅从 `--output` 已有种子重新生成图、CSV、JSON 与 Markdown 报告（须配合 `--output`；4 条件扫描目录会先逐一重生成 4 个子模式报告再生成顶层对照报告） |
 
 > [!TIP]
 > **CLI 自动联动规则**（见 [`sls/api.py`](../sls/api.py) `cli_main`）：为避免逐项手填依赖参数，CLI 在检测到以下覆写时自动对齐关联字段：
@@ -186,7 +186,7 @@ pusch-sls [OPTIONS]          # 通过 `pip install -e .` 安装后可用
 | --- | --- | --- |
 | `PRESETS` / `preset_config(name, **overrides)` | [`sls/api.py`](../sls/api.py) | 基于内置预设生成 `SimulationConfig`，支持覆写任意字段及 `only_full` 别名 |
 | `resolve_device(device)` | [`sls/api.py`](../sls/api.py) | 规范化 `auto` / `cpu` / `cuda` / `cuda:<idx>` 设备字符串 |
-| `run_simulation(config, output_dir=None, *, resume=True, generate_report=True, verbose=True, torch_threads=None)` | [`sls/api.py`](../sls/api.py) | 运行单一 `(srs_csi, dmrs_csi)` 配置；`output_dir=None` 为纯内存模式；返回 `{"configuration", "records", "summary", ["output_dir"]}` |
+| `run_simulation(config, output_dir=None, *, resume=True, generate_report=True, verbose=True, torch_threads=None)` | [`sls/api.py`](../sls/api.py) | 运行单一 `(srs_csi, dmrs_csi)` 配置；`output_dir=None` 为纯内存模式（双业务时同样附加 `summary["ftp3"]` 与落盘模式对齐）；返回 `{"configuration", "records", "summary", ["output_dir"]}` |
 | `run_csi_sweep(config, output_dir, *, resume=True, generate_report=True, verbose=True, workers=1, torch_threads=None)` | [`sls/api.py`](../sls/api.py) | 在相同物理撒点上运行全部 4 种成对模式（支持 `workers=1..4` 共享信道并发且逐比特一致）并生成子目录与总对照报告；返回 `{"output_dir", "modes", "records", "summary"}` |
 | `cli_main(argv=None)` | [`sls/api.py`](../sls/api.py) | 以编程方式调用完整命令行入口，返回进程退出码 `0` |
 | `summarize_single_run(rows, *, traffic="full_buffer", config=None)` | [`sls/reporting.py`](../sls/reporting.py) | 聚合 UE 分位数、均值、系统吞吐量、零速率比例、初传/总 BLER、秩占比、分速度统计及可选 MU/SRS/Oracle 诊断 |
@@ -301,9 +301,9 @@ srs_csi,dmrs_csi,ue_goodput_mbps,ues_at_or_below,ues_total,cdf
   - 基础与分布：`traffic`, `seeds`, `num_seeds`, `ues`, `ues_per_seed`, `zero_rate_ues`, `zero_rate_fraction`, `quantiles_mbps`（`p5`/`p25`/`p50`/`p75`/`p95`）, `mean_ue_mbps`, `system_mbps`, `system_mbps_per_seed`
   - 无线链路统计：`initial_attempts`, `initial_nacks`, `initial_bler`, `retry_attempts`, `retry_nacks`, `retry_bler`, `all_attempts`, `all_nacks`, `all_attempt_bler`, `mean_initial_mcs`, `mean_all_mcs`, `initial_rank_shares`, `all_rank_shares`
   - 分组与核验：`speed_groups`, `per_seed`, `ecdf_steps_verified`（双业务运行还附带 `ftp3` 子摘要）
-  - 可选诊断块：`mu_scheduling`, `same_grant_forecast_error`, `same_grant_oracle`, `srs_estimation`
+  - 可选诊断块：`mu_scheduling`（含 2-UE 口径 `simultaneous_pair_fraction`/`paired_ue_attempts`/`paired_ue_attempt_fraction`、全体 MU 共享口径 `simultaneous_mu_fraction`/`shared_ue_attempts`/`shared_ue_attempt_fraction` 及双符号时的 `shared_grants_by_ue_count`）、`same_grant_forecast_error`、`same_grant_oracle`、`srs_estimation`
 - **4 条件扫描核心字段**：
-  - `traffic`, `seeds`, `configurations`, `cases`（映射 4 个 `srs_<mode>_dmrs_<mode>` 单模式摘要）, `paired_system_goodput_changes`, `srs_quantile_changes`, `drop_fingerprint_sha256`, `ecdf_steps_verified`
+  - `traffic`, `seeds`, `configurations`, `cases`（映射 4 个 `srs_<mode>_dmrs_<mode>` 单模式摘要）, `paired_system_goodput_changes`, `srs_quantile_changes`, `drop_fingerprint_sha256`, `ecdf_steps_verified`（若 4 种模式均含 FTP3 记录且主口径为 `full_buffer`，同时内嵌 `ftp3` 对照子摘要块）
 
 </details>
 

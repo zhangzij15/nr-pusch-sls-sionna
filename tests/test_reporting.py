@@ -328,6 +328,70 @@ class ReportingTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unpaired channel drop fingerprint"):
                 summarize_csi_sweep(sweep_dir)
 
+    def test_double_dmrs_mu_pair_vs_total_mu_metrics_and_single_dmrs_compat(self):
+        # Single-symbol DMRS (no mu_shared_groups_*): pair and mu fractions stay equal and backward compatible.
+        r1 = _make_seed_record(42, [1_000_000, 2_000_000, 3_000_000, 4_000_000], with_diagnostics=True)
+        mu1 = summarize_single_run([r1])["mu_scheduling"]
+        self.assertAlmostEqual(mu1["simultaneous_pair_fraction"], 4 / 10)
+        self.assertAlmostEqual(mu1["simultaneous_mu_fraction"], 4 / 10)
+        self.assertEqual(mu1["paired_ue_attempts"], 8)
+        self.assertEqual(mu1["shared_ue_attempts"], 8)
+        self.assertNotIn("shared_grants_by_ue_count", mu1)
+
+        # Double-symbol DMRS (2/3/4-UE shared groups): pair metrics count strictly 2-UE pairs,
+        # while simultaneous_mu_fraction / shared_ue_attempts count all 2-4 UE MU grants.
+        r2 = _make_seed_record(42, [1_000_000, 2_000_000, 3_000_000, 4_000_000], with_diagnostics=True)
+        r2["cases"]["full_buffer"]["measurement_counts"].update(
+            {
+                "occupied_cell_band_slots": 100,
+                "mu_shared_cell_band_slots": 60,
+                "mu_shared_groups_2": 40,
+                "mu_shared_groups_3": 15,
+                "mu_shared_groups_4": 5,
+                "mu_shared_ue_attempts": 2 * 40 + 3 * 15 + 4 * 5,
+            }
+        )
+        r2["cases"]["full_buffer"]["ue_attempt_rank_counts"] = [[50, 0, 0, 0], [50, 0, 0, 0], [50, 0, 0, 0], [50, 0, 0, 0]]
+        r2["payload_sha256"] = seed_payload_sha256(r2)
+        mu2 = summarize_single_run([r2])["mu_scheduling"]
+        self.assertAlmostEqual(mu2["simultaneous_pair_fraction"], 0.40)
+        self.assertAlmostEqual(mu2["simultaneous_mu_fraction"], 0.60)
+        self.assertEqual(mu2["paired_ue_attempts"], 80)
+        self.assertAlmostEqual(mu2["paired_ue_attempt_fraction"], 80 / 200)
+        self.assertEqual(mu2["shared_ue_attempts"], 145)
+        self.assertAlmostEqual(mu2["shared_ue_attempt_fraction"], 145 / 200)
+        self.assertEqual(mu2["shared_grants_by_ue_count"], {"2": 40, "3": 15, "4": 5})
+
+    def test_csi_sweep_embeds_ftp3_summary_when_all_modes_include_ftp3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sweep_dir = Path(tmp) / "dual_sweep"
+            for srs, dmrs in CSI_MODES:
+                mdir = sweep_dir / case_name(srs, dmrs)
+                for seed in (42, 43):
+                    row = _make_seed_record(
+                        seed, [500_000, 1_500_000, 2_500_000, 3_500_000], srs=srs, dmrs=dmrs, with_ftp3=True
+                    )
+                    save_json(mdir / "seeds" / f"seed_{seed}.json", row)
+            report = save_csi_report(sweep_dir)
+            self.assertIn("ftp3", report)
+            self.assertEqual(report["ftp3"]["traffic"], "ftp3")
+            self.assertEqual(set(report["ftp3"]["cases"]), {case_name(*m) for m in CSI_MODES})
+            self.assertEqual(len(report["ftp3"]["paired_system_goodput_changes"]), 4)
+            self.assertIn("rce", report["ftp3"]["srs_quantile_changes"])
+            saved = _strict_json_load(sweep_dir / "summary.json")
+            self.assertIn("ftp3", saved)
+
+            # Full-buffer-only sweep must omit top-level "ftp3".
+            fb_dir = Path(tmp) / "fb_sweep"
+            for srs, dmrs in CSI_MODES:
+                mdir = fb_dir / case_name(srs, dmrs)
+                save_json(
+                    mdir / "seeds" / "seed_42.json",
+                    _make_seed_record(42, [500_000, 1_500_000, 2_500_000, 3_500_000], srs=srs, dmrs=dmrs),
+                )
+            fb_report = save_csi_report(fb_dir)
+            self.assertNotIn("ftp3", fb_report)
+
 
 if __name__ == "__main__":
     unittest.main()
