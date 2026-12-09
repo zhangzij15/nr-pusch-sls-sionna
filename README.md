@@ -115,7 +115,7 @@ sweep = run_csi_sweep(sweep_cfg, output_dir="results/quick_4mode", workers=2, re
 
 ## 10 种子基准
 
-> **基准配置（`outdoor_4mode`）**：10 个独立种子（`42..51`） · 每种子 210 个纯室外 UE（80% `3 km/h` + 20% `30 km/h`，每曲线 2,100 UE 样本） · `4 s` 预热 + `4 s` 测量（`8000 + 8000` slots） · $P_0 = -96\ \text{dBm},\; \alpha = 0.8,\; P_{\max} = 17\ \text{dBm}$ · 16D 波束域联合 MU-IRC · 物理 SRS (`pilot_ls`) · Type-1 逐 RE DM-RS (`nr_ls`) · 接收机匹配 MU 预测 · MCS 0–28。同一随机种子在四种 CSI 组合下严格共享同一物理信道撒点。
+> **基准配置（`outdoor_4mode`）**：10 个独立种子（`42..51`） · 每种子 210 个纯室外 UE（80% `3 km/h` + 20% `30 km/h`，每曲线 2,100 UE 样本） · `4 s` 预热 + `4 s` 测量（`8000 + 8000` slots） · $`P_0 = -96\ \text{dBm},\; \alpha = 0.8,\; P_{\max} = 17\ \text{dBm}`$ · 16D 波束域联合 MU-IRC · 物理 SRS (`pilot_ls`) · Type-1 逐 RE DM-RS (`nr_ls`) · 接收机匹配 MU 预测 · MCS 0–28。同一随机种子在四种 CSI 组合下严格共享同一物理信道撒点。
 
 <p align="center">
   <img src="docs/assets/ue_thp_cdf.png" alt="SRS 与 DM-RS 四种组合的 UE 上行有效吞吐率 CDF" width="88%" /><br />

@@ -77,10 +77,10 @@ pusch-sls [OPTIONS]          # 通过 `pip install -e .` 安装后可用
 | `--dmrs-symbols` | `{1, 2}` | 前置 Type-1 DM-RS 符号数：`1`（156 RE/PRB，单/双 UE 配对）或 `2`（144 RE/PRB 实测校准，FD-OCC 最多 4 UE 共享） |
 | `--precoding` | `{svd, codebook}` | 上行预编码模式：宽带连续 SVD 特征基或 3GPP TS 38.211 4 端口 TPMI 码本 |
 | `--codebook-subset` | `{fullyAndPartialAndNonCoherent, partialAndNonCoherent, nonCoherent}` | TS 38.331 码本子集（需 `--precoding codebook`） |
-| `--full-power-mode` | `{full, mode1}` | TS 38.213 §7.1.1 上行功率缩放：`full`（理想总功率）或 `mode1`（$\rho/4$ 单 PA 限幅，需 `--precoding codebook`） |
+| `--full-power-mode` | `{full, mode1}` | TS 38.213 §7.1.1 上行功率缩放：`full`（理想总功率）或 `mode1`（$`\rho/4`$ 单 PA 限幅，需 `--precoding codebook`） |
 | `--ruu-mode` | `{flat, linear}` | DM-RS 残差协方差零空间：`flat`（`24×sym` DoF）或 `linear`（线性频域斜率正交补，`12×sym` DoF，防色散自零陷） |
 | `--mu-irc` / `--no-mu-irc` | bool | 启用/关闭 16 维波束域联合 MMSE-IRC 接收机与同扇区多用户复用 |
-| `--mu-prediction` | `{receiver, single_user}` | 接收机匹配多用户联合预测（因果 `R_uu` + $J_0^2$ 老化）或传统单用户预测 |
+| `--mu-prediction` | `{receiver, single_user}` | 接收机匹配多用户联合预测（因果 `R_uu` + $`J_0^2`$ 老化）或传统单用户预测 |
 | `--rank-policy` | `{capacity, goodput, headroom}` | 空间秩选择策略（启用 `--mu-irc` 时须为 `capacity`） |
 | `--channel-model` | `{exact, four-group}` | 精确逐路径多普勒信道（`R19ExactChannel`）或非服务 4 组多普勒聚类加速信道 |
 
@@ -107,9 +107,9 @@ pusch-sls [OPTIONS]          # 通过 `pip install -e .` 安装后可用
 | `--seeds` | int | 连续仿真的独立种子数量（`>= 1`） |
 | `--warmup-slots` | int | 预热时隙数（`>= 0`，1 slot = `0.5 ms`） |
 | `--measure-slots` | int | 测量窗口时隙数（`>= 1`，映射至 `SimulationConfig.measurement_slots`） |
-| `--p0-dbm` | float | 开环功率控制目标接收功率 $P_0$（dBm） |
-| `--alpha` | float | 开环路径损耗补偿因子 $\alpha$ |
-| `--max-power-dbm` | float | 终端最大总发射功率上限 $P_{\max}$（dBm） |
+| `--p0-dbm` | float | 开环功率控制目标接收功率 $`P_0`$（dBm） |
+| `--alpha` | float | 开环路径损耗补偿因子 $`\alpha`$ |
+| `--max-power-dbm` | float | 终端最大总发射功率上限 $`P_{\max}`$（dBm） |
 | `--noise-figure-db` | float | 基站接收机噪声系数 NF（dB） |
 
 ### 3.5 设备、并发、输出与断点续跑（7 项）
@@ -143,7 +143,7 @@ pusch-sls [OPTIONS]          # 通过 `pip install -e .` 安装后可用
 `SimulationConfig` 为不可变数据类（`@dataclass(frozen=True)`），提供以下派生属性与方法：
 - `cfg.only_full -> bool`：是否仅运行 `("full_buffer",)`；
 - `cfg.seed_range -> range`：待运行的连续种子区间；
-- `cfg.probe_slots -> int | None`：按 $\lceil \text{floor\_probe\_ms} / 0.5 \rceil$ 换算的时隙间隔；
+- `cfg.probe_slots -> int | None`：按 $`\lceil \text{floor\_probe\_ms} / 0.5 \rceil`$ 换算的时隙间隔；
 - `cfg.network_config() -> SimConfig`：生成底层网络配置对象。
 
 > [!IMPORTANT]
