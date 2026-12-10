@@ -25,7 +25,7 @@ pusch-sls [OPTIONS]          # 执行 `pip install -e .` 安装后可用
 | **5 秒冒烟验收**（检查 Python / Sionna / GPU 环境是否装好） | 约 5 秒 | `python run_pusch_sls.py --preset smoke --output results/smoke_demo` |
 | **1-seed 快速验证**（小网 84 UE，4 模式跑通看趋势） | 约 30 秒–2 分钟 | `python run_pusch_sls.py --preset quick --seeds 1 --csi-sweep --output results/quick_1seed` |
 | **1-seed 高保真全网验证**（210 UE、双符号 DMRS + 码本，单种子快速抽查） | 约几分钟–十几分钟 | `python run_pusch_sls.py --preset high_fidelity --seeds 1 --csi-sweep --parallel-backend process --workers 2 --device cuda:0 --output results/hifi_1seed` |
-| **正式 4 模式高保真多进程并行扫频**（210 UE、10 种子，8 GB 显卡推荐） | 约 2–2.5 小时 | `python run_pusch_sls.py --preset high_fidelity --seeds 10 --csi-sweep --parallel-backend process --workers 2 --device cuda:0 --output results/hifi_4mode_10seed --resume` |
+| **正式 4 模式高保真多进程并行扫频**（210 UE、10 种子，8 GB 显卡推荐） | 实测 3.7 小时 | `python run_pusch_sls.py --preset high_fidelity --seeds 10 --csi-sweep --parallel-backend process --workers 2 --device cuda:0 --output results/hifi_4mode_10seed --resume` |
 | **经典 SVD 基线模式**（210 UE、10 种子、单符号 DMRS + 连续 SVD 预编码） | 约 1.5–2 小时 | `python run_pusch_sls.py --preset outdoor_4mode --csi-sweep --parallel-backend process --workers 2 --device cuda:0 --output results/outdoor_4mode_svd --resume` |
 | **中断后断点续跑**（电脑休眠、关机或 Ctrl+C 后原命令续算，已完种子秒级跳过） | 仅补跑剩余种子 | `python run_pusch_sls.py --preset high_fidelity --seeds 10 --csi-sweep --parallel-backend process --workers 2 --device cuda:0 --output results/hifi_4mode_10seed --resume` |
 | **单工况在纯 CPU 上试跑**（自定义目标功率 `P0`） | 视规模而定 | `python run_pusch_sls.py --preset quick --srs-csi rce --dmrs-csi rce --p0-dbm -100 --device cpu --output results/custom_p0` |
