@@ -107,8 +107,146 @@ def _bit_loss(real, imag, assumed, order, *, metric_scale=None, aligned=False, l
     return result
 
 
+@lru_cache(maxsize=24)
+def _pam_tree_signs(order, device, dtype):
+    """Return per-bit sign multipliers [n_bits, size // 2] verified against Gray PAM indices."""
+    indices = _constants(order, device, dtype)[3]
+    expected = {
+        4: (([1, 2], [0, 3]), ([2, 3], [0, 1])),
+        6: (([1, 2, 5, 6], [0, 3, 4, 7]), ([2, 3, 4, 5], [0, 1, 6, 7]), ([4, 5, 6, 7], [0, 1, 2, 3])),
+    }
+    if order not in expected:
+        return None
+    for (z, o, _), (ez, eo) in zip(indices, expected[order]):
+        if z.tolist() != ez or o.tolist() != eo:
+            return None
+    tl = torch.stack([t for _, _, t in indices], dim=0)
+    return torch.where(tl, -1.0, 1.0).to(dtype).contiguous()
+
+
+def _accumulate_qam_loss_from_m(m, signs_per_bit, order, decoder_excess):
+    """Compute mean bit loss directly from contiguous m [M_levels, ...] via Gray logaddexp tree."""
+    if order == 4:
+        llrs = (
+            torch.logaddexp(m[0], m[3]) - torch.logaddexp(m[1], m[2]),
+            torch.logaddexp(m[0], m[1]) - torch.logaddexp(m[2], m[3]),
+        )
+    else:
+        p01 = torch.logaddexp(m[0], m[1])
+        p23 = torch.logaddexp(m[2], m[3])
+        p45 = torch.logaddexp(m[4], m[5])
+        p67 = torch.logaddexp(m[6], m[7])
+        llrs = (
+            (torch.logaddexp(torch.logaddexp(m[0], m[3]), torch.logaddexp(m[4], m[7]))
+             - torch.logaddexp(torch.logaddexp(m[1], m[2]), torch.logaddexp(m[5], m[6]))),
+            torch.logaddexp(p01, p67) - torch.logaddexp(p23, p45),
+            torch.logaddexp(p01, p23) - torch.logaddexp(p45, p67),
+        )
+    p_floor = 1. / (1. + math.exp(DECODER_LLR_MAX)) if decoder_excess else 0.
+    total = None
+    for llr_k, sgn_k in zip(llrs, signs_per_bit):
+        se = llr_k * sgn_k
+        if decoder_excess:
+            loss_k = torch.log1p(p_floor * torch.expm1(
+                se.clamp(-DECODER_LLR_MAX, DECODER_LLR_MAX) + DECODER_LLR_MAX))
+        else:
+            loss_k = softplus(se)
+        total = loss_k if total is None else (total + loss_k)
+    return total
+
+
+def _integrate_sharp_compact(real, imag, assumed, order, metric_scale, aligned, decoder_excess, signs):
+    """Deterministic zero-aten::nonzero active-interval compaction for sharp non-log quadrature."""
+    n_el = len(real)
+    if n_el == 0:
+        return torch.empty_like(real)
+    device, dtype = real.device, real.dtype
+    levels = _constants(order, device, dtype)[0]
+    nodes, g_weights, base = _piecewise_nodes(device, dtype)
+    in_phase = levels[len(levels) // 2:]
+    quadrature = levels[:1] if aligned else levels
+    n_in, n_quad, n_bits = len(in_phase), len(quadrature), order // 2
+    center = real[:, None, None] * in_phase[None, :, None] - imag[:, None, None] * quadrature
+    boundary = (assumed[:, None] * ((levels[1:] + levels[:-1]) / 2))[:, None, None, :] - center[..., None]
+    inverse_slope = (1. / (2 * (levels[1] - levels[0]) * assumed * metric_scale))[:, None, None, None]
+    transition = 3 * inverse_slope
+    cuts = (boundary - transition, boundary, boundary + transition)
+    if decoder_excess:
+        sat = DECODER_LLR_MAX * inverse_slope
+        cuts += (boundary - sat, boundary + sat)
+    edges = torch.cat((base.expand(*center.shape, -1), *(cut.clamp(-12., 12.) for cut in cuts)), -1).sort(dim=-1).values
+    lo = edges[..., :-1]
+    hi = edges[..., 1:]
+    half = 0.5 * (hi - lo)
+    k_int = lo.shape[-1]
+    if dtype == torch.float32:
+        # exp(-8^2) = 1.6e-28 is 3+ orders below the 1e-25 sensitive fallback threshold.
+        active = (half > 0) & (hi > -8.0) & (lo < 8.0)
+    else:
+        active = half > 0
+    counts_b = active.sum(dim=(1, 2, 3))
+    ends = counts_b.cumsum(0)
+    total, max_m = (int(x) for x in torch.stack((ends[-1], counts_b.max())).tolist())
+    if total == 0:
+        return torch.zeros_like(real)
+    flat_act = active.reshape(-1)
+    pos = flat_act.cumsum(0, dtype=torch.int64)
+    slot = torch.where(flat_act, pos - 1, total)
+    lin_all = torch.arange(flat_act.numel(), device=device, dtype=torch.int64)
+    lin_buf = torch.empty(total + 1, device=device, dtype=torch.int64)
+    lin_buf.scatter_(0, slot, lin_all)
+    lin_idx = lin_buf[:total]
+
+    lo_a = lo.reshape(-1)[lin_idx]
+    half_a = half.reshape(-1)[lin_idx]
+    biq = lin_idx // k_int
+    iq_stride = n_in * n_quad
+    b_a = biq // iq_stride
+    i_a = (biq // n_quad) % n_in
+    cen_a = center.reshape(-1)[biq]
+    a_a = assumed[b_a]
+    sc_a = metric_scale[b_a]
+
+    w_scale = g_weights / math.sqrt(math.pi)
+    ref_levels = levels[:, None]
+    contrib_all = real.new_empty((total,))
+    inner_chunk = 131072 if dtype == torch.float32 else 32768
+    for st in range(0, total, inner_chunk):
+        sl = slice(st, st + inner_chunk)
+        noise = lo_a[sl, None] + half_a[sl, None] * (1.0 + nodes[None, :])
+        smp = cen_a[sl, None] + noise
+        w_a = (half_a[sl, None] * w_scale[None, :]) * (-noise.square()).exp()
+        ref_v = (ref_levels * a_a[sl][None, :])[:, :, None]
+        m = -(smp[None] - ref_v).square() * sc_a[sl][None, :, None]
+        ii = i_a[sl]
+        signs_per_bit = [signs[k, ii][:, None] for k in range(n_bits)]
+        tot = _accumulate_qam_loss_from_m(m, signs_per_bit, order, decoder_excess)
+        contrib_all[sl] = (tot * w_a).sum(-1)
+
+    b_starts = ends - counts_b
+    local_pos = torch.arange(total, device=device, dtype=torch.int64) - b_starts[b_a]
+    acc = real.new_zeros((n_el, max_m))
+    acc[b_a, local_pos] = contrib_all
+    return (acc.sum(dim=1, dtype=torch.float64) / float(n_in * n_quad * n_bits)).to(dtype)
+
+
 def _integrate_loss(real, imag, assumed, order, metric_scale, aligned, logarithmic, sharp, decoder_excess, centered):
     # All amplitudes are in units of the complex disturbance standard deviation.
+    if order in (4, 6) and not logarithmic and not centered:
+        signs = _pam_tree_signs(order, real.device, real.dtype)
+        if signs is not None:
+            if sharp:
+                return _integrate_sharp_compact(real, imag, assumed, order, metric_scale, aligned, decoder_excess, signs)
+            levels, nodes, weights, _ = _constants(order, real.device, real.dtype)
+            in_phase = levels[len(levels) // 2:]
+            quadrature = levels[:1] if aligned else levels
+            center = real[:, None, None] * in_phase[None, :, None] - imag[:, None, None] * quadrature
+            samples = center[..., None] + nodes
+            ref_v = (levels[:, None] * assumed[None, :])[:, :, None, None, None]
+            m = -(samples[None] - ref_v).square() * metric_scale[None, :, None, None, None]
+            signs_per_bit = [signs[k][None, :, None, None] for k in range(order // 2)]
+            total = _accumulate_qam_loss_from_m(m, signs_per_bit, order, decoder_excess)
+            return (total * weights).sum(-1).mean((1, 2)) / (order // 2)
     levels, nodes, weights, _ = _constants(order, real.device, real.dtype)
     in_phase = levels[len(levels) // 2:]
     quadrature = levels[:1] if aligned else levels
@@ -234,6 +372,10 @@ def _bucket_chunk_size(order, same_axes, is_sharp, is_double, logarithmic=False)
     """Bound temporary quadrature memory for sharp unaligned high-order QAM without adding syncs."""
     if not is_sharp:
         return 512
+    if not is_double and not logarithmic and order in (4, 6):
+        # Compact active-interval path chunks internally by active intervals (~35 MB cap),
+        # so larger outer chunks minimize syncs and launch overhead.
+        return 1024
     if not same_axes:
         if order == 6:
             if is_double:
@@ -369,17 +511,30 @@ def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_
                 ).double()
         log_loss = loss.log()
         sensitive = ~torch.isfinite(loss) | (loss < 1e-25) | ((loss - zero_information).abs() < 1e-4)
-        levels_d = _constants(order, device, torch.float64)[0]
-        rot_r_d = rotated.real.double()
-        rot_i_d = rotated.imag.double()
-        amp_d = amp.double()
-        slope_d = 2 * (levels_d[1] - levels_d[0]) * amp_d * scale_d
-        sharp_d = slope_d > 4.
-        if clip_llr:
-            sharp_d = sharp_d | (slope_d * (rot_r_d.abs() + rot_i_d.abs()) > DECODER_LLR_MAX)
-        sens_flags = torch.stack((sensitive, sharp_d), dim=0).cpu().numpy()
-        sens_np, sharp_d_np = sens_flags[0], sens_flags[1]
-        if sens_np.any():
+        axis, db = _awgn_curve(order, device, clip_llr)
+        target = -log_loss
+        upper = torch.searchsorted(axis, target).clamp(1, len(axis) - 1)
+        lo = upper - 1
+        frac = ((target - axis[lo]) / (axis[upper] - axis[lo]).clamp_min(1e-15)).clamp(0., 1.)
+        equivalent = torch.pow(10., (db[lo] + frac * (db[upper] - db[lo])) / 10.)
+        below_grid = target < axis[0]
+        equivalent = equivalent.masked_fill(below_grid, 0.)
+        near_zero = below_grid & (target >= zero_target - 1e-12)
+        # Bundle both rare FP64 fallback flags into one 2-bool D2H transfer; skip all
+        # FP64 casts on the 99.9% fast path where neither sensitive nor near_zero triggers.
+        has_sens, has_nz = (bool(x) for x in torch.stack((sensitive.any(), near_zero.any())).tolist())
+        rot_r_d = rot_i_d = amp_d = slope_d = None
+        if has_sens:
+            levels_d = _constants(order, device, torch.float64)[0]
+            rot_r_d = rotated.real.double()
+            rot_i_d = rotated.imag.double()
+            amp_d = amp.double()
+            slope_d = 2 * (levels_d[1] - levels_d[0]) * amp_d * scale_d
+            sharp_d = slope_d > 4.
+            if clip_llr:
+                sharp_d = sharp_d | (slope_d * (rot_r_d.abs() + rot_i_d.abs()) > DECODER_LLR_MAX)
+            sens_flags = torch.stack((sensitive, sharp_d), dim=0).cpu().numpy()
+            sens_np, sharp_d_np = sens_flags[0], sens_flags[1]
             sens_specs, sens_parts, sens_sizes = [], [], []
             for same_axes in (True, False):
                 axis_np = aligned_np if same_axes else ~aligned_np
@@ -403,20 +558,26 @@ def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_
                         rot_r_d[idx], rot_i_d[idx], amp_d[idx], order, scale_d[idx],
                         same_axes, True, is_sharp, clip_llr, False,
                     )
-        target = -log_loss
-        axis, db = _awgn_curve(order, device, clip_llr)
-        upper = torch.searchsorted(axis, target).clamp(1, len(axis) - 1)
-        lo = upper - 1
-        frac = ((target - axis[lo]) / (axis[upper] - axis[lo]).clamp_min(1e-15)).clamp(0., 1.)
-        equivalent = torch.pow(10., (db[lo] + frac * (db[upper] - db[lo])) / 10.)
-        below_grid = target < axis[0]
-        equivalent = equivalent.masked_fill(below_grid, 0.)
-        # Invert from zero to the first AWGN point in linear SINR. Integrate
-        # loss relative to zero information there to retain tiny gains that
-        # are lost when subtracting the two uncentered expectations.
-        floor_information = -zero_information * torch.expm1(zero_target - axis[0])
-        near_zero = below_grid & (target >= zero_target - 1e-12)
-        if near_zero.any():
+            target = -log_loss
+            upper = torch.searchsorted(axis, target).clamp(1, len(axis) - 1)
+            lo = upper - 1
+            frac = ((target - axis[lo]) / (axis[upper] - axis[lo]).clamp_min(1e-15)).clamp(0., 1.)
+            equivalent = torch.pow(10., (db[lo] + frac * (db[upper] - db[lo])) / 10.)
+            below_grid = target < axis[0]
+            equivalent = equivalent.masked_fill(below_grid, 0.)
+            near_zero = below_grid & (target >= zero_target - 1e-12)
+            has_nz = bool(near_zero.any().item())
+        if has_nz:
+            # Invert from zero to the first AWGN point in linear SINR. Integrate
+            # loss relative to zero information there to retain tiny gains that
+            # are lost when subtracting the two uncentered expectations.
+            if rot_r_d is None:
+                levels_d = _constants(order, device, torch.float64)[0]
+                rot_r_d = rotated.real.double()
+                rot_i_d = rotated.imag.double()
+                amp_d = amp.double()
+                slope_d = 2 * (levels_d[1] - levels_d[0]) * amp_d * scale_d
+            floor_information = -zero_information * torch.expm1(zero_target - axis[0])
             sharp_c = slope_d > 4.
             nz_flags = torch.stack((near_zero, sharp_c), dim=0).cpu().numpy()
             nz_np, sharp_c_np = nz_flags[0], nz_flags[1]

@@ -45,7 +45,7 @@ def _precoder(rx, tx, band, rank):
     return rx.beam[tx, band]
 
 
-def _active_ue_transmission(rx, slot, bands, ranks, starts, active, *, center_only=False):
+def _active_ue_transmission(rx, slot, bands, ranks, starts, active, *, center_only=False, return_factors=False):
     """Build per-active-UE precoders, amplitudes, DMRS pilot grids and active combs once."""
     dmrs_symbols = rx.dmrs_symbols
     widths = tuple(int(b) for b in rx.band_prbs)
@@ -86,7 +86,26 @@ def _active_ue_transmission(rx, slot, bands, ranks, starts, active, *, center_on
     ue_amp = torch.as_tensor(amplitude, device=rx.device)
     beam = ue_precoder * ue_amp[:, None, None]
     ue_pilots = beam[:, None, None] @ streams.to(beam.dtype)
-    return ue_pilots, ue_precoder, ue_amp, ue_comb
+    if not return_factors:
+        return ue_pilots, ue_precoder, ue_amp, ue_comb
+    # Exact Type-1 DMRS factorization: for each (comb, sym, parity), the UE transmits a single
+    # precoder vector v[u, comb, tx, sym*parity] multiplied by the scalar base Gold sequence.
+    p_comb = (port % 4) // 2
+    p_odd = np.where(port % 2 == 1, -1.0, 1.0)
+    p_s1 = np.where(port >= 4, -1.0, 1.0)
+    coeff = np.zeros((len(active), 4, 2, dmrs_symbols, 2), dtype=np.float32)
+    for c_sub in (0, 1):
+        m = layers & (p_comb == c_sub)
+        for s_idx in range(dmrs_symbols):
+            st = p_s1 if s_idx == 1 else 1.0
+            coeff[:, :, c_sub, s_idx, 0] = np.where(m, st, 0.0)
+            coeff[:, :, c_sub, s_idx, 1] = np.where(m, st * p_odd, 0.0)
+    coeff_t = torch.as_tensor(coeff, device=rx.device, dtype=beam.dtype)
+    ue_v = (beam @ coeff_t.flatten(2)).unflatten(-1, (2, dmrs_symbols * 2)).transpose(1, 2).contiguous()
+    seq0 = grid[:, :, :, 0, :].to(beam.dtype).unflatten(-1, (dmrs_symbols, 12))[..., 0::2].unflatten(-1, (3, 2))
+    seq1 = grid[:, :, :, 2, :].to(beam.dtype).unflatten(-1, (dmrs_symbols, 12))[..., 1::2].unflatten(-1, (3, 2))
+    ue_seq = torch.stack((seq0, seq1), dim=1).permute(0, 1, 3, 4, 2, 5, 6).contiguous()
+    return ue_pilots, ue_precoder, ue_amp, ue_comb, (ue_v, ue_seq)
 
 
 def _sum_packed_dmrs(received, group, n_cells, device):
@@ -171,9 +190,16 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
     tensor = lambda x: torch.as_tensor(x, device=device)
 
     # Hoist per-active-UE precoder, amplitude, DMRS pilots and comb out of 21x link expansion.
-    ue_pilots, ue_precoder, ue_amp, ue_comb = _active_ue_transmission(
-        rx, slot, bands, ranks, starts, active,
-    )
+    has_fused = hasattr(rx.channel, "beamspace_slot_observations")
+    if has_fused:
+        ue_pilots, ue_precoder, ue_amp, ue_comb, dmrs_factors = _active_ue_transmission(
+            rx, slot, bands, ranks, starts, active, return_factors=True,
+        )
+    else:
+        ue_pilots, ue_precoder, ue_amp, ue_comb = _active_ue_transmission(
+            rx, slot, bands, ranks, starts, active,
+        )
+        dmrs_factors = None
     dir_all_t = torch.as_tensor(directions, device=device, dtype=torch.long)
 
     def _pack_effective(h, tx_pos_t, n_selected, selected_cells_t, p_t, stream_t, rows_t):
@@ -230,13 +256,13 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
     later_probes = []
     additional_data = None
 
-    if hasattr(rx.channel, "beamspace_slot_observations"):
+    if has_fused:
         group, tx_pos, tx, link_idx, stream_idx, sel_cells_t = _link_layout(all_groups)
         data_syms = tuple(int(s) for s in slot_symbols) if whole_slot else first[group]
         h_all, dmrs_rx = rx.channel.beamspace_slot_observations(
             link_idx[0], link_idx[1], link_idx[2], dir_all_t[link_idx[3]], slot,
             data_syms, ue_pilots, link_idx[4],
-            dmrs_symbols=dmrs_symbols, active_comb=ue_comb[tx_pos],
+            dmrs_symbols=dmrs_symbols, active_comb=ue_comb[tx_pos], dmrs_factors=dmrs_factors,
         )
         pilot_observation = _sum_packed_dmrs(dmrs_rx, group, n, device)
         h = h_all[0]

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 import numpy as np
+import torch
 
 from .harq import SchedulingForecast
 from .r19_pf_admission import AdmissionCache
@@ -60,6 +61,15 @@ class PairScheduler:
         self.grid = np.zeros((*shape, 2, 4), dtype=np.float32)
         self.row = np.full(shape, -1, dtype=int)
         self.seen = None
+        self._last_available = None
+        self._last_cov_ver = None
+        self._last_cov_obj = None
+        self._last_user_epoch = None
+        self._all_groups = None
+        self._group_coh_u = None
+        self._group_coh_v = None
+        self._has_deferred_ages = False
+        self._breaks_t = None
         self._init_chase()
         admission = AdmissionCache(link)
         self.monotone = admission.upper_intervals
@@ -74,6 +84,8 @@ class PairScheduler:
             self.encodable = np.concatenate((np.ones((self.nbands, 4, 3), dtype=bool), enc_native), axis=-1)
         else:
             self.encodable = enc_native
+        self._valid_edges = np.where(self.encodable, self.edges, np.inf)
+        self._all_valid_edges = bool(np.isfinite(self._valid_edges).all())
 
     @property
     def raw(self):
@@ -87,25 +99,98 @@ class PairScheduler:
         self.past_adjusted = np.zeros(self.users)
         self.past_bler = np.ones(self.users)
 
-    def _refresh(self, receiver):
+    def _record_cache_meta(self, predictor, available):
+        self._last_available = available.copy()
+        ue = getattr(predictor, "user_epoch", None)
+        self._last_user_epoch = None if ue is None else np.asarray(ue, dtype=np.int64).copy()
+        cov = getattr(predictor, "covariance", None)
+        self._last_cov_obj = cov
+        cbv = getattr(cov, "cb_version", None)
+        self._last_cov_ver = None if cbv is None else np.asarray(cbv, dtype=np.int64).copy()
+
+    def _refresh(self, receiver, *, active_ues=None):
         predictor = receiver.mu_prediction
         stamp = (predictor, predictor.epoch)
+        use_aging = bool(getattr(predictor, "use_aging", False))
         if self.seen == stamp:
-            if getattr(predictor, "use_aging", False) and predictor.age_epoch != self.age_epoch:
-                self._update_ages(predictor)
+            if use_aging and (predictor.age_epoch != self.age_epoch or self._has_deferred_ages):
+                self._update_ages(predictor, active_ues=active_ues)
             return
+
         available = np.asarray(receiver.available)
+        # Incremental refresh when only a subset of (cell, band) covariances or UE SRS reports changed.
+        if (self.seen is not None and self.seen[0] is predictor
+                and self._last_available is not None and np.array_equal(available, self._last_available)
+                and self._all_groups is not None and len(self.owner) > 0):
+            ue = getattr(predictor, "user_epoch", None)
+            if ue is not None and self._last_user_epoch is not None:
+                cov = getattr(predictor, "covariance", None)
+                cbv = getattr(cov, "cb_version", None)
+                dirty_ub = (ue != self._last_user_epoch)
+                if cbv is not None and self._last_cov_ver is not None:
+                    dirty_cb = (cbv != self._last_cov_ver)
+                elif cov is self._last_cov_obj:
+                    dirty_cb = np.zeros((self.cells, self.nbands), dtype=bool)
+                else:
+                    dirty_cb = np.ones((self.cells, self.nbands), dtype=bool)
+                if dirty_cb.any():
+                    dirty_ub = dirty_ub | dirty_cb[self.sector]
+                c, b, g, u, v = self._all_groups
+                dirty_g = dirty_ub[u, b] | ((v >= 0) & dirty_ub[v, b])
+                if not dirty_g.all():
+                    updated_g = dirty_g.copy()
+                    if dirty_g.any():
+                        cd, bd, gd, ud, vd = c[dirty_g], b[dirty_g], g[dirty_g], u[dirty_g], v[dirty_g]
+                        if use_aging:
+                            st_d = predictor.evaluate(ud, vd, bd, return_states=True)
+                            self.states[dirty_g] = st_d
+                            self.grid[cd, bd, gd] = predictor.mix(st_d, ud, vd, bd)
+                            self._group_coh_u[dirty_g] = predictor.coherence[ud, bd]
+                            self._group_coh_v[dirty_g] = np.where(
+                                vd >= 0, predictor.coherence[vd.clip(min=0), bd], 1.0)
+                        else:
+                            self.grid[cd, bd, gd] = predictor.evaluate(ud, vd, bd)
+                    if use_aging:
+                        cur_u = predictor.coherence[u, b]
+                        cur_v = np.where(v >= 0, predictor.coherence[v.clip(min=0), b], 1.0)
+                        stale = (~dirty_g) & ((cur_u != self._group_coh_u) | (cur_v != self._group_coh_v))
+                        if active_ues is not None:
+                            active_g = active_ues[u] & ((v < 0) | active_ues[v])
+                            age_upd = stale & active_g
+                            self._has_deferred_ages = bool((stale & ~active_g).any())
+                        else:
+                            age_upd = stale
+                            self._has_deferred_ages = False
+                        if age_upd.any():
+                            ca, ba, ga, ua, va = c[age_upd], b[age_upd], g[age_upd], u[age_upd], v[age_upd]
+                            self.grid[ca, ba, ga] = predictor.mix(self.states[age_upd], ua, va, ba)
+                            self._group_coh_u[age_upd] = cur_u[age_upd]
+                            self._group_coh_v[age_upd] = cur_v[age_upd]
+                            updated_g |= age_upd
+                        self.coherence, self.age_epoch = predictor.coherence, predictor.age_epoch
+                    if updated_g.any():
+                        rows = self.row[c[updated_g], b[updated_g], g[updated_g]].ravel()
+                        self._link_rows(rows[rows >= 0])
+                    self._record_cache_meta(predictor, available)
+                    self.seen = stamp
+                    return
+
         by_band = (available[self.members] & self.present[:, :, None]).transpose(0, 2, 1)
         valid = by_band[:, :, self.left] & by_band[:, :, self.right]
         c, b, g = np.nonzero(valid)
         self.grid.fill(0)
         u = self.members[c, self.left[g]]
         v = np.where(self.pair[g], self.members[c, self.right[g]], -1)
-        if getattr(predictor, "use_aging", False):
-            self.groups_at = c, b, g, u, v
+        self._all_groups = (c, b, g, u, v)
+        if use_aging:
+            self.groups_at = (c, b, g, u, v)
             self.states = predictor.evaluate(u, v, b, return_states=True)
             self.grid[c, b, g] = predictor.mix(self.states, u, v, b)
             self.coherence, self.age_epoch = predictor.coherence, predictor.age_epoch
+            self._group_coh_u = predictor.coherence[u, b].copy()
+            self._group_coh_v = np.where(v >= 0, predictor.coherence[v.clip(min=0), b], 1.0).astype(
+                predictor.coherence.dtype, copy=False)
+            self._has_deferred_ages = False
         elif len(b):
             self.grid[c, b, g] = predictor.evaluate(u, v, b)
         c, b, g, mode, side = np.nonzero(valid[..., None, None] & (self.rank > 0))
@@ -121,17 +206,33 @@ class PairScheduler:
         self.eff = np.empty((len(b), len(self.link.mcs)))
         self.raw0 = np.empty(len(b))
         self.breaks = np.empty_like(self.eff) if self.monotone else None
+        self._breaks_t = torch.from_numpy(self.breaks) if self.monotone else None
         self._link_rows(np.arange(len(b)))
+        self._record_cache_meta(predictor, available)
         self.seen = stamp
 
-    def _update_ages(self, predictor):
+    def _update_ages(self, predictor, *, active_ues=None):
         c, b, g, u, v = self.groups_at
-        changed = predictor.coherence != self.coherence
-        used = changed[u, b] | ((v >= 0) & changed[v, b])
+        if not len(b):
+            self.coherence, self.age_epoch = predictor.coherence, predictor.age_epoch
+            self._has_deferred_ages = False
+            return
+        cur_u = predictor.coherence[u, b]
+        cur_v = np.where(v >= 0, predictor.coherence[v.clip(min=0), b], 1.0)
+        stale = (cur_u != self._group_coh_u) | (cur_v != self._group_coh_v)
+        if active_ues is not None:
+            active_g = active_ues[u] & ((v < 0) | active_ues[v])
+            used = stale & active_g
+            self._has_deferred_ages = bool((stale & ~active_g).any())
+        else:
+            used = stale
+            self._has_deferred_ages = False
         if used.any():
-            c, b, g, u, v = (a[used] for a in self.groups_at)
-            self.grid[c, b, g] = predictor.mix(self.states[used], u, v, b)
-            rows = self.row[c, b, g].ravel()
+            cu, bu, gu, uu, vu = c[used], b[used], g[used], u[used], v[used]
+            self.grid[cu, bu, gu] = predictor.mix(self.states[used], uu, vu, bu)
+            self._group_coh_u[used] = cur_u[used]
+            self._group_coh_v[used] = cur_v[used]
+            rows = self.row[cu, bu, gu].ravel()
             self._link_rows(rows[rows >= 0])
         self.coherence, self.age_epoch = predictor.coherence, predictor.age_epoch
 
@@ -139,8 +240,8 @@ class PairScheduler:
         if not len(rows):
             return
         grid_flat = self.grid.reshape(-1, 2, 4)
-        for i in range(0, len(rows), 1024):
-            s = rows[i:i+1024]
+        for i in range(0, len(rows), 4096):
+            s = rows[i:i + 4096]
             b_s, r_s = self.band[s], self.layers[s]
             x = grid_flat[self.grid_indices[s]].astype(float)
             eff = self.link._effective(x, b_s, r_s, self.link.beta[None])
@@ -149,39 +250,111 @@ class PairScheduler:
             if self.monotone:
                 # For every column m store the first multiplicative OLLA scale
                 # admitting any column >= m. The sorted row supports binary search.
-                threshold = self.edges[b_s, r_s - 1]
-                valid_col = np.isfinite(threshold) & self.encodable[b_s, r_s - 1]
-                ratio = np.divide(threshold, eff, out=np.full_like(threshold, np.inf), where=valid_col)
-                # Match the multiplication in BandLink.select at floating-point ties.
-                bits = ratio.view(np.int64)
-                pos_finite = valid_col & (bits > 0) & (bits < 0x7ff0000000000000)
-                if np.all(pos_finite | ~valid_col | (bits == 0)):
-                    lower = np.where(pos_finite, bits - 1, 0).view(np.float64)
-                    ratio = np.where(valid_col & (eff * lower >= threshold), lower, ratio)
-                    step_up = valid_col & (eff * ratio < threshold)
-                    if step_up.any():
-                        ratio[step_up] = (ratio[step_up].view(np.int64) + 1).view(np.float64)
+                if self._all_valid_edges:
+                    threshold = self._valid_edges[b_s, r_s - 1]
+                    ratio = threshold / eff
+                    bits = ratio.view(np.int64)
+                    if ((bits > 0) & (bits < 0x7ff0000000000000)).all():
+                        lower = (bits - 1).view(np.float64)
+                        ratio = np.where(eff * lower >= threshold, lower, ratio)
+                        step_up = eff * ratio < threshold
+                        if step_up.any():
+                            ratio[step_up] = (ratio[step_up].view(np.int64) + 1).view(np.float64)
+                    else:
+                        lower = np.nextafter(ratio, 0.)
+                        ratio = np.where(eff * lower >= threshold, lower, ratio)
+                        ratio = np.where(eff * ratio < threshold, np.nextafter(ratio, np.inf), ratio)
                 else:
-                    lower = np.where(valid_col, np.nextafter(ratio, 0.), 0.)
-                    ratio = np.where(valid_col & (eff * lower >= threshold), lower, ratio)
-                    ratio = np.where(valid_col & (eff * ratio < threshold), np.nextafter(ratio, np.inf), ratio)
+                    threshold = self.edges[b_s, r_s - 1]
+                    valid_col = np.isfinite(threshold) & self.encodable[b_s, r_s - 1]
+                    ratio = np.divide(threshold, eff, out=np.full_like(threshold, np.inf), where=valid_col)
+                    bits = ratio.view(np.int64)
+                    pos_finite = valid_col & (bits > 0) & (bits < 0x7ff0000000000000)
+                    if np.all(pos_finite | ~valid_col | (bits == 0)):
+                        lower = np.where(pos_finite, bits - 1, 0).view(np.float64)
+                        ratio = np.where(valid_col & (eff * lower >= threshold), lower, ratio)
+                        step_up = valid_col & (eff * ratio < threshold)
+                        if step_up.any():
+                            ratio[step_up] = (ratio[step_up].view(np.int64) + 1).view(np.float64)
+                    else:
+                        lower = np.where(valid_col, np.nextafter(ratio, 0.), 0.)
+                        ratio = np.where(valid_col & (eff * lower >= threshold), lower, ratio)
+                        ratio = np.where(valid_col & (eff * ratio < threshold), np.nextafter(ratio, np.inf), ratio)
                 self.breaks[s] = np.minimum.accumulate(ratio[:, ::-1], axis=1)[:, ::-1]
 
-    def _select(self, offsets, probe, available_bits=None):
-        scale = np.power(10., np.asarray(offsets, dtype=float) / 10)
-        scale = scale[self.owner, self.context] if scale.ndim == 2 else scale[self.owner]
+    def _select(self, offsets, probe, available_bits=None, *, active_mask=None):
+        scale_in = np.power(10., np.asarray(offsets, dtype=float) / 10)
         n = len(self.owner)
-        rows = np.arange(n)
-        if self.monotone:
-            # A vectorized upper_bound on a short fixed-width row.
+        if active_mask is not None and not active_mask.all():
             col = np.full(n, -1, dtype=int)
-            step = 1 << (len(self.link.mcs).bit_length() - 1)
-            while step:
-                trial = col + step
-                inside = trial < len(self.link.mcs)
-                ok = scale >= self.breaks[rows, np.minimum(trial, len(self.link.mcs) - 1)]
-                col = np.where(inside & ok, trial, col)
-                step //= 2
+            floor = np.zeros(n, dtype=bool)
+            expected = np.zeros(n, dtype=float)
+            act = np.flatnonzero(active_mask)
+            if not act.size:
+                return col, floor, expected
+            owner_a = self.owner[act]
+            scale = scale_in[owner_a, self.context[act]] if scale_in.ndim == 2 else scale_in[owner_a]
+            band_a = self.band[act]
+            layers_a = self.layers[act]
+            raw0_a = self.raw0[act]
+            if self.monotone:
+                if np.isfinite(scale).all():
+                    br_t = torch.from_numpy(np.ascontiguousarray(self.breaks[act]))
+                    sc_t = torch.from_numpy(np.ascontiguousarray(scale))[:, None]
+                    col_a = (torch.searchsorted(br_t, sc_t, right=True)[:, 0] - 1).numpy()
+                else:
+                    br_a = self.breaks[act]
+                    m_c = len(self.link.mcs)
+                    ra = np.arange(len(act))
+                    col_a = np.full(len(act), -1, dtype=int)
+                    step = 1 << (m_c.bit_length() - 1)
+                    while step:
+                        trial = col_a + step
+                        inside = trial < m_c
+                        ok = scale >= br_a[ra, np.minimum(trial, m_c - 1)]
+                        col_a = np.where(inside & ok, trial, col_a)
+                        step //= 2
+            else:
+                p = self.link._prob(self.eff[act] * scale[:, None], band_a, layers_a, self.link.columns[None])
+                col_a = np.where((p <= self.link.target) & self.encodable[band_a, layers_a - 1],
+                                 self.link.columns, -1).max(1)
+            floor_a = (col_a < 0) & (raw0_a <= self.link.target)
+            if probe is not None:
+                floor_a &= np.asarray(probe, dtype=bool)[owner_a]
+            col_a = np.where(floor_a, 0, col_a)
+            normal_tx = (col_a >= 0) & ~floor_a
+            p_a = np.zeros(len(act), dtype=float)
+            if normal_tx.any():
+                nt = np.flatnonzero(normal_tx)
+                jn = col_a[nt]
+                p_a[nt] = self.link._prob((self.eff[act[nt], jn] * scale[nt])[:, None],
+                                          band_a[nt], layers_a[nt], jn[:, None])[:, 0]
+            if floor_a.any():
+                p_a[floor_a] = raw0_a[floor_a]
+            j = col_a.clip(min=0)
+            payload = self.link.tbs[band_a, layers_a - 1, j]
+            if available_bits is not None:
+                payload = np.minimum(payload, available_bits[owner_a])
+            col[act] = col_a
+            floor[act] = floor_a
+            expected[act] = payload * np.where(col_a >= 0, 1. - p_a, 0.)
+            return col, floor, expected
+
+        scale = scale_in[self.owner, self.context] if scale_in.ndim == 2 else scale_in[self.owner]
+        if self.monotone:
+            if np.isfinite(scale).all() and self._breaks_t is not None:
+                sc_t = torch.from_numpy(np.ascontiguousarray(scale))[:, None]
+                col = (torch.searchsorted(self._breaks_t, sc_t, right=True)[:, 0] - 1).numpy()
+            else:
+                rows = np.arange(n)
+                col = np.full(n, -1, dtype=int)
+                step = 1 << (len(self.link.mcs).bit_length() - 1)
+                while step:
+                    trial = col + step
+                    inside = trial < len(self.link.mcs)
+                    ok = scale >= self.breaks[rows, np.minimum(trial, len(self.link.mcs) - 1)]
+                    col = np.where(inside & ok, trial, col)
+                    step //= 2
         else:
             p = self.link._prob(self.eff * scale[:, None], self.band, self.layers, self.link.columns[None])
             col = np.where((p <= self.link.target) & self.encodable[self.band, self.layers - 1],
@@ -230,11 +403,11 @@ class PairScheduler:
 
     def allocate(self, receiver, history, eligible, retry, retry_rank, retry_port, offset_db, probe,
                  *, scheduled_retries=(), available_bits=None):
-        self._refresh(receiver)
         history = np.asarray(history)
         retry = np.asarray(retry, dtype=bool)
         has_retry = retry.any(axis=1)
         fresh = np.asarray(eligible, dtype=bool) & ~has_retry
+        self._refresh(receiver, active_ues=fresh | has_retry)
         bands = np.where(has_retry, retry.argmax(axis=1), -1)
         ranks, ports = np.asarray(retry_rank).copy(), np.asarray(retry_port).copy()
         fixed = np.full(self.users, -1, dtype=int)
@@ -267,7 +440,8 @@ class PairScheduler:
         if not len(self.owner):
             return decision
 
-        col, probing, bits = self._select(offset_db, probe, available_bits)
+        fresh_row = fresh[self.owner]
+        col, probing, bits = self._select(offset_db, probe, available_bits, active_mask=fresh_row)
         weight = bits / history[self.owner]
         # The reserved TB goes out either way. Its incremental PF contribution
         # is the difference in conditional delivery probability on the NACK.
@@ -278,6 +452,7 @@ class PairScheduler:
             ue, band, rank = self.owner[idx], self.band[idx], self.layers[idx]
             j = fixed[ue] - self.link.min_mcs
             solo_rows, inv = np.unique(self.solo_row[idx], return_inverse=True)
+
             def marginal(rows):
                 u = self.owner[rows]
                 offset = np.asarray(offset_db)[u]
@@ -286,10 +461,11 @@ class PairScheduler:
                 levels = self.grid.reshape(-1, 2, 4)[self.grid_indices[rows]]
                 return self._combined_forecast(u, levels, self.band[rows], self.layers[rows],
                                                fixed[u] - self.link.min_mcs, np.power(10., offset/10.))[-1]
+
             difference = (marginal(solo_rows)[inv] - marginal(idx)) / self.past_bler[ue]
             payload = self.link.tbs[band, rank - 1, j] if retry_bits is None else retry_bits[ue]
             weight[idx] = payload * difference / history[ue]
-        ok = (fresh[self.owner] & (col >= 0)) | locked
+        ok = (fresh_row & (col >= 0)) | locked
         # Negative indices reference an explicit invalid sentinel.
         ok_grid = np.r_[ok, False][self.row]
         weight_grid = np.r_[weight, 0.][self.row]

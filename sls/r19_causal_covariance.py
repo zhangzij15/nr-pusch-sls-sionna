@@ -1,5 +1,10 @@
 """Predict PUSCH interference from completed, beam-resolved PUSCH DM-RS observations."""
+import atexit
+from concurrent.futures import ThreadPoolExecutor
+import itertools
 import math
+import sys
+import weakref
 
 import numpy as np
 import torch
@@ -8,6 +13,72 @@ import torch
 _DIRECTIONS = 128
 _PORTS = 2 * _DIRECTIONS
 _DIR_SHIFTS = np.arange(8, dtype=np.int64) * 7
+_OFFDIAG_MASK = ~torch.eye(16, dtype=torch.bool)
+_COV_VERSION_COUNTER = itertools.count(1)
+_EIGH_POOL = None
+_EIGH_POOL_THREADS = 0
+
+
+def _next_cov_version():
+    return next(_COV_VERSION_COUNTER)
+
+
+def _shutdown_eigh_pool():
+    global _EIGH_POOL, _EIGH_POOL_THREADS
+    if _EIGH_POOL is not None:
+        _EIGH_POOL.shutdown(wait=False)
+        _EIGH_POOL = None
+        _EIGH_POOL_THREADS = 0
+
+
+atexit.register(_shutdown_eigh_pool)
+
+
+def _eigh_cpu_parallel(hermitian):
+    """Run batched 16x16 complex128 eigh on CPU across torch.get_num_threads() workers."""
+    global _EIGH_POOL, _EIGH_POOL_THREADS
+    m = hermitian.shape[0]
+    nt = max(1, int(torch.get_num_threads()))
+    if nt <= 1 or m < 32:
+        return torch.linalg.eigh(hermitian)
+    n_workers = min(nt, m // 16)
+    if n_workers <= 1:
+        return torch.linalg.eigh(hermitian)
+    if _EIGH_POOL is None or _EIGH_POOL_THREADS != nt:
+        if _EIGH_POOL is not None:
+            _EIGH_POOL.shutdown(wait=False)
+        _EIGH_POOL = ThreadPoolExecutor(max_workers=nt)
+        _EIGH_POOL_THREADS = nt
+    chunks = torch.chunk(hermitian, n_workers, dim=0)
+    results = list(_EIGH_POOL.map(torch.linalg.eigh, chunks))
+    values = torch.cat([r[0] for r in results], dim=0)
+    vectors = torch.cat([r[1] for r in results], dim=0)
+    return values, vectors
+
+
+def _make_whiten_chunk(blocks):
+    chol, _ = torch.linalg.cholesky_ex(blocks)
+    eye = torch.eye(16, dtype=torch.complex128).expand_as(chol)
+    return torch.linalg.solve_triangular(chol, eye, upper=False)
+
+
+def _whiten_cpu_parallel(blocks):
+    """Compute batched 16x16 complex128 L^{-1} on CPU across torch.get_num_threads() workers."""
+    global _EIGH_POOL, _EIGH_POOL_THREADS
+    m = blocks.shape[0]
+    nt = max(1, int(torch.get_num_threads()))
+    if nt <= 1 or m < 32:
+        return _make_whiten_chunk(blocks)
+    n_workers = min(nt, m // 16)
+    if n_workers <= 1:
+        return _make_whiten_chunk(blocks)
+    if _EIGH_POOL is None or _EIGH_POOL_THREADS != nt:
+        if _EIGH_POOL is not None:
+            _EIGH_POOL.shutdown(wait=False)
+        _EIGH_POOL = ThreadPoolExecutor(max_workers=nt)
+        _EIGH_POOL_THREADS = nt
+    chunks = torch.chunk(blocks, n_workers, dim=0)
+    return torch.cat(list(_EIGH_POOL.map(_make_whiten_chunk, chunks)), dim=0)
 
 
 def _as_int64_cpu(x):
@@ -28,63 +99,88 @@ def _matrix_indices(group, ports):
 
 
 class FrozenMuCovariance:
-    def __init__(self, cells, bands, excess, exposure, prior_power, device):
+    def __init__(self, cells, bands, excess, exposure, prior_power, device, *, cb_version=None):
         self.cells = cells
         self.bands = bands
         self.excess = excess
         self.exposure = exposure
         self.prior_power = prior_power
-        self.device = device
-        self.thermal = torch.eye(16, device=device, dtype=torch.complex128)
+        self.device = torch.device(device)
+        self._thermal_cpu = torch.eye(16, dtype=torch.complex128)
+        self._thermal_dev = None
+        self.cb_version = (np.zeros((cells, bands), dtype=np.int64) if cb_version is None
+                           else np.asarray(cb_version, dtype=np.int64).copy())
         self._cache = {}
         self._cache_buf = None
+        self._chol_buf = None
+        self._chol_valid = None
+        self._whiten_buf = None
+        self._whiten_valid = None
         self._cache_size = 0
         self._pack_single_int = (cells * bands) <= 128
 
-    def _compute_blocks(self, group_np, dirs_np):
-        group = torch.as_tensor(group_np, dtype=torch.long, device=self.device)
-        dirs = torch.as_tensor(dirs_np, dtype=torch.long, device=self.device)
+    @property
+    def thermal(self):
+        if self.device.type == "cpu":
+            return self._thermal_cpu
+        if self._thermal_dev is None:
+            self._thermal_dev = torch.eye(16, device=self.device, dtype=torch.complex128)
+        return self._thermal_dev
+
+    def _compute_blocks_cpu(self, group_np, dirs_np):
+        group = torch.from_numpy(np.ascontiguousarray(group_np, dtype=np.int64))
+        dirs = torch.from_numpy(np.ascontiguousarray(dirs_np, dtype=np.int64))
         ports = _port_indices(dirs)
         idx = _matrix_indices(group, ports)
         matrix = self.excess[idx].permute(0, 3, 1, 2)
         mass = self.exposure[idx]
-        matrix = matrix / (1 + mass[:, None])
+        matrix = matrix / (1.0 + mass[:, None])
         diagonal = matrix.diagonal(dim1=-2, dim2=-1)
         diagonal_mass = mass.diagonal(dim1=-2, dim2=-1)[:, None]
-        power = (diagonal.real + self.prior_power[group, :, None] / (1 + diagonal_mass)).clamp_min(0)
+        power = (diagonal.real + self.prior_power[group, :, None] / (1.0 + diagonal_mass)).clamp_min(0.0)
         diagonal.copy_(power)
+
         # Pairwise exposure can make a partially observed covariance indefinite.
         # Project the excess once at forecast time, preserving fitted diagonal powers.
-        # Batched CUDA eigensolves on repeated eigenvalues can return
-        # eigenvectors with large residuals, even in double precision. Only
-        # the selected 16x16 blocks cross to LAPACK at report release.
-        host = matrix.to(device="cpu", dtype=torch.complex128)
-        values, vectors = torch.linalg.eigh((host + host.mH) * .5)
-        psd = ((vectors * values.clamp_min(0).unsqueeze(-2)) @ vectors.mH).to(self.device)
-        scale = (power / psd.diagonal(dim1=-2, dim2=-1).real.clamp_min(1e-20)).sqrt()
-        # Keep the projected matrix in solve precision through thermal loading.
-        # A single-precision cast here can erase the noise floor of the nullspace.
-        return self.thermal + psd * (scale.unsqueeze(-1) * scale.unsqueeze(-2))
+        # Blocks with zero off-diagonal exposure are already nonnegative diagonal.
+        has_offdiag = (mass[:, _OFFDIAG_MASK] > 0.0).any(dim=-1)
+        n = len(group_np)
+        out = self._thermal_cpu.expand(n, 2, 16, 16).clone()
+        if not has_offdiag.all():
+            diag_idx = torch.nonzero(~has_offdiag, as_tuple=False).squeeze(-1)
+            out.diagonal(dim1=-2, dim2=-1)[diag_idx] += power[diag_idx].to(torch.float64)
+        if has_offdiag.any():
+            if has_offdiag.all():
+                host = matrix.to(dtype=torch.complex128)
+                p64 = power.to(torch.float64)
+                herm = ((host + host.mH) * 0.5).reshape(-1, 16, 16)
+                values, vectors = _eigh_cpu_parallel(herm)
+                psd = ((vectors * values.clamp_min(0.0).unsqueeze(-2)) @ vectors.mH).reshape(n, 2, 16, 16)
+                scale = (p64 / psd.diagonal(dim1=-2, dim2=-1).real.clamp_min(1e-20)).sqrt()
+                out = self._thermal_cpu + psd * (scale.unsqueeze(-1) * scale.unsqueeze(-2))
+            else:
+                act_idx = torch.nonzero(has_offdiag, as_tuple=False).squeeze(-1)
+                host = matrix[act_idx].to(dtype=torch.complex128)
+                p64 = power[act_idx].to(torch.float64)
+                k = len(act_idx)
+                herm = ((host + host.mH) * 0.5).reshape(-1, 16, 16)
+                values, vectors = _eigh_cpu_parallel(herm)
+                psd = ((vectors * values.clamp_min(0.0).unsqueeze(-2)) @ vectors.mH).reshape(k, 2, 16, 16)
+                scale = (p64 / psd.diagonal(dim1=-2, dim2=-1).real.clamp_min(1e-20)).sqrt()
+                out[act_idx] = self._thermal_cpu + psd * (scale.unsqueeze(-1) * scale.unsqueeze(-2))
+        return out
 
-    def _lookup_unchecked(self, cells, bands, directions):
-        """Return [group, frequency, 16, 16] for pre-validated cell/band/direction arrays."""
-        cells_np = _as_int64_cpu(cells)
-        bands_np = _as_int64_cpu(bands)
-        dirs_np = _as_int64_cpu(directions)
-        n = len(cells_np)
-        if self.excess is None:
-            return self.thermal.expand(n, 2, 16, 16)
-        if n == 0:
-            return torch.empty((0, 2, 16, 16), device=self.device, dtype=torch.complex128)
-        group_np = cells_np * self.bands + bands_np
-        dir_key = (dirs_np << _DIR_SHIFTS).sum(axis=1)
+    def _ensure_canon_slots(self, group_np, sorted_dirs_np):
+        """Populate canonical (sorted-direction) cache on CPU and return int64 slot array."""
+        n = len(group_np)
+        dir_key = (sorted_dirs_np << _DIR_SHIFTS).sum(axis=1)
         if self._pack_single_int:
             keys = ((group_np << 56) | dir_key).tolist()
         else:
             keys = list(zip(group_np.tolist(), dir_key.tolist()))
 
         cache = self._cache
-        slots = [0] * n
+        slots = np.empty(n, dtype=np.int64)
         miss_pos = []
         miss_keys = []
         miss_seen = {}
@@ -104,31 +200,128 @@ class FrozenMuCovariance:
         n_miss = len(miss_pos)
         if n_miss:
             pos_arr = np.asarray(miss_pos, dtype=np.int64)
-            # Keep the snapshot cache buffer in normal mode so mixed callers
-            # (inside and outside torch.inference_mode) can share one snapshot.
+            # Keep snapshot cache buffers in normal mode so mixed callers
+            # (inside and outside torch.inference_mode) share one snapshot safely.
             with torch.inference_mode(False), torch.no_grad():
-                computed = self._compute_blocks(group_np[pos_arr], dirs_np[pos_arr])
+                computed = self._compute_blocks_cpu(group_np[pos_arr], sorted_dirs_np[pos_arr])
                 start = self._cache_size
                 end = start + n_miss
                 if self._cache_buf is None or end > self._cache_buf.shape[0]:
                     new_cap = max(64, end) if self._cache_buf is None else max(end, self._cache_buf.shape[0] * 2)
-                    new_buf = torch.empty((new_cap, 2, 16, 16), device=self.device, dtype=torch.complex128)
+                    new_buf = torch.empty((new_cap, 2, 16, 16), dtype=torch.complex128)
                     if start:
                         new_buf[:start].copy_(self._cache_buf[:start])
                     self._cache_buf = new_buf
+                    if self._chol_buf is not None:
+                        new_chol = torch.empty((new_cap, 2, 16, 16), dtype=torch.complex128)
+                        new_valid = np.zeros(new_cap, dtype=bool)
+                        if start:
+                            new_chol[:start].copy_(self._chol_buf[:start])
+                            new_valid[:start] = self._chol_valid[:start]
+                        self._chol_buf = new_chol
+                        self._chol_valid = new_valid
+                    if self._whiten_buf is not None:
+                        new_wh = torch.empty((new_cap, 2, 16, 16), dtype=torch.complex128)
+                        new_wv = np.zeros(new_cap, dtype=bool)
+                        if start:
+                            new_wh[:start].copy_(self._whiten_buf[:start])
+                            new_wv[:start] = self._whiten_valid[:start]
+                        self._whiten_buf = new_wh
+                        self._whiten_valid = new_wv
                 self._cache_buf[start:end].copy_(computed)
+                if self._chol_valid is not None:
+                    self._chol_valid[start:end] = False
+                if self._whiten_valid is not None:
+                    self._whiten_valid[start:end] = False
                 self._cache_size = end
             for local, key in enumerate(miss_keys):
                 cache[key] = start + local
-            if n_miss == n:
-                return computed
-            for i in range(n):
-                s = slots[i]
-                if s < 0:
-                    slots[i] = start + (-1 - s)
+            neg = slots < 0
+            slots[neg] = start + (-1 - slots[neg])
+        return slots
 
-        idx_t = torch.as_tensor(slots, dtype=torch.long, device=self.device)
-        return self._cache_buf[idx_t]
+    def _lookup_cholesky_cpu(self, cells, bands, sorted_dirs):
+        """Return CPU complex128 Cholesky factor L [n, 2, 16, 16] for pre-sorted directions."""
+        cells_np = _as_int64_cpu(cells)
+        bands_np = _as_int64_cpu(bands)
+        dirs_np = _as_int64_cpu(sorted_dirs)
+        n = len(cells_np)
+        if self.excess is None:
+            return self._thermal_cpu.expand(n, 2, 16, 16)
+        if n == 0:
+            return torch.empty((0, 2, 16, 16), dtype=torch.complex128)
+        group_np = cells_np * self.bands + bands_np
+        slots = self._ensure_canon_slots(group_np, dirs_np)
+        if self._chol_buf is None:
+            cap = self._cache_buf.shape[0]
+            with torch.inference_mode(False), torch.no_grad():
+                self._chol_buf = torch.empty((cap, 2, 16, 16), dtype=torch.complex128)
+            self._chol_valid = np.zeros(cap, dtype=bool)
+        need = ~self._chol_valid[slots]
+        if need.any():
+            u_slots = np.unique(slots[need])
+            with torch.inference_mode(False), torch.no_grad():
+                u_t = torch.from_numpy(u_slots)
+                chol, _ = torch.linalg.cholesky_ex(self._cache_buf[u_t])
+                self._chol_buf[u_t] = chol
+            self._chol_valid[u_slots] = True
+        return self._chol_buf[torch.from_numpy(slots)]
+
+    def _lookup_whiten_cpu(self, cells, bands, sorted_dirs):
+        """Return CPU complex128 whitening matrix L^{-1} [n, 2, 16, 16] for pre-sorted directions."""
+        cells_np = _as_int64_cpu(cells)
+        bands_np = _as_int64_cpu(bands)
+        dirs_np = _as_int64_cpu(sorted_dirs)
+        n = len(cells_np)
+        if self.excess is None:
+            return self._thermal_cpu.expand(n, 2, 16, 16)
+        if n == 0:
+            return torch.empty((0, 2, 16, 16), dtype=torch.complex128)
+        group_np = cells_np * self.bands + bands_np
+        slots = self._ensure_canon_slots(group_np, dirs_np)
+        if self._whiten_buf is None:
+            cap = self._cache_buf.shape[0]
+            with torch.inference_mode(False), torch.no_grad():
+                self._whiten_buf = torch.empty((cap, 2, 16, 16), dtype=torch.complex128)
+            self._whiten_valid = np.zeros(cap, dtype=bool)
+        need = ~self._whiten_valid[slots]
+        if need.any():
+            u_slots = np.unique(slots[need])
+            with torch.inference_mode(False), torch.no_grad():
+                u_t = torch.from_numpy(u_slots)
+                blocks = self._cache_buf[u_t].reshape(-1, 16, 16)
+                w_inv = _whiten_cpu_parallel(blocks).reshape(len(u_slots), 2, 16, 16)
+                self._whiten_buf[u_t] = w_inv
+            self._whiten_valid[u_slots] = True
+        return self._whiten_buf[torch.from_numpy(slots)]
+
+    def _lookup_unchecked(self, cells, bands, directions):
+        """Return [group, frequency, 16, 16] on self.device for pre-validated arrays."""
+        cells_np = _as_int64_cpu(cells)
+        bands_np = _as_int64_cpu(bands)
+        dirs_np = _as_int64_cpu(directions)
+        n = len(cells_np)
+        if self.excess is None:
+            return self.thermal.expand(n, 2, 16, 16)
+        if n == 0:
+            return torch.empty((0, 2, 16, 16), device=self.device, dtype=torch.complex128)
+        group_np = cells_np * self.bands + bands_np
+        already_sorted = bool(np.all(dirs_np[:, :-1] < dirs_np[:, 1:]))
+        if already_sorted:
+            slots = self._ensure_canon_slots(group_np, dirs_np)
+            out = self._cache_buf[torch.from_numpy(slots)]
+        else:
+            order = np.argsort(dirs_np, axis=-1)
+            s_dirs = np.take_along_axis(dirs_np, order, axis=-1)
+            slots = self._ensure_canon_slots(group_np, s_dirs)
+            canon = self._cache_buf[torch.from_numpy(slots)]
+            inv_order = np.argsort(order, axis=-1)
+            p_idx = np.concatenate((inv_order, inv_order + 8), axis=-1)
+            p_t = torch.from_numpy(p_idx)
+            row_t = torch.arange(n)[:, None, None, None]
+            freq_t = torch.arange(2)[None, :, None, None]
+            out = canon[row_t, freq_t, p_t[:, None, :, None], p_t[:, None, None, :]]
+        return out.to(self.device) if self.device.type != "cpu" else out
 
     def lookup(self, cells, bands, directions, *, validate=True):
         """Return [group, frequency, 16, 16] in each candidate's ordered DFT basis."""
@@ -162,22 +355,34 @@ class CausalMuCovariance:
         self.cells, self.bands, self.device = int(cells), int(bands), torch.device(device)
         self.half_life_slots = float(half_life_slots)
         self._epoch = self._last_slot = self._forecast_slot = -1
-        self._mass = torch.zeros(cells*bands*_PORTS*_PORTS, dtype=torch.float32, device=self.device)
-        self._sum = torch.zeros((cells*bands*_PORTS*_PORTS, 2), dtype=torch.complex64, device=self.device)
-        self._seen = np.zeros(cells*bands, dtype=bool)
+        n_groups = self.cells * self.bands
+        # Keep covariance history on CPU (AVX-512 FP64 solves + zero GPU VRAM).
+        self._mass = torch.zeros(n_groups * _PORTS * _PORTS, dtype=torch.float32)
+        self._sum = torch.zeros((n_groups * _PORTS * _PORTS, 2), dtype=torch.complex64)
+        self._diag_mass = torch.zeros((n_groups, _PORTS), dtype=torch.float32)
+        self._diag_energy = torch.zeros((n_groups, _PORTS, 2), dtype=torch.float32)
+        self._eye16 = torch.eye(16, dtype=torch.complex64)
+        self._seen = np.zeros(n_groups, dtype=bool)
+        self._obs_version = np.zeros((self.cells, self.bands), dtype=np.int64)
+        self._snap_cb_version = np.zeros((self.cells, self.bands), dtype=np.int64)
+        self._last_snap_slot = -1
+        self._last_snap_obs = np.zeros((self.cells, self.bands), dtype=np.int64)
+        self._snap_pool = []
         self.observed_cell_bands = 0
 
     def _weight(self, slot):
         # Keeping recent samples at order-one scale avoids full-array decay at each U slot.
-        elapsed = (slot-self._epoch)/self.half_life_slots
+        elapsed = (slot - self._epoch) / self.half_life_slots
         if self._epoch < 0 or elapsed >= 1.:
             if self._epoch >= 0:
-                decay = 2.**(-elapsed)
+                decay = 2. ** (-elapsed)
                 self._mass.mul_(decay)
                 self._sum.mul_(decay)
+                self._diag_mass.mul_(decay)
+                self._diag_energy.mul_(decay)
             self._epoch = slot
             return 1.
-        return 2.**elapsed
+        return 2. ** elapsed
 
     @torch.inference_mode()
     def observe(self, slot, cells, bands, directions, covariance):
@@ -188,7 +393,7 @@ class CausalMuCovariance:
         if (cells.ndim != 1 or bands.shape != cells.shape or directions.shape != (len(cells), 8)
                 or covariance.shape != (len(cells), 2, 16, 16)):
             raise ValueError("Expected one dual-frequency 16-dimensional estimate per occupied cell/band")
-        group = cells*self.bands + bands
+        group = cells * self.bands + bands
         if (np.any(bands < 0) or np.any(bands >= self.bands)
                 or np.any(group < 0) or np.any(group >= self._seen.size)
                 or np.any(directions < 0) or np.any(directions >= _DIRECTIONS)
@@ -198,23 +403,44 @@ class CausalMuCovariance:
         new = (~self._seen[group] if slot == self._last_slot else np.ones(len(group), dtype=bool))
         if not new.any():
             return
-        cov = torch.as_tensor(covariance, dtype=torch.complex64, device=self.device)
         if not new.all():
-            cov = cov[torch.as_tensor(new, device=self.device)]
-            group, directions = group[new], directions[new]
-        group_ids = torch.as_tensor(group, device=self.device)
-        dirs = torch.as_tensor(directions, device=self.device)
+            if isinstance(covariance, torch.Tensor):
+                cov = covariance[torch.as_tensor(new, device=covariance.device)].detach().to(
+                    device="cpu", dtype=torch.complex64)
+            else:
+                cov = torch.as_tensor(np.asarray(covariance)[new], dtype=torch.complex64)
+            cells, bands, group, directions = cells[new], bands[new], group[new], directions[new]
+        else:
+            if isinstance(covariance, torch.Tensor):
+                cov = covariance.detach().to(device="cpu", dtype=torch.complex64)
+            else:
+                cov = torch.as_tensor(covariance, dtype=torch.complex64)
+        group_ids = torch.from_numpy(np.ascontiguousarray(group, dtype=np.int64))
+        dirs = torch.from_numpy(np.ascontiguousarray(directions, dtype=np.int64))
         ports = _port_indices(dirs)
-        scatter = cov - torch.eye(16, dtype=cov.dtype, device=cov.device)
+        scatter = cov - self._eye16
         weight = self._weight(slot)
         idx = _matrix_indices(group_ids, ports)
         self._sum[idx] += weight * scatter.permute(0, 2, 3, 1)
         self._mass[idx] += weight
+        self._diag_mass[group_ids[:, None], ports] += weight
+        self._diag_energy[group_ids[:, None], ports] += weight * scatter.diagonal(dim1=-2, dim2=-1).real.transpose(1, 2)
         if slot != self._last_slot:
             self._seen.fill(False)
         self._last_slot = slot
         self._seen[group] = True
+        self._obs_version[cells, bands] += 1
         self.observed_cell_bands += len(group)
+
+    def _acquire_snapshot_buffers(self):
+        # Reuse a prior snapshot's CPU buffer only when its FrozenMuCovariance
+        # has been garbage-collected and no external reference to either tensor remains.
+        for i, (ref, sum_buf, mass_buf) in enumerate(self._snap_pool):
+            if ref() is None and sys.getrefcount(sum_buf) <= 3 and sys.getrefcount(mass_buf) <= 3:
+                return i, sum_buf, mass_buf
+        sum_buf = torch.empty_like(self._sum)
+        mass_buf = torch.empty_like(self._mass)
+        return -1, sum_buf, mass_buf
 
     @torch.inference_mode()
     def snapshot(self, slot):
@@ -226,11 +452,29 @@ class CausalMuCovariance:
             return FrozenMuCovariance(self.cells, self.bands, None, None, None, self.device)
         # One equivalent thermal-only matrix regularizes the pooled prior.
         prior = self._weight(slot)
-        mass = self._mass.view(-1, _PORTS, _PORTS).diagonal(dim1=1, dim2=2)
-        energy = self._sum.view(-1, _PORTS, _PORTS, 2).diagonal(dim1=1, dim2=2).real
         # Average before clipping so finite-sample thermal fluctuations cancel.
-        prior_power = (energy.sum(-1) / (mass.sum(-1) + 16 * prior)[:, None]).clamp_min(0.)
-        return FrozenMuCovariance(self.cells, self.bands, self._sum / prior, self._mass / prior, prior_power, self.device)
+        prior_power = (self._diag_energy.sum(1) / (self._diag_mass.sum(1) + 16.0 * prior)[:, None]).clamp_min(0.)
+        changed = (self._obs_version > 0) & (
+            (slot != self._last_snap_slot) | (self._obs_version != self._last_snap_obs)
+        )
+        if changed.any():
+            self._snap_cb_version[changed] = _next_cov_version()
+        self._last_snap_slot = slot
+        self._last_snap_obs[:] = self._obs_version
+        with torch.inference_mode(False), torch.no_grad():
+            pool_idx, sum_buf, mass_buf = self._acquire_snapshot_buffers()
+            torch.div(self._sum, prior, out=sum_buf)
+            torch.div(self._mass, prior, out=mass_buf)
+        frozen = FrozenMuCovariance(
+            self.cells, self.bands, sum_buf, mass_buf, prior_power, self.device,
+            cb_version=self._snap_cb_version,
+        )
+        ref = weakref.ref(frozen)
+        if pool_idx >= 0:
+            self._snap_pool[pool_idx] = (ref, sum_buf, mass_buf)
+        elif len(self._snap_pool) < 2:
+            self._snap_pool.append((ref, sum_buf, mass_buf))
+        return frozen
 
     def stats(self):
         return dict(observed_cell_bands=self.observed_cell_bands, last_slot=self._last_slot,

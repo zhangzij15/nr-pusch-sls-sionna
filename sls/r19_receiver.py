@@ -1,6 +1,24 @@
 """Wideband-hopping SRS, RI selection, and joint multi-cell uplink MMSE-IRC."""
+from contextlib import contextmanager
+import threading
+
 import numpy as np
 import torch
+
+
+_SRS_CACHE_TLS = threading.local()
+_SRS_CACHE_LOCK = threading.Lock()
+
+
+@contextmanager
+def srs_report_cache(cache):
+    """Share read-only SRS report outputs across capacity-policy Receivers in this thread."""
+    prev = getattr(_SRS_CACHE_TLS, "cache", None)
+    _SRS_CACHE_TLS.cache = cache
+    try:
+        yield cache
+    finally:
+        _SRS_CACHE_TLS.cache = prev
 
 
 def _tensor(x, device, dtype=None):
@@ -82,7 +100,7 @@ class Receiver:
                  rank_policy="capacity", link=None, srs_csi="rce", dmrs_csi="ice",
                  dmrs_pilot_re=6, dmrs_model="nr_ls", mu_irc=False, srs_model=None, matched_mu=False,
                  dmrs_symbols=1, precoding="svd", codebook_subset="fullyAndPartialAndNonCoherent",
-                 full_power_mode="full", ruu_mode="flat"):
+                 full_power_mode="full", ruu_mode="flat", srs_cache=None):
         self.channel = channel
         self.device = torch.device(device)
         self.band_prbs = np.asarray(band_prbs, dtype=np.int64)
@@ -223,6 +241,34 @@ class Receiver:
             self.sounding_groups = self.sounding.groups
             self.sounding_phases = self.sounding.phases
             self.next_sound += 5 * self.sounding_phases[0]
+        active_cache = srs_cache if srs_cache is not None else getattr(_SRS_CACHE_TLS, "cache", None)
+        self._srs_cache = active_cache if (active_cache is not None and self.rank_policy == "capacity") else None
+        self._deferred_rng_state = None
+        if self._srs_cache is not None:
+            self._srs_cache_prefix = (
+                id(channel),
+                str(self.device),
+                int(seed),
+                tuple(self.band_prbs.tolist()),
+                int(points_per_band),
+                int(self.period),
+                int(self.next_sound),
+                int(self.delay),
+                self.srs_model,
+                self.srs_csi,
+                float(self.error_scale),
+                float(p0_dbm),
+                float(alpha),
+                float(max_dbm),
+                float(noise_figure_db),
+                bool(fixed_power),
+                bool(self.mu_irc),
+                self.precoding,
+                self.codebook_subset,
+                self.full_power_mode,
+            )
+        else:
+            self._srs_cache_prefix = None
 
     def clear_interference_stats(self):
         """Start a new diagnostics window while retaining the predictor history."""
@@ -333,105 +379,177 @@ class Receiver:
             b = (self.offset[ids] + self.hop_round) % self.band_count
             band = _tensor(b,self.device)
             uid = _tensor(ids,self.device)
-            sound_time = slot + self._sounding_symbol_offset
-            h = self.channel.links(self.serv_t[uid,None], uid[:,None],
-                                   2*band[:,None]+self.point, sound_time)
-            if self.sounding is not None and self.srs_csi == "rce":
-                h = self.sounding.observe(self, ids, b, slot, h)
-            elif self.error_scale:
-                rms = h.abs().square().mean((-1,-2),keepdim=True).sqrt()
-                error = torch.randn(h.shape,device=self.device,dtype=h.dtype,generator=self.generator)
-                h = h + rms * self.error_scale * error
-            # A two-frequency wideband precoder; repeated rank changes at a
-            # given band use the same reported eigenbasis until the next visit.
-            if self.mu_irc or h.shape[-2] == 256:
-                from .r19_mu_radio import sounding_beam_energy
-                energy = sounding_beam_energy(h)
+            use_cache = self._srs_cache is not None and self.rank_policy == "capacity"
+            cache_key = ((self._srs_cache_prefix, int(slot), int(self._sounding_group), int(self.hop_round))
+                         if use_cache else None)
+            cached = None
+            if use_cache:
+                with _SRS_CACHE_LOCK:
+                    cached = self._srs_cache.get(cache_key)
+            if cached is not None:
+                if self.sounding is not None and self.srs_csi == "rce":
+                    self.sounding.energy[ids] += cached["energy_delta"]
+                    self.sounding.count[ids] += 1
+                    self.sounding.cross_links += cached["cross_links_delta"]
+                    self.sounding.cap_count += cached["cap_count_delta"]
+                    self.sounding.last_variance = cached["last_variance"].to(self.device)
                 if self.mu_irc:
-                    self.spatial_srs[ids, b] = energy.cpu().numpy()
-                else:
+                    self.spatial_srs[ids, b] = cached["spatial_srs"]
+                elif cached["su_rx_directions"] is not None:
                     if self.su_rx_directions is None:
                         self.su_rx_directions = torch.zeros((self.users, self.band_count, 8), dtype=torch.long,
                                                              device=self.device)
-                    self.su_rx_directions[uid, band] = energy.argsort(dim=-1, descending=True, stable=True)[:, :8]
-            h = h.to(torch.complex128)
-            gram = h.mH @ h
-            if self.rank_policy != "capacity":
-                gram = _denoise_gram(gram, self.error_scale**2)
-            weights = _tensor(self.subwidth[b] / self.band_prbs[b,None],self.device)
-            if self.precoding == "codebook":
-                from .r19_ul_codebook import select_tpmi
-                gram_eff = gram
-                if self.rank_policy != "capacity":
-                    cells = self.serving[ids]
-                    age = (slot - self._loss_slot[cells,b]).clip(0)
-                    observed = (self._loss_slot[cells,b] >= 0) & (self._loss_slot[cells,b] < calendar_slot)
-                    correction = self._loss_db[cells,b] * (np.exp(-age/40.) * observed)[:,None]
-                    gram_eff = gram / _tensor(10**(correction/10),self.device)[:,:,None,None]
-                prb_ratio = _tensor(self.prb_w[ids,b] / self.noise_w, self.device)
-                rank_beams, tpmi_indices, scores, pred = select_tpmi(
-                    gram_eff, weights, prb_ratio,
-                    subset=self.codebook_subset, full_power_mode=self.full_power_mode,
-                )
-                self.rank_beam[uid, band] = rank_beams
-                self.tpmi[ids, b] = tpmi_indices.cpu().numpy()
-                self.beam[uid, band] = rank_beams[:, 3]
-                self.pred[ids, b] = pred.cpu().numpy()
-                if self.mu_prediction is not None:
-                    self.mu_prediction.publish(ids, b, h, self.beam[uid, band], self.spatial_srs[ids, b],
-                                               self.prb_w[ids, b] / self.noise_w, slot,
-                                               covariance=self.mu_covariance.snapshot(calendar_slot),
-                                               rank_beams=rank_beams)
-                if self.rank_policy == "capacity":
-                    value, rank = scores.max(1)
-                    self.rank[ids,b] = rank.cpu().numpy()+1
-                    self.rates[ids,b] = value.cpu().numpy()
+                    self.su_rx_directions[uid, band] = cached["su_rx_directions"].to(self.device)
+                self.beam[uid, band] = cached["beam"].to(self.device)
+                if self.precoding == "codebook":
+                    rank_beams = cached["rank_beam"].to(self.device)
+                    self.rank_beam[uid, band] = rank_beams
+                    self.tpmi[ids, b] = cached["tpmi"]
                 else:
-                    feasible = self._rank_goodput(self.pred[ids,b], b, ids)
-                    best = feasible.argmax(1)
-                    self.rank[ids,b] = best + 1
-                    self.rates[ids,b] = feasible[np.arange(len(b)),best]
+                    rank_beams = None
+                self.pred[ids, b] = cached["pred"]
+                self.rank[ids, b] = cached["rank"]
+                self.rates[ids, b] = cached["rates"]
+                if self.mu_prediction is not None:
+                    h_pub = cached["h_cpu"].to(self.device, dtype=torch.complex128)
+                    pub_kw = {"rank_beams": rank_beams} if self.precoding == "codebook" else {}
+                    self.mu_prediction.publish(ids, b, h_pub, self.beam[uid, band], self.spatial_srs[ids, b],
+                                               self.prb_w[ids, b] / self.noise_w, slot,
+                                               covariance=self.mu_covariance.snapshot(calendar_slot), **pub_kw)
+                self._deferred_rng_state = cached["rng_state"]
             else:
-                _, vectors = torch.linalg.eigh((gram*weights[:,:,None,None]).sum(1))
-                vectors = vectors.flip(-1)
-                self.beam[uid,band] = vectors.to(self.beam.dtype)
-                if self.mu_prediction is not None:
-                    self.mu_prediction.publish(ids, b, h, self.beam[uid, band], self.spatial_srs[ids, b],
-                                               self.prb_w[ids, b] / self.noise_w, slot,
-                                               covariance=self.mu_covariance.snapshot(calendar_slot))
-                gain = vectors.mH[:,None] @ gram @ vectors[:,None]
-                gain *= _tensor(self.prb_w[ids,b]/self.noise_w,self.device)[:,None,None,None]
+                if self._deferred_rng_state is not None:
+                    self.generator.set_state(self._deferred_rng_state)
+                    self._deferred_rng_state = None
+                track_sounding = use_cache and self.sounding is not None and self.srs_csi == "rce"
+                if track_sounding:
+                    prev_energy = self.sounding.energy[ids].copy()
+                    prev_cross = self.sounding.cross_links
+                    prev_cap = self.sounding.cap_count
+                sound_time = slot + self._sounding_symbol_offset
+                h = self.channel.links(self.serv_t[uid,None], uid[:,None],
+                                       2*band[:,None]+self.point, sound_time)
+                if self.sounding is not None and self.srs_csi == "rce":
+                    h = self.sounding.observe(self, ids, b, slot, h)
+                elif self.error_scale:
+                    rms = h.abs().square().mean((-1,-2),keepdim=True).sqrt()
+                    error = torch.randn(h.shape,device=self.device,dtype=h.dtype,generator=self.generator)
+                    h = h + rms * self.error_scale * error
+                h_raw = h if use_cache else None
+                # A two-frequency wideband precoder; repeated rank changes at a
+                # given band use the same reported eigenbasis until the next visit.
+                if self.mu_irc or h.shape[-2] == 256:
+                    from .r19_mu_radio import sounding_beam_energy
+                    energy = sounding_beam_energy(h)
+                    if self.mu_irc:
+                        self.spatial_srs[ids, b] = energy.cpu().numpy()
+                    else:
+                        if self.su_rx_directions is None:
+                            self.su_rx_directions = torch.zeros((self.users, self.band_count, 8), dtype=torch.long,
+                                                                 device=self.device)
+                        self.su_rx_directions[uid, band] = energy.argsort(dim=-1, descending=True, stable=True)[:, :8]
+                h = h.to(torch.complex128)
+                gram = h.mH @ h
                 if self.rank_policy != "capacity":
-                    # A report can use physical residuals observed strictly before its
-                    # release slot. The driver publishes feedback and plans the next
-                    # grant before observing its PUSCH. Decay stale dB loss over 8 UL slots.
-                    cells = self.serving[ids]
-                    age = (slot - self._loss_slot[cells,b]).clip(0)
-                    observed = (self._loss_slot[cells,b] >= 0) & (self._loss_slot[cells,b] < calendar_slot)
-                    correction = self._loss_db[cells,b] * (np.exp(-age/40.) * observed)[:,None]
-                    gain /= _tensor(10**(correction/10),self.device)[:,:,None,None]
-                scores = []
-                for r in range(1,5):
-                    gram_r = gain[..., :r, :r] / r
-                    block = gram_r + torch.eye(r,dtype=gain.dtype,device=self.device)
-                    # Predicted post-MMSE SINR on the measured serving link, allowing
-                    # interlayer leakage at either sampled frequency. Cross-cell
-                    # loading is unknown at SRS time and absent from this forecast.
-                    inverse = torch.linalg.inv(block)
-                    response = (gram_r @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.)
-                    sinr = response / inverse.diagonal(dim1=-2, dim2=-1).real
-                    scores.append(((torch.log1p(sinr) / np.log(2.)).sum(-1)*weights).sum(-1))
-                    self.pred[ids,b,r-1,:,:r] = sinr.float().cpu().numpy()
-                if self.rank_policy == "capacity":
-                    scores = torch.stack(scores,dim=1)
-                    value, rank = scores.max(1)
-                    self.rank[ids,b] = rank.cpu().numpy()+1
-                    self.rates[ids,b] = value.cpu().numpy()
+                    gram = _denoise_gram(gram, self.error_scale**2)
+                weights = _tensor(self.subwidth[b] / self.band_prbs[b,None],self.device)
+                if self.precoding == "codebook":
+                    from .r19_ul_codebook import select_tpmi
+                    gram_eff = gram
+                    if self.rank_policy != "capacity":
+                        cells = self.serving[ids]
+                        age = (slot - self._loss_slot[cells,b]).clip(0)
+                        observed = (self._loss_slot[cells,b] >= 0) & (self._loss_slot[cells,b] < calendar_slot)
+                        correction = self._loss_db[cells,b] * (np.exp(-age/40.) * observed)[:,None]
+                        gram_eff = gram / _tensor(10**(correction/10),self.device)[:,:,None,None]
+                    prb_ratio = _tensor(self.prb_w[ids,b] / self.noise_w, self.device)
+                    rank_beams, tpmi_indices, scores, pred = select_tpmi(
+                        gram_eff, weights, prb_ratio,
+                        subset=self.codebook_subset, full_power_mode=self.full_power_mode,
+                    )
+                    self.rank_beam[uid, band] = rank_beams
+                    self.tpmi[ids, b] = tpmi_indices.cpu().numpy()
+                    self.beam[uid, band] = rank_beams[:, 3]
+                    self.pred[ids, b] = pred.cpu().numpy()
+                    if self.mu_prediction is not None:
+                        self.mu_prediction.publish(ids, b, h, self.beam[uid, band], self.spatial_srs[ids, b],
+                                                   self.prb_w[ids, b] / self.noise_w, slot,
+                                                   covariance=self.mu_covariance.snapshot(calendar_slot),
+                                                   rank_beams=rank_beams)
+                    if self.rank_policy == "capacity":
+                        value, rank = scores.max(1)
+                        self.rank[ids,b] = rank.cpu().numpy()+1
+                        self.rates[ids,b] = value.cpu().numpy()
+                    else:
+                        feasible = self._rank_goodput(self.pred[ids,b], b, ids)
+                        best = feasible.argmax(1)
+                        self.rank[ids,b] = best + 1
+                        self.rates[ids,b] = feasible[np.arange(len(b)),best]
                 else:
-                    feasible = self._rank_goodput(self.pred[ids,b], b, ids)
-                    best = feasible.argmax(1)
-                    self.rank[ids,b] = best + 1
-                    self.rates[ids,b] = feasible[np.arange(len(b)),best]
+                    _, vectors = torch.linalg.eigh((gram*weights[:,:,None,None]).sum(1))
+                    vectors = vectors.flip(-1)
+                    self.beam[uid,band] = vectors.to(self.beam.dtype)
+                    if self.mu_prediction is not None:
+                        self.mu_prediction.publish(ids, b, h, self.beam[uid, band], self.spatial_srs[ids, b],
+                                                   self.prb_w[ids, b] / self.noise_w, slot,
+                                                   covariance=self.mu_covariance.snapshot(calendar_slot))
+                    gain = vectors.mH[:,None] @ gram @ vectors[:,None]
+                    gain *= _tensor(self.prb_w[ids,b]/self.noise_w,self.device)[:,None,None,None]
+                    if self.rank_policy != "capacity":
+                        # A report can use physical residuals observed strictly before its
+                        # release slot. The driver publishes feedback and plans the next
+                        # grant before observing its PUSCH. Decay stale dB loss over 8 UL slots.
+                        cells = self.serving[ids]
+                        age = (slot - self._loss_slot[cells,b]).clip(0)
+                        observed = (self._loss_slot[cells,b] >= 0) & (self._loss_slot[cells,b] < calendar_slot)
+                        correction = self._loss_db[cells,b] * (np.exp(-age/40.) * observed)[:,None]
+                        gain /= _tensor(10**(correction/10),self.device)[:,:,None,None]
+                    scores = []
+                    for r in range(1,5):
+                        gram_r = gain[..., :r, :r] / r
+                        block = gram_r + torch.eye(r,dtype=gain.dtype,device=self.device)
+                        # Predicted post-MMSE SINR on the measured serving link, allowing
+                        # interlayer leakage at either sampled frequency. Cross-cell
+                        # loading is unknown at SRS time and absent from this forecast.
+                        inverse = torch.linalg.inv(block)
+                        response = (gram_r @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.)
+                        sinr = response / inverse.diagonal(dim1=-2, dim2=-1).real
+                        scores.append(((torch.log1p(sinr) / np.log(2.)).sum(-1)*weights).sum(-1))
+                        self.pred[ids,b,r-1,:,:r] = sinr.float().cpu().numpy()
+                    if self.rank_policy == "capacity":
+                        scores = torch.stack(scores,dim=1)
+                        value, rank = scores.max(1)
+                        self.rank[ids,b] = rank.cpu().numpy()+1
+                        self.rates[ids,b] = value.cpu().numpy()
+                    else:
+                        feasible = self._rank_goodput(self.pred[ids,b], b, ids)
+                        best = feasible.argmax(1)
+                        self.rank[ids,b] = best + 1
+                        self.rates[ids,b] = feasible[np.arange(len(b)),best]
+                if use_cache:
+                    entry = dict(
+                        h_cpu=h_raw.detach().cpu(),
+                        spatial_srs=self.spatial_srs[ids, b].copy() if self.mu_irc else None,
+                        su_rx_directions=(self.su_rx_directions[uid, band].detach().cpu()
+                                          if (not self.mu_irc and self.su_rx_directions is not None) else None),
+                        beam=self.beam[uid, band].detach().cpu(),
+                        rank_beam=(self.rank_beam[uid, band].detach().cpu()
+                                   if self.precoding == "codebook" else None),
+                        tpmi=self.tpmi[ids, b].copy() if self.precoding == "codebook" else None,
+                        pred=self.pred[ids, b].copy(),
+                        rank=self.rank[ids, b].copy(),
+                        rates=self.rates[ids, b].copy(),
+                        rng_state=self.generator.get_state().cpu(),
+                    )
+                    if track_sounding:
+                        entry.update(
+                            energy_delta=(self.sounding.energy[ids] - prev_energy).copy(),
+                            cross_links_delta=int(self.sounding.cross_links - prev_cross),
+                            cap_count_delta=int(self.sounding.cap_count - prev_cap),
+                            last_variance=self.sounding.last_variance.detach().cpu(),
+                        )
+                    with _SRS_CACHE_LOCK:
+                        self._srs_cache[cache_key] = entry
             self.available[ids,b] = True
             self.last_report[ids,b] = slot
             self.srs_reports += len(ids)

@@ -618,6 +618,8 @@ def _init_process_worker(init_lock, torch_threads: int) -> None:
 
 def _process_worker_task(task: dict):
     """Picklable top-level worker executing one seed or mode-shard in a spawned process."""
+    from sls.r19_receiver import srs_report_cache
+
     seed = task["seed"]
     modes_to_run = task["modes"]
     paths = task["paths"]
@@ -641,6 +643,8 @@ def _process_worker_task(task: dict):
 
     channel = None
     done_rows = {}
+    use_srs_cache = config.rank_policy == "capacity"
+    srs_cache = {} if use_srs_cache else None
     try:
         lock = _WORKER_INIT_LOCK if _WORKER_INIT_LOCK is not None else _null_context()
         with lock:
@@ -659,38 +663,44 @@ def _process_worker_task(task: dict):
                 torch.cuda.synchronize(dev)
                 torch.cuda.empty_cache()
 
+        active_srs_mode = None
         for srs, dmrs in modes_to_run:
             if cached_fps.get((srs, dmrs)) == fingerprint:
                 continue
-            row = simulate(
-                seed,
-                config.warmup_slots,
-                config.measurement_slots,
-                config.device,
-                link,
-                config.channel_model,
-                net_cfg,
-                config.rank_policy,
-                config.only_full,
-                config.probe_slots,
-                config.trace_slots,
-                config.pf_admission,
-                config.outdoor_only,
-                config.outdoor_mixed_speeds,
-                srs,
-                dmrs,
-                channel,
-                config.dmrs_model,
-                config.rank1_rescue,
-                config.mu_irc,
-                config.srs_model,
-                config.mu_prediction,
-                dmrs_symbols=config.dmrs_symbols,
-                precoding=config.precoding,
-                codebook_subset=config.codebook_subset,
-                full_power_mode=config.full_power_mode,
-                ruu_mode=config.ruu_mode,
-            )
+            if use_srs_cache and srs != active_srs_mode:
+                srs_cache.clear()
+                active_srs_mode = srs
+            cache_ctx = srs_report_cache(srs_cache) if use_srs_cache else _null_context()
+            with cache_ctx:
+                row = simulate(
+                    seed,
+                    config.warmup_slots,
+                    config.measurement_slots,
+                    config.device,
+                    link,
+                    config.channel_model,
+                    net_cfg,
+                    config.rank_policy,
+                    config.only_full,
+                    config.probe_slots,
+                    config.trace_slots,
+                    config.pf_admission,
+                    config.outdoor_only,
+                    config.outdoor_mixed_speeds,
+                    srs,
+                    dmrs,
+                    channel,
+                    config.dmrs_model,
+                    config.rank1_rescue,
+                    config.mu_irc,
+                    config.srs_model,
+                    config.mu_prediction,
+                    dmrs_symbols=config.dmrs_symbols,
+                    precoding=config.precoding,
+                    codebook_subset=config.codebook_subset,
+                    full_power_mode=config.full_power_mode,
+                    ruu_mode=config.ruu_mode,
+                )
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
             row.update(signature=signatures[srs, dmrs], drop_fingerprint_sha256=fingerprint)
@@ -705,6 +715,8 @@ def _process_worker_task(task: dict):
                 )
         return seed, fingerprint, done_rows
     finally:
+        if srs_cache is not None:
+            srs_cache.clear()
         if channel is not None:
             channel = None
             if dev.type == "cuda":
@@ -777,7 +789,7 @@ def _prewarm_device_caches(channel, config: SimulationConfig, num_cells: int) ->
             _training_pilots(widths, num_cells, slot_in_frame, dev, config.dmrs_symbols, config.ruu_mode)
     if config.mu_irc or config.dmrs_model == "nr_ls":
         from sls.r19_dmrs import dmrs_ls_projections, dmrs_pilot_symbols
-        from sls.r19_soft_qam import _awgn_curve, _constants, _piecewise_nodes, _stacked_bit_indices
+        from sls.r19_soft_qam import _awgn_curve, _constants, _pam_tree_signs, _piecewise_nodes, _stacked_bit_indices
 
         for slot_in_frame in range(20):
             dmrs_pilot_symbols(widths, num_cells, slot_in_frame, dev)
@@ -786,7 +798,9 @@ def _prewarm_device_caches(channel, config: SimulationConfig, num_cells: int) ->
             _piecewise_nodes(dev, dtype)
             for order in (2, 4, 6):
                 _constants(order, dev, dtype)
-                _stacked_bit_indices(order, dev, dtype)
+                if order in (4, 6):
+                    _pam_tree_signs(order, dev, dtype)
+                    _stacked_bit_indices(order, dev, dtype)
         for order in (2, 4, 6):
             _awgn_curve(order, dev, True)
     if config.srs_model == "pilot_ls":
@@ -1038,6 +1052,7 @@ def _run_thread_modes(
                 )
         cached_drops = {row["drop_fingerprint_sha256"] for row in cached.values() if row is not None}
         channel = None
+        srs_caches = {}
         try:
             if len(cached_drops) != 1 or len(cached) != len(modes) or any(row is None for row in cached.values()):
                 channel = draw_channel(
@@ -1064,7 +1079,11 @@ def _run_thread_modes(
                     pending.append((srs, dmrs))
 
             if pending:
+                from sls.r19_receiver import srs_report_cache
+
                 abort = threading.Event()
+                use_srs_cache = config.rank_policy == "capacity"
+                srs_caches = {srs: {} for srs, _ in pending} if use_srs_cache else {}
 
                 def _run_mode(srs: str, dmrs: str, shared_channel):
                     if abort.is_set():
@@ -1073,35 +1092,37 @@ def _run_thread_modes(
                         # Share the default CUDA stream so PyTorch reuses a single caching
                         # allocator pool across worker threads while overlapping CPU
                         # scheduling/NumPy work with GPU kernel execution.
-                        row = simulate(
-                            seed,
-                            config.warmup_slots,
-                            config.measurement_slots,
-                            config.device,
-                            link,
-                            config.channel_model,
-                            net_cfg,
-                            config.rank_policy,
-                            config.only_full,
-                            config.probe_slots,
-                            config.trace_slots,
-                            config.pf_admission,
-                            config.outdoor_only,
-                            config.outdoor_mixed_speeds,
-                            srs,
-                            dmrs,
-                            shared_channel,
-                            config.dmrs_model,
-                            config.rank1_rescue,
-                            config.mu_irc,
-                            config.srs_model,
-                            config.mu_prediction,
-                            dmrs_symbols=config.dmrs_symbols,
-                            precoding=config.precoding,
-                            codebook_subset=config.codebook_subset,
-                            full_power_mode=config.full_power_mode,
-                            ruu_mode=config.ruu_mode,
-                        )
+                        cache_ctx = srs_report_cache(srs_caches[srs]) if use_srs_cache else _null_context()
+                        with cache_ctx:
+                            row = simulate(
+                                seed,
+                                config.warmup_slots,
+                                config.measurement_slots,
+                                config.device,
+                                link,
+                                config.channel_model,
+                                net_cfg,
+                                config.rank_policy,
+                                config.only_full,
+                                config.probe_slots,
+                                config.trace_slots,
+                                config.pf_admission,
+                                config.outdoor_only,
+                                config.outdoor_mixed_speeds,
+                                srs,
+                                dmrs,
+                                shared_channel,
+                                config.dmrs_model,
+                                config.rank1_rescue,
+                                config.mu_irc,
+                                config.srs_model,
+                                config.mu_prediction,
+                                dmrs_symbols=config.dmrs_symbols,
+                                precoding=config.precoding,
+                                codebook_subset=config.codebook_subset,
+                                full_power_mode=config.full_power_mode,
+                                ruu_mode=config.ruu_mode,
+                            )
                         if dev.type == "cuda":
                             torch.cuda.synchronize(dev)
                         row.update(signature=signatures[srs, dmrs], drop_fingerprint_sha256=fingerprint)
@@ -1152,6 +1173,9 @@ def _run_thread_modes(
                                 flush=True,
                             )
         finally:
+            for cache in srs_caches.values():
+                cache.clear()
+            srs_caches.clear()
             if channel is not None:
                 channel = None
                 if dev.type == "cuda":

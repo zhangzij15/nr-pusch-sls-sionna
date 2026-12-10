@@ -123,11 +123,20 @@ class R19Channel:
                                 lsp.pathloss)[0].T
         spread = sc.get_param("cDS")[0] * 1e-9
         self.coupling_loss_db = torch.empty((21, self.users), device=device)
-        # Generate original full-port Sionna rays for small blocks of UE/BS links so
-        # its high-dimensional field and array-offset intermediates stay bounded.
-        for c in range(0, 21, 3):
-            for u in range(0, self.users, 7):
-                cs, us = slice(c, c + 3), slice(u, u + 7)
+        # Generate original full-port Sionna rays for bounded blocks of UE/BS links so
+        # its high-dimensional field and array-offset intermediates stay under ~1.3 GB VRAM.
+        # Covering all 21 sectors per UE block finds the winning serving sector in one pass
+        # without per-block torch.where syncs or redundant pinned home-ray overwrites.
+        zero = frequencies.new_zeros(1)
+        nr = rays.aoa.shape[-1]
+        offsets = frequencies.new_zeros(nr)
+        for i, indices in enumerate((gen._sub_cl_1_ind, gen._sub_cl_2_ind, gen._sub_cl_3_ind)):
+            offsets[indices] = gen._sub_cl_delay_offsets[i]
+        c_step, u_step = (3, 7) if (keep_diffuse_bank and self.users > 105) else (21, 3)
+        for c in range(0, 21, c_step):
+            cs = slice(c, min(c + c_step, 21))
+            for u in range(0, self.users, u_step):
+                us = slice(u, min(u + u_step, self.users))
                 def part(a):
                     return a[:, cs, us].transpose(1, 2)
                 rt = Rays(delays=part(rays.delays), powers=part(rays.powers), aoa=part(rays.aod),
@@ -136,7 +145,6 @@ class R19Channel:
                                part(sc.los_aoa).deg2rad(), part(sc.los_zod).deg2rad(),
                                part(sc.los_zoa).deg2rad(), part(sc.los), part(sc.distance_3d),
                                topology[2][:, us], topology[3][:, cs])
-                zero = frequencies.new_zeros(1)
                 hp = gen._step_11_nlos(part(phi), top, rt, zero)[0, ..., 0]
                 direct = gen._step_11_los(top, zero)[0, :, :, 0, ..., 0]
                 k = part(lsp.k_factor)[0]
@@ -144,13 +152,9 @@ class R19Channel:
                 scale = gain[cs, us].T
                 hp *= (torch.where(los, torch.rsqrt(1 + k), 1.) * scale)[..., None, None, None, None]
                 direct *= (los * torch.sqrt(k / (1 + k)) * scale)[..., None, None]
-                nr = hp.shape[3]
                 strong = (part(rays.strongest_cluster_indices) if rays.strongest_cluster_indices is not None
                           else rt.powers.argsort(-1, descending=True)[..., :2])
                 strongest = torch.zeros_like(rt.powers, dtype=torch.bool).scatter_(3, strong, True)
-                offsets = frequencies.new_zeros(nr)
-                for i, indices in enumerate((gen._sub_cl_1_ind, gen._sub_cl_2_ind, gen._sub_cl_3_ind)):
-                    offsets[indices] = gen._sub_cl_delay_offsets[i]
                 delays = (rt.delays[..., None] + strongest[..., None] * spread[cs, us].T[None, :, :, None, None]
                           * offsets).flatten(-2)[0]
                 velocity = topology[4][:, us, None, None, None, :]
@@ -169,20 +173,34 @@ class R19Channel:
                 ray_gain = hp.abs().square().mean(-1).sum(-1) + direct.abs().square().mean((-1, -2))
                 self.coupling_loss_db[cs, us] = -10. * ray_gain.T.clamp_min(1e-35).log10()
                 best, best_cell = ray_gain.max(dim=1)
-                local_u = torch.where(best > strongest_gain[us])[0]
-                local_c = best_cell[local_u]
-                self.serving[u + local_u] = c + local_c
-                strongest_gain[u + local_u] = best[local_u]
-                if local_u.numel():
+                if c_step >= 21:
+                    self.serving[us] = best_cell
+                    strongest_gain[us] = best
+                    u_local = torch.arange(len(best_cell), device=device)
                     if self.device.type == "cuda":
-                        dst_u = (u + local_u).cpu()
-                        self._home_rays[dst_u] = hp[local_u, local_c].cpu()
-                        self._home_freq[dst_u] = fw[local_u, local_c].cpu()
-                        self._home_omega[dst_u] = omega[local_u, local_c].cpu()
+                        self._home_rays[us].copy_(hp[u_local, best_cell].contiguous())
+                        self._home_freq[us].copy_(fw[u_local, best_cell].contiguous())
+                        self._home_omega[us].copy_(omega[u_local, best_cell].contiguous())
                     else:
-                        self._home_rays[u + local_u] = hp[local_u, local_c]
-                        self._home_freq[u + local_u] = fw[local_u, local_c]
-                        self._home_omega[u + local_u] = omega[local_u, local_c]
+                        self._home_rays[us] = hp[u_local, best_cell]
+                        self._home_freq[us] = fw[u_local, best_cell]
+                        self._home_omega[us] = omega[u_local, best_cell]
+                else:
+                    better = best > strongest_gain[us]
+                    self.serving[us] = torch.where(better, c + best_cell, self.serving[us])
+                    strongest_gain[us] = torch.where(better, best, strongest_gain[us])
+                    local_u = torch.where(better)[0]
+                    if local_u.numel():
+                        local_c = best_cell[local_u]
+                        if self.device.type == "cuda":
+                            dst_u = (u + local_u).cpu()
+                            self._home_rays[dst_u] = hp[local_u, local_c].cpu()
+                            self._home_freq[dst_u] = fw[local_u, local_c].cpu()
+                            self._home_omega[dst_u] = omega[local_u, local_c].cpu()
+                        else:
+                            self._home_rays[u + local_u] = hp[local_u, local_c]
+                            self._home_freq[u + local_u] = fw[local_u, local_c]
+                            self._home_omega[u + local_u] = omega[local_u, local_c]
                 if keep_diffuse_bank:
                     max_doppler = (self.speed_kmh[us] / 3.6 * 2 * math.pi / gen._lambda_0)[:, None, None]
                     group_ids = ((omega / max_doppler + 1.) * (doppler_groups / 2)).long().clamp(0, doppler_groups - 1)

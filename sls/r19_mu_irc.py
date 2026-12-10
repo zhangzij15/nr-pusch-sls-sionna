@@ -52,19 +52,23 @@ def covariance_from_snapshots(samples, *, strata=1, return_sample=False):
     d, n = samples.shape[-2:]
     work_dtype = torch.complex128 if samples.is_complex() else torch.float64
     s = samples.to(work_dtype)
-    sample_cov = (s @ s.mH) / n
-    sample_cov = 0.5 * (sample_cov + sample_cov.mH)
     eye = torch.eye(d, device=samples.device, dtype=work_dtype)
-    scale = sample_cov.diagonal(dim1=-2, dim2=-1).real.mean(-1)
-    anisotropy = (sample_cov - scale[..., None, None] * eye).abs().square().sum((-1, -2))
     norms2 = s.abs().square().sum(-2)
     if strata == 1:
+        sample_cov = (s @ s.mH) / n
+        sample_cov = 0.5 * (sample_cov + sample_cov.mH)
+        scale = sample_cov.diagonal(dim1=-2, dim2=-1).real.mean(-1)
+        anisotropy = (sample_cov - scale[..., None, None] * eye).abs().square().sum((-1, -2))
         variance = ((1. - 1./d) * norms2.square().mean(-1) - anisotropy) / (n - 1)
     else:
-        # Estimate uncertainty *within* each of the equally weighted combs.
-        # A deterministic difference in their mean powers is not sampling noise.
+        # Estimate uncertainty *within* each of the equally weighted combs, and reuse
+        # the comb covariances to form sample_cov = mean(comb_cov) without a second GEMM.
         groups = s.unflatten(-1, (strata, n // strata)).transpose(-3, -2)
         comb_cov = (groups @ groups.mH) / groups.size(-1)
+        sample_cov = comb_cov.mean(-3)
+        sample_cov = 0.5 * (sample_cov + sample_cov.mH)
+        scale = sample_cov.diagonal(dim1=-2, dim2=-1).real.mean(-1)
+        anisotropy = (sample_cov - scale[..., None, None] * eye).abs().square().sum((-1, -2))
         comb_mean = comb_cov.diagonal(dim1=-2, dim2=-1).real.mean(-1)
         comb_anisotropy = (comb_cov - comb_mean[..., None, None] * eye).abs().square().sum((-2, -1))
         fourth = norms2.unflatten(-1, (strata, n // strata)).square().mean(-1)
@@ -77,8 +81,12 @@ def covariance_from_snapshots(samples, *, strata=1, return_sample=False):
     loading = weight * scale.clamp_min(1.) + jitter
     # Always verify the minimum eigenvalue in double precision so numerical
     # cancellation or downcasting cannot violate the unit thermal floor.
-    minimum = torch.linalg.eigvalsh(sample_cov)[..., 0]
-    required = 1. - (1. - weight) * minimum + jitter
+    # When n < d, sample_cov is rank-deficient so lambda_min == 0 identically.
+    if n < d:
+        required = 1. + jitter
+    else:
+        minimum = torch.linalg.eigvalsh(sample_cov)[..., 0]
+        required = 1. - (1. - weight) * minimum + jitter
     loading = torch.maximum(loading, required)
     cov = ((1. - weight[..., None, None]) * sample_cov + loading[..., None, None] * eye).to(samples.dtype)
     weight_out = weight.to(samples.real.dtype)

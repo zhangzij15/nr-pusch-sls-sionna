@@ -456,6 +456,53 @@ class R19ExactChannel(R19Channel):
         flags = torch.stack((even_nz, odd_nz), dim=0).cpu().numpy()
         return np.where(flags[0] & flags[1], 2, np.where(flags[0], 0, np.where(flags[1], 1, -1)))
 
+    def _dmrs_re_phases(self, delays, comb_code, *, parity_grouped=False):
+        """Build single-PRB DMRS RE frequency phases via 1 polar call + complex multiplications.
+
+        Returns [..., 6] (comb 0 or 1) or [..., 12] (comb 2) in natural RE order,
+        or [..., 2, 3] (parity even/odd x 3 REs) when parity_grouped=True for comb 0 or 1.
+        """
+        q1 = self._unit_polar((-2.0 * torch.pi * 15000.0) * delays)
+        s30 = q1 * q1
+        s60 = s30 * s30
+        s60c = s60.conj()
+        if comb_code == 0:
+            p2 = q1 * s60
+            p4 = p2 * s60
+            m1 = q1 * s60c
+            m3 = m1 * s60c
+            m5 = m3 * s60c
+            if parity_grouped:
+                return torch.stack((m5, m1, p2, m3, q1, p4), dim=-1).unflatten(-1, (2, 3))
+            return torch.stack((m5, m3, m1, q1, p2, p4), dim=-1)
+        if comb_code == 1:
+            q1c = q1.conj()
+            p1 = q1c * s60
+            p3 = p1 * s60
+            p5 = p3 * s60
+            m2 = q1c * s60c
+            m4 = m2 * s60c
+            if parity_grouped:
+                return torch.stack((m4, q1c, p3, m2, p1, p5), dim=-1).unflatten(-1, (2, 3))
+            return torch.stack((m4, m2, q1c, p1, p3, p5), dim=-1)
+        q1c = q1.conj()
+        p2 = q1 * s60
+        p4 = p2 * s60
+        m1 = q1 * s60c
+        m3 = m1 * s60c
+        m5 = m3 * s60c
+        p1 = q1c * s60
+        p3 = p1 * s60
+        p5 = p3 * s60
+        m2 = q1c * s60c
+        m4 = m2 * s60c
+        if parity_grouped:
+            return (
+                torch.stack((m5, m1, p2, m3, q1, p4), dim=-1).unflatten(-1, (2, 3)),
+                torch.stack((m4, q1c, p3, m2, p1, p5), dim=-1).unflatten(-1, (2, 3)),
+            )
+        return torch.stack((m5, m4, m3, m2, m1, q1c, q1, p1, p2, p3, p4, p5), dim=-1)
+
     @torch.inference_mode()
     def beamspace_dmrs(self, cells, users, bands, directions, slot, pilots, *, symbol=2, active_comb=None):
         """Propagate precoded pilots [link, half, PRB, TX port, RE] at DMRS symbol(s).
@@ -499,6 +546,7 @@ class R19ExactChannel(R19Channel):
             else:
                 re_slice = slice(comb_code, None, 2)
                 re_per_prb = 6
+            n_re = prbs * re_per_prb
             offset_sub = offset_hz[re_slice]
             is_full_order = grp_np.size == len(c)
             grp_t = None if is_full_order else torch.as_tensor(grp_np, device=self.device, dtype=torch.long)
@@ -509,25 +557,46 @@ class R19ExactChannel(R19Channel):
                 doppler = self._doppler[cell, user]
                 delays = self._delays[cell, user]
                 center = self._freq_br[cell[:, None], user[:, None], f]
-                fields = self._fields[cell, user].unflatten(-1, (2, 4)).transpose(1, 2)
+                fields_flat = self._fields[cell, user]
                 steering, direct = self._selected_beams(cell, user, ids[idx])
                 direct_omega = self._direct_omega[cell, user]
                 los_delays = self._los_delays[cell, user]
                 los_freq = self._los_frequency[cell[:, None], user[:, None], f]
-                delay_angle = 2 * torch.pi * delays[:, :, None] * offset_sub
-                los_delay_angle = 2 * torch.pi * los_delays[:, None] * offset_sub
+
+                re_phase = self._dmrs_re_phases(delays, comb_code)
+                if prbs == 3:
+                    prb_step = self._prb_step[cell, user]
+                    freq_phase = torch.cat(
+                        (re_phase * prb_step.conj()[..., None], re_phase, re_phase * prb_step[..., None]), dim=-1,
+                    )
+                else:
+                    freq_phase = re_phase
+                tp_list = [self._unit_polar(doppler * t_s) for t_s in times]
+                ct = torch.stack([center * tp[:, None, :] for tp in tp_list], dim=1).permute(0, 3, 1, 2)
+                dmrs_v = (ct[..., None] * freq_phase[:, :, None, None, :]).flatten(2)
+                W = (steering[:, :, None, :] * fields_flat.transpose(1, 2)[:, None, :, :]).flatten(1, 2)
+                H_p = (W @ dmrs_v).unflatten(1, (8, 2, 4))
+
                 pilots_blk = pilots[idx]
-                for s_idx, t_s in enumerate(times):
-                    p_sym = pilots_blk if n_sym == 1 else pilots_blk[..., 12 * s_idx:12 * (s_idx + 1)]
-                    tx = p_sym.transpose(-3, -2).flatten(-2)[..., re_slice]
-                    phase = doppler[:, :, None] * t_s - delay_angle
-                    evolution = center[..., None] * self._unit_polar(phase)[:, None]
-                    emission = fields[:, :, None] @ tx[:, None]
-                    received = (steering[:, None, None] @ (emission * evolution[:, None])).transpose(1, 2).flatten(2, 3)
-                    los_phase = direct_omega[:, None] * t_s - los_delay_angle
-                    los_rotation = los_freq[..., None] * self._unit_polar(los_phase)[:, None]
-                    received += (direct[:, None] @ tx) * los_rotation[:, :, None]
-                    res = received.unflatten(-1, (prbs, re_per_prb)).transpose(-3, -2)
+                if n_sym == 1:
+                    tx_b = pilots_blk.transpose(-3, -2).flatten(-2)[..., re_slice].transpose(1, 2).flatten(2)
+                else:
+                    tx0 = pilots_blk[..., :12].transpose(-3, -2).flatten(-2)[..., re_slice]
+                    tx1 = pilots_blk[..., 12:].transpose(-3, -2).flatten(-2)[..., re_slice]
+                    tx_b = torch.stack((tx0, tx1), dim=1).permute(0, 3, 1, 2, 4).flatten(2)
+                rec = (H_p * tx_b[:, None, None, :, :]).sum(dim=3)
+                rec = rec.transpose(1, 2).flatten(1, 2).unflatten(-1, (n_sym, 2, n_re)).permute(0, 2, 3, 1, 4)
+
+                los_da = 2 * torch.pi * los_delays[:, None] * offset_sub
+                lrot = torch.stack(
+                    [los_freq[..., None] * self._unit_polar(direct_omega[:, None] * t_s - los_da)[:, None]
+                     for t_s in times],
+                    dim=1,
+                )
+                rec = rec + (direct @ tx_b).unflatten(-1, (n_sym, 2, n_re)).permute(0, 2, 3, 1, 4) * lrot[:, :, :, None, :]
+                rec_p = rec.unflatten(-1, (prbs, re_per_prb))
+                for s_idx in range(n_sym):
+                    res = rec_p[:, s_idx].transpose(-3, -2)
                     if comb_code == 2:
                         out[idx, ..., 12 * s_idx:12 * (s_idx + 1)] = res
                     else:
@@ -536,7 +605,7 @@ class R19ExactChannel(R19Channel):
 
     @torch.inference_mode()
     def beamspace_slot_observations(self, cells, users, bands, directions, slot, data_symbols,
-                                    ue_pilots, tx_pos, *, dmrs_symbols=1, active_comb=None):
+                                    ue_pilots, tx_pos, *, dmrs_symbols=1, active_comb=None, dmrs_factors=None):
         """Fuse DMRS (1 or 2 sym, single-comb pruned) + data channels into one chunked pass.
 
         ue_pilots has shape [num_active_ue, 2, prbs, 4, 12 * dmrs_symbols] and tx_pos [link]
@@ -544,6 +613,8 @@ class R19ExactChannel(R19Channel):
         data_symbols is either a tuple/list of scalar OFDM symbols (whole_slot=True -> returns
         h_data [len(data_symbols), link, 2, 16, 4]) or a 1D per-link symbol array (whole_slot=False
         -> returns h_data [1, link, 2, 16, 4]).
+        When dmrs_factors=(ue_v, ue_seq) is supplied for Type-1 DMRS, uses the exact factored
+        PRB-steering x (beam-contracted fields * time * intra-PRB RE) contraction.
         """
         c, u, b, ids, pos = (torch.as_tensor(x, device=self.device, dtype=torch.long)
                              for x in (cells, users, bands, directions, tx_pos))
@@ -579,6 +650,10 @@ class R19ExactChannel(R19Channel):
             ue_comb = self._detect_active_comb(ue_pilots, None)
             comb_np = ue_comb[np.asarray(tx_pos, dtype=np.int64)]
 
+        use_type1 = dmrs_factors is not None and prbs in (1, 3)
+        if use_type1:
+            ue_v_all, ue_seq_all = dmrs_factors
+
         for comb_code in (0, 1, 2, -1):
             grp_np = np.flatnonzero(comb_np == comb_code)
             if grp_np.size == 0:
@@ -592,9 +667,20 @@ class R19ExactChannel(R19Channel):
             else:
                 re_slice = None
                 re_per_prb = 0
+            n_re = prbs * re_per_prb
             offset_sub = None if re_slice is None else offset_hz[re_slice]
             is_full_order = grp_np.size == len(c)
             grp_t = None if is_full_order else torch.as_tensor(grp_np, device=self.device, dtype=torch.long)
+
+            up_flat = None
+            if re_slice is not None and not use_type1:
+                if dmrs_symbols == 1:
+                    up_flat = ue_pilots.transpose(-3, -2).flatten(-2)[..., re_slice].transpose(1, 2).contiguous().flatten(2)
+                else:
+                    up0 = ue_pilots[..., :12].transpose(-3, -2).flatten(-2)[..., re_slice]
+                    up1 = ue_pilots[..., 12:].transpose(-3, -2).flatten(-2)[..., re_slice]
+                    up_flat = torch.stack((up0, up1), dim=1).permute(0, 3, 1, 2, 4).contiguous().flatten(2)
+
             for start in range(0, grp_np.size, 256):
                 idx = slice(start, start + 256) if is_full_order else grp_t[start:start + 256]
                 cell, user = c[idx], u[idx]
@@ -606,49 +692,135 @@ class R19ExactChannel(R19Channel):
                 direct_omega = self._direct_omega[cell, user]
                 los_freq = self._los_frequency[cell[:, None], user[:, None], f]
 
-                # 1) Data strata using the already-loaded beamspace tensors.
-                pilot_center = center * self._unit_polar(doppler * pilot_time)[:, None, :]
+                tp0 = self._unit_polar(doppler * pilot_time)
+                pilot_center = center * tp0[:, None, :]
                 los_pilot_center = los_freq * self._unit_polar(direct_omega * pilot_time)[:, None]
-                if multi_strata:
-                    delta_phase = self._unit_polar(doppler[:, None, :] * delta_times[None, :, None])
-                    data_freq = (pilot_center[:, :, None, :] * delta_phase[:, None, :, :]).permute(0, 3, 2, 1)
-                    tx_data = (data_freq[..., None] * fields_flat[:, :, None, None, :]).flatten(2)
-                    h_blk = (steering @ tx_data).unflatten(-1, (n_strata, 2, 2, 4)).permute(2, 0, 3, 4, 1, 5).flatten(3, 4)
-                    los_delta = self._unit_polar(direct_omega[:, None] * delta_times[None, :])
-                    los_data = (los_pilot_center[:, :, None] * los_delta[:, None, :]).permute(2, 0, 1)
-                    h_data[:, idx] = h_blk + direct[None, :, None, :, :] * los_data[:, :, :, None, None]
-                else:
-                    dt_blk = delta_time_all[idx]
-                    data_freq = pilot_center * self._unit_polar(doppler * dt_blk)[:, None, :]
-                    tx_data = (data_freq.transpose(1, 2)[..., None] * fields_flat[:, :, None, :]).flatten(-2)
-                    h_blk = (steering @ tx_data).unflatten(-1, (2, 2, 4)).permute(0, 2, 3, 1, 4).flatten(2, 3)
-                    los_data = los_pilot_center * self._unit_polar(direct_omega[:, None] * dt_blk)
-                    h_data[0, idx] = h_blk + direct[:, None] * los_data[:, :, None, None]
 
-                # 2) DMRS symbol(s) with single-comb zero-RE pruning.
-                if re_slice is None:
-                    continue
-                delays = self._delays[cell, user]
-                los_delays = self._los_delays[cell, user]
-                delay_angle = 2 * torch.pi * delays[:, :, None] * offset_sub
-                los_delay_angle = 2 * torch.pi * los_delays[:, None] * offset_sub
-                fields_dmrs = fields_flat.unflatten(-1, (2, 4)).transpose(1, 2)
-                pilots_blk = ue_pilots[pos[idx]]
-                for s_idx, t_s in enumerate(dmrs_times):
-                    p_sym = pilots_blk if dmrs_symbols == 1 else pilots_blk[..., 12 * s_idx:12 * (s_idx + 1)]
-                    tx = p_sym.transpose(-3, -2).flatten(-2)[..., re_slice]
-                    phase = doppler[:, :, None] * t_s - delay_angle
-                    evolution = center[..., None] * self._unit_polar(phase)[:, None]
-                    emission = fields_dmrs[:, :, None] @ tx[:, None]
-                    received = (steering[:, None, None] @ (emission * evolution[:, None])).transpose(1, 2).flatten(2, 3)
-                    los_phase = direct_omega[:, None] * t_s - los_delay_angle
-                    los_rotation = los_freq[..., None] * self._unit_polar(los_phase)[:, None]
-                    received += (direct[:, None] @ tx) * los_rotation[:, :, None]
-                    res = received.unflatten(-1, (prbs, re_per_prb)).transpose(-3, -2)
-                    if comb_code == 2:
-                        dmrs_out[idx, ..., 12 * s_idx:12 * (s_idx + 1)] = res
+                if re_slice is None or use_type1:
+                    # 1) Data strata using the already-loaded beamspace tensors.
+                    if multi_strata:
+                        delta_phase = self._unit_polar(doppler[:, None, :] * delta_times[None, :, None])
+                        data_freq = (pilot_center[:, :, None, :] * delta_phase[:, None, :, :]).permute(0, 3, 2, 1)
+                        tx_data = (data_freq[..., None] * fields_flat[:, :, None, None, :]).flatten(2)
+                        h_blk = (steering @ tx_data).unflatten(-1, (n_strata, 2, 2, 4)).permute(2, 0, 3, 4, 1, 5).flatten(3, 4)
+                        los_delta = self._unit_polar(direct_omega[:, None] * delta_times[None, :])
+                        los_data = (los_pilot_center[:, :, None] * los_delta[:, None, :]).permute(2, 0, 1)
+                        h_data[:, idx] = h_blk + direct[None, :, None, :, :] * los_data[:, :, :, None, None]
                     else:
-                        dmrs_out[idx, ..., 12 * s_idx + comb_code:12 * (s_idx + 1):2] = res
+                        dt_blk = delta_time_all[idx]
+                        data_freq = pilot_center * self._unit_polar(doppler * dt_blk)[:, None, :]
+                        tx_data = (data_freq.transpose(1, 2)[..., None] * fields_flat[:, :, None, :]).flatten(-2)
+                        h_blk = (steering @ tx_data).unflatten(-1, (2, 2, 4)).permute(0, 2, 3, 1, 4).flatten(2, 3)
+                        los_data = los_pilot_center * self._unit_polar(direct_omega[:, None] * dt_blk)
+                        h_data[0, idx] = h_blk + direct[:, None] * los_data[:, :, None, None]
+
+                    if re_slice is None:
+                        continue
+
+                    # 2) Type-1 DMRS exact factored PRB-steering x (fields@v * ct * re_qp) contraction.
+                    delays = self._delays[cell, user]
+                    los_delays = self._los_delays[cell, user]
+                    pos_b = pos[idx]
+                    if prbs == 3:
+                        prb_step = self._prb_step[cell, user]
+                        A_prb = torch.cat(
+                            (steering * prb_step.conj()[:, None, :], steering, steering * prb_step[:, None, :]), dim=1,
+                        )
+                    else:
+                        A_prb = steering
+                    if dmrs_symbols == 1:
+                        ct = pilot_center.transpose(1, 2)[:, :, None, :]
+                    else:
+                        tp1 = self._unit_polar(doppler * dmrs_times[1])
+                        ct = torch.stack((pilot_center, center * tp1[:, None, :]), dim=1).permute(0, 3, 1, 2)
+                    fields_24 = fields_flat.unflatten(-1, (2, 4)).flatten(1, 2)
+                    if comb_code == 2:
+                        re_pair = self._dmrs_re_phases(delays, 2, parity_grouped=True)
+                        sub_combs = ((0, re_pair[0]), (1, re_pair[1]))
+                    else:
+                        sub_combs = ((comb_code, self._dmrs_re_phases(delays, comb_code, parity_grouped=True)),)
+                    for c_sub, re_qp in sub_combs:
+                        v_b = ue_v_all[pos_b, c_sub]
+                        f_eff = (fields_24 @ v_b).unflatten(1, (-1, 2)).unflatten(-1, (dmrs_symbols, 2))
+                        D_mat = ((f_eff[:, :, :, :, None, :] * ct[:, :, None, :, :, None])[..., None]
+                                 * re_qp[:, :, None, None, None, :, :]).flatten(2)
+                        rec = (A_prb @ D_mat).unflatten(1, (prbs, 8)).unflatten(-1, (2, dmrs_symbols, 2, 2, 3))
+                        rec = rec.permute(0, 1, 4, 5, 3, 2, 7, 6).flatten(4, 5)
+                        seq_b = ue_seq_all[pos_b, c_sub]
+                        rec = (rec * seq_b[:, :, :, :, None, :, :]).flatten(-2)
+
+                        los_dir = (direct @ v_b).unflatten(-1, (dmrs_symbols, 2)).permute(0, 2, 1, 3)
+                        los_da = 2 * torch.pi * los_delays[:, None] * offset_hz[c_sub::2]
+                        lrot = torch.stack(
+                            [los_freq[..., None] * self._unit_polar(direct_omega[:, None] * t_s - los_da)[:, None]
+                             for t_s in dmrs_times],
+                            dim=1,
+                        ).unflatten(-1, (prbs, 3, 2)).permute(0, 3, 1, 2, 4, 5)
+                        los_term = (los_dir[:, None, :, None, :, None, :]
+                                    * (lrot * seq_b)[:, :, :, :, None, :, :]).flatten(-2)
+                        rec = (rec + los_term).permute(0, 3, 1, 4, 2, 5)
+                        for s_idx in range(dmrs_symbols):
+                            dmrs_out[idx, ..., 12 * s_idx + c_sub:12 * (s_idx + 1):2] = rec[..., s_idx, :]
+                else:
+                    # General arbitrary-pilot path: fuse Data + DMRS into ONE wide GEMM W @ V.
+                    delays = self._delays[cell, user]
+                    los_delays = self._los_delays[cell, user]
+                    if multi_strata:
+                        delta_phase = self._unit_polar(doppler[:, None, :] * delta_times[None, :, None])
+                        data_v = (pilot_center[:, :, None, :] * delta_phase[:, None, :, :]).permute(0, 3, 2, 1).flatten(2)
+                        los_delta = self._unit_polar(direct_omega[:, None] * delta_times[None, :])
+                        los_data = (los_pilot_center[:, :, None] * los_delta[:, None, :]).permute(2, 0, 1)
+                    else:
+                        dt_blk = delta_time_all[idx]
+                        data_v = (pilot_center * self._unit_polar(doppler * dt_blk)[:, None, :]).transpose(1, 2)
+                        los_data = los_pilot_center * self._unit_polar(direct_omega[:, None] * dt_blk)
+
+                    re_phase = self._dmrs_re_phases(delays, comb_code)
+                    if prbs == 3:
+                        prb_step = self._prb_step[cell, user]
+                        freq_phase = torch.cat(
+                            (re_phase * prb_step.conj()[..., None], re_phase, re_phase * prb_step[..., None]), dim=-1,
+                        )
+                    else:
+                        freq_phase = re_phase
+                    if dmrs_symbols == 1:
+                        ct = pilot_center.transpose(1, 2)[:, :, None, :]
+                    else:
+                        tp1 = self._unit_polar(doppler * dmrs_times[1])
+                        ct = torch.stack((pilot_center, center * tp1[:, None, :]), dim=1).permute(0, 3, 1, 2)
+                    dmrs_v = (ct[..., None] * freq_phase[:, :, None, None, :]).flatten(2)
+                    n_data_cols = data_v.size(-1)
+                    W = (steering[:, :, None, :] * fields_flat.transpose(1, 2)[:, None, :, :]).flatten(1, 2)
+                    H_all = W @ torch.cat((data_v, dmrs_v), dim=-1)
+
+                    if multi_strata:
+                        H_d = H_all[:, :, :n_data_cols].unflatten(1, (8, 2, 4)).unflatten(-1, (n_strata, 2))
+                        h_blk = H_d.permute(4, 0, 5, 2, 1, 3).flatten(3, 4)
+                        h_data[:, idx] = h_blk + direct[None, :, None, :, :] * los_data[:, :, :, None, None]
+                    else:
+                        H_d = H_all[:, :, :n_data_cols].unflatten(1, (8, 2, 4))
+                        h_blk = H_d.permute(0, 4, 2, 1, 3).flatten(2, 3)
+                        h_data[0, idx] = h_blk + direct[:, None] * los_data[:, :, None, None]
+
+                    H_p = H_all[:, :, n_data_cols:].unflatten(1, (8, 2, 4))
+                    tx_b = up_flat[pos[idx]]
+                    rec = (H_p * tx_b[:, None, None, :, :]).sum(dim=3)
+                    rec = rec.transpose(1, 2).flatten(1, 2).unflatten(-1, (dmrs_symbols, 2, n_re)).permute(0, 2, 3, 1, 4)
+
+                    los_da = 2 * torch.pi * los_delays[:, None] * offset_sub
+                    lrot = torch.stack(
+                        [los_freq[..., None] * self._unit_polar(direct_omega[:, None] * t_s - los_da)[:, None]
+                         for t_s in dmrs_times],
+                        dim=1,
+                    )
+                    rec = rec + (direct @ tx_b).unflatten(-1, (dmrs_symbols, 2, n_re)).permute(0, 2, 3, 1, 4) * lrot[:, :, :, None, :]
+                    rec_p = rec.unflatten(-1, (prbs, re_per_prb))
+                    for s_idx in range(dmrs_symbols):
+                        res = rec_p[:, s_idx].transpose(-3, -2)
+                        if comb_code == 2:
+                            dmrs_out[idx, ..., 12 * s_idx:12 * (s_idx + 1)] = res
+                        else:
+                            dmrs_out[idx, ..., 12 * s_idx + comb_code:12 * (s_idx + 1):2] = res
         return h_data, dmrs_out
 
     @torch.inference_mode()
@@ -670,30 +842,54 @@ class R19ExactChannel(R19Channel):
         Linear contraction gives exactly H(f)X(f) projected over all tones,
         without materializing the full [link,tone,256,4] channel.
         """
-        c_cpu = _as_cpu_long(cells)
-        u_cpu = _as_cpu_long(users)
         c, u = (torch.as_tensor(v, dtype=torch.long, device=self.device) for v in (cells, users))
         freq = torch.as_tensor(frequency_hz, dtype=torch.float32, device=self.device)
-        result = pilots.new_empty((len(c), 256, projection.shape[-1]))
+        n_stat = projection.shape[-1]
+        result = pilots.new_empty((len(c), 256, n_stat))
+        if len(c) == 0:
+            return result
         t = symbol_slot * .0005
         is_cuda = self.device.type == "cuda"
+        if is_cuda:
+            # Reconstruct angular steering directly on GPU from separable _beam_rows/_beam_cols
+            # to eliminate ~240 MB/slot PCIe transfers of _steer_cpu/_direct_cpu.
+            self._prepare_beamspace()
+            chunk = 48
+            for i in range(0, len(c), chunk):
+                block = slice(i, i + chunk)
+                cell, user = c[block], u[block]
+                phase = (self._doppler[cell, user, :, None] * t
+                         - (2 * torch.pi * self._delays[cell, user, :, None]) * freq)
+                evolution = self._unit_polar(phase)
+                xp = (pilots[block, :, :, None] * projection[block, :, None, :]).flatten(2)
+                e_xp = (evolution @ xp).unflatten(-1, (4, n_stat))
+                fields = self._fields[cell, user].unflatten(-1, (2, 4))
+                comp = (fields @ e_xp).flatten(2)
+                rows = self._beam_rows[cell, user]
+                cols = self._beam_cols[cell, user]
+                steer_ang = (rows[:, :, None, :] * cols[:, None, :, :]).flatten(1, 2)
+                rec_ang = (steer_ang @ comp).unflatten(-1, (2, n_stat)).transpose(1, 2)
+                los_phase = (self._direct_omega[cell, user, None] * t
+                             - (2 * torch.pi * self._los_delays[cell, user, None]) * (freq - self.center_hz[0]))
+                los = self._unit_polar(los_phase)
+                los_symbols = (pilots[block] * los[..., None]).transpose(-1, -2) @ projection[block]
+                los_ang = self._beam_direct[cell, user] @ los_symbols[:, None, :, :]
+                tot_ang = (rec_ang + los_ang).unflatten(2, (8, 16))
+                result[block] = torch.fft.ifft2(tot_ang, dim=(2, 3), norm="ortho").flatten(1, 3)
+            return result
         for i in range(0, len(c), 12):
             block = slice(i, i + 12)
             cell, user = c[block], u[block]
             phase = (self._doppler[cell, user, :, None] * t
                      - (2 * torch.pi * self._delays[cell, user, :, None]) * freq)
             evolution = self._unit_polar(phase)
-            fields = self._fields[cell, user].unflatten(-1, (2, 4)).permute(0, 2, 1, 3)
-            emitted = fields @ pilots[block, None].transpose(-2, -1)
-            compressed = (emitted * evolution[:, None]) @ projection[block, None]
-            if is_cuda:
-                cc, uc = c_cpu[block], u_cpu[block]
-                steering = self._steer_cpu[cc, uc].to(self.device, non_blocking=True).transpose(-1, -2)
-                direct0 = self._direct_cpu[cc, uc, 0].to(self.device, non_blocking=True).unflatten(-1, (256, 4))
-            else:
-                steering = self._steer_cpu[cell, user].transpose(-1, -2)
-                direct0 = self._direct_cpu[cell, user, 0].unflatten(-1, (256, 4))
-            received = (steering[:, None] @ compressed).flatten(1, 2)
+            xp = (pilots[block, :, :, None] * projection[block, :, None, :]).flatten(2)
+            e_xp = (evolution @ xp).unflatten(-1, (4, n_stat))
+            fields = self._fields[cell, user].unflatten(-1, (2, 4))
+            comp = (fields @ e_xp).flatten(2)
+            steering = self._steer_cpu[cell, user].transpose(-1, -2)
+            direct0 = self._direct_cpu[cell, user, 0].unflatten(-1, (256, 4))
+            received = (steering @ comp).unflatten(-1, (2, n_stat)).transpose(1, 2).flatten(1, 2)
             # _direct[...,0] includes the LOS phase at the first stored center.
             los_phase = (self._direct_omega[cell, user, None] * t
                          - (2 * torch.pi * self._los_delays[cell, user, None]) * (freq - self.center_hz[0]))

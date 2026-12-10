@@ -1,6 +1,6 @@
 """Four-layer PF grants with individually assigned Type 1 DM-RS ports."""
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from itertools import combinations, product
 
 import numpy as np
@@ -106,29 +106,169 @@ class FDOCCScheduler(PairScheduler):
         self.sector[self.members[cell, local]] = cell
         self._cell_members = [m[m >= 0] for m in self.members]
         self._pack_shared_key = (self.users + 1 <= 1024) and (self.nbands <= 128)
-        self._cache_stamp = None
-        self._solo_states = {}
-        self._solo_sinr = {}
-        self._solo_link = {}
-        self._shared_states = {}
-        self._shared_sinr = {}
+        self._cache_pred = None
+        self._cache_epoch = None
+        self._cache_cov_ver = None
+        self._cache_cov_obj = None
+        self._cache_user_epoch = None
+
+        # Direct fixed-size solo caches indexed by [user, band].
+        ub = (self.users, self.nbands)
+        self._solo_states_arr = None
+        self._solo_states_valid = np.zeros(ub, dtype=bool)
+        self._solo_sinr_arr = np.zeros((*ub, 4, 2, 4), dtype=np.float32)
+        self._solo_sinr_coh = np.full(ub, -1.0, dtype=np.float64)
+        self._solo_mcs_arr = np.full((*ub, 4), -1, dtype=np.int32)
+        self._solo_floor_arr = np.zeros((*ub, 4), dtype=bool)
+        self._solo_prob_arr = np.zeros((*ub, 4), dtype=np.float64)
+        self._solo_link_coh = np.full(ub, -1.0, dtype=np.float64)
+        self._solo_link_off = np.full((*ub, 4), np.nan, dtype=np.float64)
+        self._solo_link_probe = np.full(ub, -1, dtype=np.int8)
+
+        # Contiguous shared-candidate cache pools (key -> slot id).
+        self._shared_slot = {}
+        self._shared_keys_list = []
+        self._shared_size = 0
+        self._shared_cap = 0
+        self._shared_sinr_buf = None
+        self._shared_sinr_valid = None
+        self._shared_slot_alive = None
+        self._shared_coh_buf = None
+        self._shared_meta_band = None
+        self._shared_meta_users = None
+        self._shared_st_ns = None
+        self._shared_st_pos = None
+        self._shared_st_buf = {2: None, 4: None, 8: None, 16: None}
+        self._shared_st_size = {2: 0, 4: 0, 8: 0, 16: 0}
         self._init_chase()
+
+    def _clear_shared_caches(self):
+        self._shared_slot.clear()
+        self._shared_keys_list.clear()
+        self._shared_size = 0
+        for ns in (2, 4, 8, 16):
+            self._shared_st_size[ns] = 0
+
+    def _clear_all_caches(self):
+        self._solo_states_valid.fill(False)
+        self._solo_sinr_coh.fill(-1.0)
+        self._solo_link_coh.fill(-1.0)
+        self._clear_shared_caches()
+
+    def _invalidate_dirty(self, dirty_ub):
+        self._solo_states_valid[dirty_ub] = False
+        self._solo_sinr_coh[dirty_ub] = -1.0
+        self._solo_link_coh[dirty_ub] = -1.0
+        sz = self._shared_size
+        if sz > 0:
+            su = self._shared_meta_users[:sz]
+            sb = self._shared_meta_band[:sz]
+            alive = self._shared_slot_alive[:sz]
+            hit = alive & ((su >= 0) & dirty_ub[su.clip(min=0), sb[:, None]]).any(axis=1)
+            if hit.any():
+                if np.array_equal(hit, alive):
+                    self._clear_shared_caches()
+                else:
+                    slot_map = self._shared_slot
+                    keys_list = self._shared_keys_list
+                    for sid in np.flatnonzero(hit):
+                        slot_map.pop(keys_list[sid], None)
+                    self._shared_slot_alive[:sz][hit] = False
+                    self._shared_sinr_valid[:sz][hit] = False
 
     def _ensure_cache(self, receiver):
         predictor = receiver.mu_prediction
         epoch = getattr(predictor, "epoch", None)
         if epoch is None:
-            self._cache_stamp = None
+            self._cache_pred = None
+            self._cache_epoch = None
             return False
-        stamp = (predictor, epoch)
-        if self._cache_stamp != stamp:
-            self._cache_stamp = stamp
-            self._solo_states.clear()
-            self._solo_sinr.clear()
-            self._solo_link.clear()
-            self._shared_states.clear()
-            self._shared_sinr.clear()
+        if self._cache_pred is not predictor:
+            self._clear_all_caches()
+            self._cache_pred = predictor
+            self._cache_epoch = epoch
+            ue = getattr(predictor, "user_epoch", None)
+            self._cache_user_epoch = None if ue is None else np.asarray(ue, dtype=np.int64).copy()
+            cov = getattr(predictor, "covariance", None)
+            self._cache_cov_obj = cov
+            cbv = getattr(cov, "cb_version", None)
+            self._cache_cov_ver = None if cbv is None else np.asarray(cbv, dtype=np.int64).copy()
+            return True
+        if self._cache_epoch == epoch:
+            return True
+
+        ue = getattr(predictor, "user_epoch", None)
+        cov = getattr(predictor, "covariance", None)
+        cbv = getattr(cov, "cb_version", None)
+        if ue is None or self._cache_user_epoch is None:
+            self._clear_all_caches()
+        else:
+            dirty_ub = (ue != self._cache_user_epoch)
+            if cbv is not None and self._cache_cov_ver is not None:
+                dirty_cb = (cbv != self._cache_cov_ver)
+            elif cov is self._cache_cov_obj:
+                dirty_cb = np.zeros((len(self.members), self.nbands), dtype=bool)
+            else:
+                dirty_cb = np.ones((len(self.members), self.nbands), dtype=bool)
+            if dirty_cb.any():
+                dirty_ub = dirty_ub | dirty_cb[self.sector]
+            if dirty_ub.all():
+                self._clear_all_caches()
+            elif dirty_ub.any():
+                self._invalidate_dirty(dirty_ub)
+        self._cache_epoch = epoch
+        self._cache_user_epoch = None if ue is None else np.asarray(ue, dtype=np.int64).copy()
+        self._cache_cov_obj = cov
+        self._cache_cov_ver = None if cbv is None else np.asarray(cbv, dtype=np.int64).copy()
         return True
+
+    def _grow_shared_slots(self, need_total):
+        if need_total <= self._shared_cap:
+            return
+        new_cap = max(2048, need_total) if self._shared_cap == 0 else max(need_total, self._shared_cap * 2)
+        sinr_new = np.empty((new_cap, _MAX_USERS, 2, 4), dtype=np.float32)
+        valid_new = np.zeros(new_cap, dtype=bool)
+        alive_new = np.zeros(new_cap, dtype=bool)
+        coh_new = np.full((new_cap, _MAX_USERS), np.nan, dtype=np.float64)
+        band_new = np.empty(new_cap, dtype=np.int32)
+        users_new = np.empty((new_cap, _MAX_USERS), dtype=np.int32)
+        st_ns_new = np.zeros(new_cap, dtype=np.int8)
+        st_pos_new = np.zeros(new_cap, dtype=np.int32)
+        sz = self._shared_size
+        if sz:
+            sinr_new[:sz] = self._shared_sinr_buf[:sz]
+            valid_new[:sz] = self._shared_sinr_valid[:sz]
+            alive_new[:sz] = self._shared_slot_alive[:sz]
+            coh_new[:sz] = self._shared_coh_buf[:sz]
+            band_new[:sz] = self._shared_meta_band[:sz]
+            users_new[:sz] = self._shared_meta_users[:sz]
+            st_ns_new[:sz] = self._shared_st_ns[:sz]
+            st_pos_new[:sz] = self._shared_st_pos[:sz]
+        self._shared_sinr_buf = sinr_new
+        self._shared_sinr_valid = valid_new
+        self._shared_slot_alive = alive_new
+        self._shared_coh_buf = coh_new
+        self._shared_meta_band = band_new
+        self._shared_meta_users = users_new
+        self._shared_st_ns = st_ns_new
+        self._shared_st_pos = st_pos_new
+        self._shared_cap = new_cap
+
+    def _append_state_pool(self, ns, arrays):
+        count = len(arrays)
+        start = self._shared_st_size[ns]
+        end = start + count
+        buf = self._shared_st_buf[ns]
+        if buf is None or end > buf.shape[0]:
+            new_cap = max(512, end) if buf is None else max(end, buf.shape[0] * 2)
+            new_buf = np.empty((new_cap, ns, 2, 4), dtype=np.float64)
+            if start:
+                new_buf[:start] = buf[:start]
+            buf = new_buf
+            self._shared_st_buf[ns] = buf
+        buf[start:end] = np.stack(arrays, axis=0)
+        self._shared_st_size[ns] = end
+        return start
 
     def _shared_keys(self, bands, users, ranks):
         if self._pack_shared_key:
@@ -152,107 +292,137 @@ class FDOCCScheduler(PairScheduler):
         has_states = (use_aging and hasattr(predictor, "evaluate_group_states")
                       and hasattr(predictor, "mix_group_rates"))
 
+        slot_map = self._shared_slot
+        sids = np.fromiter((slot_map.get(k, -1) for k in keys), dtype=np.intp, count=n)
+
         if has_states:
-            states_cache = self._shared_states
-            sinr_cache = self._shared_sinr
-            miss_pos = []
-            miss_keys = []
-            miss_seen = set()
-            for i, k in enumerate(keys):
-                if k not in states_cache and k not in miss_seen:
-                    miss_seen.add(k)
-                    miss_pos.append(i)
-                    miss_keys.append(k)
-            if miss_pos:
+            miss_mask = sids < 0
+            if miss_mask.any():
+                miss_idx_all = np.flatnonzero(miss_mask)
+                miss_pos = []
+                miss_keys = []
+                miss_seen = {}
+                for i in miss_idx_all.tolist():
+                    k = keys[i]
+                    local = miss_seen.get(k)
+                    if local is None:
+                        local = len(miss_pos)
+                        miss_seen[k] = local
+                        miss_pos.append(i)
+                        miss_keys.append(k)
+                    sids[i] = -1 - local
+                n_miss = len(miss_pos)
                 mp = np.asarray(miss_pos, dtype=int)
                 computed = predictor.evaluate_group_states(users[mp], ranks[mp], bands[mp])
-                for k, arr in zip(miss_keys, computed):
-                    states_cache[k] = arr
+                start = self._shared_size
+                end = start + n_miss
+                self._grow_shared_slots(end)
+                self._shared_meta_band[start:end] = bands[mp]
+                self._shared_meta_users[start:end] = users[mp]
+                self._shared_slot_alive[start:end] = True
+                self._shared_sinr_valid[start:end] = False
+                # Group newly computed state arrays by ns in (2, 4, 8, 16)
+                by_ns = {2: [], 4: [], 8: [], 16: []}
+                for local, (k, arr) in enumerate(zip(miss_keys, computed)):
+                    sid = start + local
+                    slot_map[k] = sid
+                    self._shared_keys_list.append(k)
+                    ns = arr.shape[0]
+                    by_ns[ns].append((sid, arr))
+                for ns, items in by_ns.items():
+                    if not items:
+                        continue
+                    pool_start = self._append_state_pool(ns, [a for _, a in items])
+                    for offset, (sid, _) in enumerate(items):
+                        self._shared_st_ns[sid] = ns
+                        self._shared_st_pos[sid] = pool_start + offset
+                self._shared_size = end
+                neg = sids < 0
+                sids[neg] = start + (-1 - sids[neg])
 
-            cur_coh = np.where(ranks > 0, predictor.coherence[users.clip(min=0), bands[:, None]], 1.)
-            if predictor.coherence.dtype == np.float32:
-                coh_u32 = cur_coh.astype(np.float32).view(np.uint32)
-                c0 = ((coh_u32[:, 0].astype(np.uint64) << 32) | coh_u32[:, 1]).tolist()
-                c1 = ((coh_u32[:, 2].astype(np.uint64) << 32) | coh_u32[:, 3]).tolist()
-                tags = list(zip(c0, c1))
-            else:
-                tags = [tuple(row) for row in cur_coh.view(np.uint64).tolist()]
-
-            mix_pos = []
-            mix_keys = []
-            mix_tags = []
-            mix_seen = set()
-            for i, k in enumerate(keys):
-                tag = tags[i]
-                cached = sinr_cache.get(k)
-                if cached is None or cached[0] != tag:
-                    if k not in mix_seen:
-                        mix_seen.add(k)
-                        mix_pos.append(i)
-                        mix_keys.append(k)
-                        mix_tags.append(tag)
-            if mix_pos:
-                n_mix = len(mix_pos)
-                mp = np.asarray(mix_pos, dtype=int)
-                mix_ranks = ranks[mp]
-                mix_w = cur_coh[mp].astype(np.float64)
-                n_states = np.fromiter((states_cache[k].shape[0] for k in mix_keys), dtype=int, count=n_mix)
+            cur_coh = np.where(ranks > 0, predictor.coherence[users.clip(min=0), bands[:, None]], 1.0).astype(
+                np.float64, copy=False)
+            need_mix = (~self._shared_sinr_valid[sids]) | (self._shared_coh_buf[sids] != cur_coh).any(axis=1)
+            if need_mix.any():
+                nm_pos = np.flatnonzero(need_mix)
+                nm_sids = sids[nm_pos]
+                if len(nm_sids) > 1:
+                    u_sids, first_idx = np.unique(nm_sids, return_index=True)
+                    mix_pos = nm_pos[first_idx]
+                    mix_sids = u_sids
+                else:
+                    mix_pos = nm_pos
+                    mix_sids = nm_sids
+                n_mix = len(mix_sids)
+                mix_ranks = ranks[mix_pos]
+                mix_w = cur_coh[mix_pos]
+                mix_ns = self._shared_st_ns[mix_sids]
+                mix_st_pos = self._shared_st_pos[mix_sids]
                 rates = np.zeros((n_mix, 2, 4), dtype=np.float64)
                 for ns in (2, 4, 8, 16):
-                    loc = np.flatnonzero(n_states == ns)
+                    loc = np.flatnonzero(mix_ns == ns)
                     if not loc.size:
                         continue
-                    s_blk = np.stack([states_cache[mix_keys[j]] for j in loc])
-                    w_blk = mix_w[loc]
-                    r_blk = np.zeros((len(loc), 2, 4), dtype=np.float64)
-                    for state in range(ns):
-                        sw = np.where(_OLDER_4[state], 1. - w_blk, w_blk).prod(axis=1)
-                        act = sw != 0.0
-                        if act.any():
-                            r_blk[act] += sw[act, None, None] * s_blk[act, state]
-                    rates[loc] = r_blk
+                    s_blk = self._shared_st_buf[ns][mix_st_pos[loc]]  # [k, ns, 2, 4]
+                    w_blk = mix_w[loc]  # [k, 4]
+                    sw = np.where(_OLDER_4[:ns, None, :], 1.0 - w_blk[None, :, :], w_blk[None, :, :]).prod(axis=2)
+                    # sw: [ns, k]; matmul [k, 1, ns] @ [k, ns, 8] -> [k, 2, 4]
+                    rates[loc] = np.matmul(sw.T[:, None, :], s_blk.reshape(len(loc), ns, 8)).reshape(len(loc), 2, 4)
                 vals = predictor.mix_group_rates(rates)
                 mixed_out = np.zeros((n_mix, _MAX_USERS, 2, 4), dtype=np.float32)
                 m_rows, m_owners, m_layer = np.nonzero(np.arange(4) < mix_ranks[..., None])
                 m_stream = (mix_ranks.cumsum(1) - mix_ranks)[m_rows, m_owners] + m_layer
                 mixed_out[m_rows, m_owners, :, m_layer] = vals[m_rows, :, m_stream]
-                for j, (k, tag) in enumerate(zip(mix_keys, mix_tags)):
-                    sinr_cache[k] = (tag, mixed_out[j])
+                self._shared_sinr_buf[mix_sids] = mixed_out
+                self._shared_coh_buf[mix_sids] = mix_w
+                self._shared_sinr_valid[mix_sids] = True
 
-            return np.stack([sinr_cache[k][1] for k in keys])
+            return self._shared_sinr_buf[sids]
 
-        sinr_cache = self._shared_sinr
-        if use_aging:
-            cur_coh = np.where(ranks > 0, predictor.coherence[users.clip(min=0), bands[:, None]], 1.)
-            if predictor.coherence.dtype == np.float32:
-                coh_u32 = cur_coh.astype(np.float32).view(np.uint32)
-                c0 = ((coh_u32[:, 0].astype(np.uint64) << 32) | coh_u32[:, 1]).tolist()
-                c1 = ((coh_u32[:, 2].astype(np.uint64) << 32) | coh_u32[:, 3]).tolist()
-                tags = list(zip(c0, c1))
-            else:
-                tags = [tuple(row) for row in cur_coh.view(np.uint64).tolist()]
-        else:
-            tags = None
-
-        miss_pos = []
-        miss_keys = []
-        miss_tags = []
-        miss_seen = set()
-        for i, k in enumerate(keys):
-            tag = None if tags is None else tags[i]
-            cached = sinr_cache.get(k)
-            if cached is None or cached[0] != tag:
-                if k not in miss_seen:
-                    miss_seen.add(k)
-                    miss_pos.append(i)
-                    miss_keys.append(k)
-                    miss_tags.append(tag)
-        if miss_pos:
-            mp = np.asarray(miss_pos, dtype=int)
+        # Non-states path (non-aging or custom predictor without evaluate_group_states)
+        cur_coh = (np.where(ranks > 0, predictor.coherence[users.clip(min=0), bands[:, None]], 1.0).astype(
+            np.float64, copy=False) if use_aging else None)
+        need_eval = sids < 0
+        if not need_eval.all():
+            hit_mask = ~need_eval
+            hit_sids = sids[hit_mask]
+            stale = ~self._shared_sinr_valid[hit_sids]
+            if cur_coh is not None:
+                stale |= (self._shared_coh_buf[hit_sids] != cur_coh[hit_mask]).any(axis=1)
+            if stale.any():
+                need_eval[np.flatnonzero(hit_mask)[stale]] = True
+        if need_eval.any():
+            ev_all = np.flatnonzero(need_eval)
+            ev_pos = []
+            ev_keys = []
+            ev_seen = {}
+            for i in ev_all.tolist():
+                k = keys[i]
+                if k not in ev_seen:
+                    ev_seen[k] = len(ev_pos)
+                    ev_pos.append(i)
+                    ev_keys.append(k)
+            mp = np.asarray(ev_pos, dtype=int)
             computed = predictor.evaluate_groups(users[mp], ranks[mp], bands[mp])
-            for j, (k, tag) in enumerate(zip(miss_keys, miss_tags)):
-                sinr_cache[k] = (tag, computed[j])
-        return np.stack([sinr_cache[k][1] for k in keys])
+            new_keys = [k for k in ev_keys if k not in slot_map]
+            if new_keys:
+                self._grow_shared_slots(self._shared_size + len(new_keys))
+            for j, (i, k) in enumerate(zip(ev_pos, ev_keys)):
+                sid = slot_map.get(k)
+                if sid is None:
+                    sid = self._shared_size
+                    self._shared_size += 1
+                    slot_map[k] = sid
+                    self._shared_keys_list.append(k)
+                    self._shared_meta_band[sid] = bands[i]
+                    self._shared_meta_users[sid] = users[i]
+                    self._shared_slot_alive[sid] = True
+                self._shared_sinr_buf[sid] = computed[j]
+                if cur_coh is not None:
+                    self._shared_coh_buf[sid] = cur_coh[i]
+                self._shared_sinr_valid[sid] = True
+            sids = np.fromiter((slot_map[k] for k in keys), dtype=np.intp, count=n)
+        return self._shared_sinr_buf[sids]
 
     def _solo_choices(self, receiver, u, b, offsets, probe, history, available_bits, use_cache):
         n_ub = len(u)
@@ -276,16 +446,14 @@ class FDOCCScheduler(PairScheduler):
         use_aging = bool(getattr(predictor, "use_aging", False))
         has_states = (use_aging and hasattr(predictor, "evaluate_group_states")
                       and hasattr(predictor, "mix_group_rates"))
-        u_list = u.tolist()
-        b_list = b.tolist()
-        ub_keys = list(zip(u_list, b_list))
+        cur_coh = predictor.coherence[u, b].astype(np.float64, copy=False) if use_aging else np.ones(n_ub, dtype=np.float64)
 
         if has_states:
-            states_cache = self._solo_states
-            sinr_cache = self._solo_sinr
-            miss_idx = [i for i, k in enumerate(ub_keys) if k not in states_cache]
-            if miss_idx:
-                mi = np.asarray(miss_idx, dtype=int)
+            if self._solo_states_arr is None:
+                self._solo_states_arr = np.zeros((self.users, self.nbands, 4, 2, 2, 4), dtype=np.float64)
+            miss_mask = ~self._solo_states_valid[u, b]
+            if miss_mask.any():
+                mi = np.flatnonzero(miss_mask)
                 nm = len(mi)
                 mb = np.repeat(b[mi], 4)
                 mu = np.full((4 * nm, _MAX_USERS), -1, dtype=int)
@@ -293,92 +461,71 @@ class FDOCCScheduler(PairScheduler):
                 mr = np.zeros((4 * nm, _MAX_USERS), dtype=int)
                 mr[:, 0] = np.tile(_SOLO_RANKS, nm)
                 got = predictor.evaluate_group_states(mu, mr, mb)
-                for j, idx in enumerate(miss_idx):
-                    states_cache[ub_keys[idx]] = np.stack(got[4 * j:4 * j + 4])
+                stacked = np.stack(got, axis=0).reshape(nm, 4, 2, 2, 4)
+                self._solo_states_arr[u[mi], b[mi]] = stacked
+                self._solo_states_valid[u[mi], b[mi]] = True
 
-            cohs = predictor.coherence[u, b].tolist()
-            mix_idx = [i for i, k in enumerate(ub_keys)
-                       if (k not in sinr_cache or sinr_cache[k][0] != cohs[i])]
-            if mix_idx:
-                s_blk = np.stack([states_cache[ub_keys[i]] for i in mix_idx])
-                w0 = np.asarray([cohs[i] for i in mix_idx], dtype=np.float64)
-                w1 = 1. - w0
-                rate = np.zeros((len(mix_idx), 4, 2, 4), dtype=np.float64)
-                act0 = w0 != 0.0
-                if act0.any():
-                    rate[act0] += w0[act0, None, None, None] * s_blk[act0, :, 0]
-                act1 = w1 != 0.0
-                if act1.any():
-                    rate[act1] += w1[act1, None, None, None] * s_blk[act1, :, 1]
-                vals = predictor.mix_group_rates(rate.reshape(-1, 2, 4)).reshape(len(mix_idx), 4, 2, 4)
+            mix_mask = self._solo_sinr_coh[u, b] != cur_coh
+            if mix_mask.any():
+                mi = np.flatnonzero(mix_mask)
+                um, bm = u[mi], b[mi]
+                s_blk = self._solo_states_arr[um, bm]  # [nm, 4, 2_st, 2_f, 4_l]
+                w0 = cur_coh[mi]
+                w1 = 1.0 - w0
+                rate = w0[:, None, None, None] * s_blk[:, :, 0] + w1[:, None, None, None] * s_blk[:, :, 1]
+                vals = predictor.mix_group_rates(rate.reshape(-1, 2, 4)).reshape(len(mi), 4, 2, 4)
                 vals *= _SOLO_LAYER_MASK
-                for j, i in enumerate(mix_idx):
-                    sinr_cache[ub_keys[i]] = (cohs[i], vals[j])
+                self._solo_sinr_arr[um, bm] = vals
+                self._solo_sinr_coh[um, bm] = w0
         else:
-            sinr_cache = self._solo_sinr
-            cohs = predictor.coherence[u, b].tolist() if use_aging else [1.0] * n_ub
-            miss_idx = [i for i, k in enumerate(ub_keys)
-                        if (k not in sinr_cache or sinr_cache[k][0] != cohs[i])]
-            if miss_idx:
-                mi = np.asarray(miss_idx, dtype=int)
+            miss_mask = self._solo_sinr_coh[u, b] != cur_coh
+            if miss_mask.any():
+                mi = np.flatnonzero(miss_mask)
                 nm = len(mi)
-                mb = np.repeat(b[mi], 4)
+                um, bm = u[mi], b[mi]
+                mb = np.repeat(bm, 4)
                 mu = np.full((4 * nm, _MAX_USERS), -1, dtype=int)
-                mu[:, 0] = np.repeat(u[mi], 4)
+                mu[:, 0] = np.repeat(um, 4)
                 mr = np.zeros((4 * nm, _MAX_USERS), dtype=int)
                 mr[:, 0] = np.tile(_SOLO_RANKS, nm)
                 got = predictor.evaluate_groups(mu, mr, mb)[:, 0].reshape(nm, 4, 2, 4)
-                for j, i in enumerate(miss_idx):
-                    sinr_cache[ub_keys[i]] = (cohs[i], got[j].copy())
+                self._solo_sinr_arr[um, bm] = got
+                self._solo_sinr_coh[um, bm] = cur_coh[mi]
 
+        sinr_0 = self._solo_sinr_arr[u, b]
         sinr = np.zeros((n_solo, _MAX_USERS, 2, 4), dtype=np.float32)
-        sinr_0 = np.stack([sinr_cache[k][1] for k in ub_keys])
         sinr[:, 0] = sinr_0.reshape(n_solo, 2, 4)
 
-        offsets_arr = np.asarray(offsets)
-        probe_arr = None if probe is None else np.asarray(probe)
-        link_cache = self._solo_link
-        link_keys = [None] * n_ub
-        link_miss = []
+        offsets_arr = np.asarray(offsets, dtype=np.float64)
+        probe_arr = None if probe is None else np.asarray(probe, dtype=bool)
         is_2d_off = offsets_arr.ndim == 2
-        for i, k in enumerate(ub_keys):
-            ui = u_list[i]
-            off_k = tuple(offsets_arr[ui, :4].tolist()) if is_2d_off else float(offsets_arr[ui])
-            pr_k = None if probe_arr is None else bool(probe_arr[ui])
-            lk = (sinr_cache[k][0], off_k, pr_k)
-            link_keys[i] = lk
-            entry = link_cache.get(k)
-            if entry is None or entry[0] != lk:
-                link_miss.append(i)
+        cur_off = offsets_arr[u, :4] if is_2d_off else np.broadcast_to(offsets_arr[u, None], (n_ub, 4))
+        cur_pr = np.full(n_ub, 2, dtype=np.int8) if probe_arr is None else probe_arr[u].astype(np.int8)
 
-        if link_miss:
-            mi = np.asarray(link_miss, dtype=int)
+        link_miss = ((self._solo_link_coh[u, b] != cur_coh)
+                     | (self._solo_link_probe[u, b] != cur_pr)
+                     | (self._solo_link_off[u, b] != cur_off).any(axis=1))
+        if link_miss.any():
+            mi = np.flatnonzero(link_miss)
             nm = len(mi)
+            um, bm = u[mi], b[mi]
             x_m = sinr_0[mi].reshape(4 * nm, 2, 4)
-            b_m = np.repeat(b[mi], 4)
+            b_m = np.repeat(bm, 4)
             r_m = np.tile(_SOLO_RANKS, nm)
-            u_m = np.repeat(u[mi], 4)
+            u_m = np.repeat(um, 4)
             off_m = offsets_arr[u_m, r_m - 1] if is_2d_off else offsets_arr[u_m]
             pr_m = None if probe_arr is None else probe_arr[u_m]
             c_m, f_m, p_m = self.link.select_with_prob(x_m, b_m, r_m, off_m, floor_probe=pr_m)
-            c_m = c_m.reshape(nm, 4)
-            f_m = f_m.reshape(nm, 4)
-            p_m = p_m.reshape(nm, 4)
-            for j, i in enumerate(link_miss):
-                link_cache[ub_keys[i]] = (link_keys[i], c_m[j].copy(), f_m[j].copy(), p_m[j].copy())
+            self._solo_mcs_arr[um, bm] = c_m.reshape(nm, 4)
+            self._solo_floor_arr[um, bm] = f_m.reshape(nm, 4)
+            self._solo_prob_arr[um, bm] = p_m.reshape(nm, 4)
+            self._solo_link_coh[um, bm] = cur_coh[mi]
+            self._solo_link_off[um, bm] = cur_off[mi]
+            self._solo_link_probe[um, bm] = cur_pr[mi]
 
-        mcs_0 = np.empty((n_ub, 4), dtype=int)
-        floor_0 = np.empty((n_ub, 4), dtype=bool)
-        p_0 = np.empty((n_ub, 4), dtype=float)
-        for i, k in enumerate(ub_keys):
-            _, ci, fi, pi = link_cache[k]
-            mcs_0[i] = ci
-            floor_0[i] = fi
-            p_0[i] = pi
-
-        mcs_flat = mcs_0.reshape(n_solo)
-        floor_flat = floor_0.reshape(n_solo)
-        p_flat = p_0.reshape(n_solo)
+        mcs_flat = self._solo_mcs_arr[u, b].reshape(n_solo)
+        floor_flat = self._solo_floor_arr[u, b].reshape(n_solo)
+        p_flat = self._solo_prob_arr[u, b].reshape(n_solo)
 
         mcs = np.full((n_solo, _MAX_USERS), -1, dtype=int)
         floor = np.zeros((n_solo, _MAX_USERS), dtype=bool)
@@ -460,7 +607,8 @@ class FDOCCScheduler(PairScheduler):
             retry_bits, available_bits, use_cache=False)
 
     def _shared_candidates(self, ready, solo_value, retry, ranks, ports):
-        band_blocks, user_blocks, rank_blocks, port_blocks = [], [], [], []
+        band_vals, band_counts = [], []
+        user_blocks, rank_blocks, port_blocks = [], [], []
         fallback = []
         total = 0
         free = np.zeros(self.users, dtype=bool)
@@ -474,12 +622,13 @@ class FDOCCScheduler(PairScheduler):
                 n_comm = len(committed)
                 if n_comm == 0:
                     fresh = members[cell_ready[:, band]]
-                    if not fresh.size:
+                    n_fresh = fresh.size
+                    if not n_fresh:
                         continue
                     free[fresh] = True
-                    if fresh.size < 2:
+                    if n_fresh < 2:
                         continue
-                    if fresh.size > _MAX_USERS:
+                    if n_fresh > _MAX_USERS:
                         order = np.lexsort((fresh, -solo_value[fresh, band]))
                         shortlist = np.sort(fresh[order[:_MAX_USERS]])
                     else:
@@ -490,7 +639,8 @@ class FDOCCScheduler(PairScheduler):
                     sl[:size] = shortlist
                     sl[size] = -1
                     m_blk = len(idx_t)
-                    band_blocks.append(np.full(m_blk, band, dtype=int))
+                    band_vals.append(band)
+                    band_counts.append(m_blk)
                     user_blocks.append(sl[idx_t])
                     rank_blocks.append(rank_t)
                     port_blocks.append(port_t)
@@ -536,7 +686,8 @@ class FDOCCScheduler(PairScheduler):
                                     loc_p.append(pr)
 
                 m_blk = len(loc_u)
-                band_blocks.append(np.full(m_blk, band, dtype=int))
+                band_vals.append(band)
+                band_counts.append(m_blk)
                 user_blocks.append(np.asarray(loc_u, dtype=int))
                 rank_blocks.append(np.asarray(loc_r, dtype=int))
                 port_blocks.append(np.asarray(loc_p, dtype=int))
@@ -549,7 +700,7 @@ class FDOCCScheduler(PairScheduler):
                     np.empty((0, _MAX_USERS), dtype=int),
                     np.empty(0, dtype=int),
                     free)
-        return (np.concatenate(band_blocks),
+        return (np.repeat(np.asarray(band_vals, dtype=int), band_counts),
                 np.concatenate(user_blocks, axis=0),
                 np.concatenate(rank_blocks, axis=0),
                 np.concatenate(port_blocks, axis=0),
@@ -592,9 +743,10 @@ class FDOCCScheduler(PairScheduler):
         shared = self._choices_arrays(
             receiver, s_bands, s_users, s_ranks, s_ports,
             offset_db, probe, history, retry, fixed_mcs, retry_bits, available_bits, use_cache=use_cache)
-        fallback += len(solo.bands)
-        options = _Options(*(np.concatenate((getattr(solo, f.name), getattr(shared, f.name))) for f in fields(_Options)))
+        n_solo = len(solo.bands)
+        fallback += n_solo
 
+        opt_bands = np.concatenate((solo.bands, shared.bands))
         bands = np.full(self.users, -1, dtype=int)
         ranks = np.zeros(self.users, dtype=int)
         ports = np.zeros(self.users, dtype=int)
@@ -604,45 +756,63 @@ class FDOCCScheduler(PairScheduler):
         rescue = np.zeros(self.users, dtype=bool)
         admissible = np.zeros(self.users, dtype=bool)
 
-        if not len(options.bands):
+        if not len(opt_bands):
             return PairGrant(bands, ranks, ports, pred, mcs, floor, rescue, free, admissible)
 
-        present = options.ranks > 0
-        keys = self.sector[options.users[:, 0]] * self.nbands + options.bands
-        locked = present & has_retry[options.users]
+        opt_users = np.concatenate((solo.users, shared.users))
+        opt_ranks = np.concatenate((solo.ranks, shared.ranks))
+        opt_ports = np.concatenate((solo.ports, shared.ports))
+        opt_mcs = np.concatenate((solo.mcs, shared.mcs))
+        opt_probe = np.concatenate((solo.probe, shared.probe))
+        opt_weights = np.concatenate((solo.weights, shared.weights))
+        solo_pred = solo.prediction
+        shared_pred = shared.prediction
+
+        present = opt_ranks > 0
+        keys = self.sector[opt_users[:, 0]] * self.nbands + opt_bands
+        locked = present & has_retry[opt_users]
         new = present & ~locked
-        feasible = ((options.mcs >= 0) | ~new).all(1)
-        if len(solo.bands):
+        feasible = ((opt_mcs >= 0) | ~new).all(1)
+        if n_solo:
             solos_allowed = ~locked_bands[self.sector[solo.users[:, 0]], solo.bands]
-            feasible[:len(solo.bands)] &= solos_allowed
-        admissible[options.users[feasible[:, None] & new]] = True
+            feasible[:n_solo] &= solos_allowed
+        admissible[opt_users[feasible[:, None] & new]] = True
 
         def commit(i):
             active = present[i]
-            ids = options.users[i, active]
-            bands[ids], ranks[ids], ports[ids] = options.bands[i], options.ranks[i, active], options.ports[i, active]
-            mcs[ids], pred[ids], floor[ids] = options.mcs[i, active], options.prediction[i, active], options.probe[i, active]
+            ids = opt_users[i, active]
+            bands[ids], ranks[ids], ports[ids] = opt_bands[i], opt_ranks[i, active], opt_ports[i, active]
+            mcs[ids], floor[ids] = opt_mcs[i, active], opt_probe[i, active]
+            p_row = solo_pred[i] if i < n_solo else shared_pred[i - n_solo]
+            pred[ids] = p_row[active]
 
         for i in fallback:
             commit(i)
-        score = options.weights.sum(1)
+        score = opt_weights.sum(1)
         baseline = np.zeros(locked_bands.size)
         baseline[keys[fallback]] = score[fallback]
         score -= baseline[keys]
         viable = feasible & new.any(1) & (score > 0.)
-        if options.probe.any():
-            if self.users + 1 <= 4096 and self.nbands <= 32768:
-                u_off = (options.users + 1).astype(np.int64)
-                probe_keys = (((((options.bands.astype(np.int64) << 12) | u_off[:, 0]) << 12
-                                | u_off[:, 1]) << 12 | u_off[:, 2]) << 12 | u_off[:, 3])
-                _, inverse = np.unique(probe_keys, return_inverse=True)
-            else:
-                _, inverse = np.unique(np.column_stack((options.bands, options.users)), axis=0, return_inverse=True)
-            count = options.probe.sum(1)
-            cost = count * 8 + (options.ranks * options.probe).sum(1)
-            best = np.full(len(inverse), np.inf)
-            np.minimum.at(best, inverse[viable], cost[viable])
-            viable &= cost == best[inverse]
+        if viable.any():
+            v_idx = np.flatnonzero(viable)
+            v_probe = opt_probe[v_idx]
+            if v_probe.any():
+                v_users = opt_users[v_idx]
+                v_bands = opt_bands[v_idx]
+                if self.users + 1 <= 4096 and self.nbands <= 32768:
+                    u_off = (v_users + 1).astype(np.int64)
+                    probe_keys = (((((v_bands.astype(np.int64) << 12) | u_off[:, 0]) << 12
+                                    | u_off[:, 1]) << 12 | u_off[:, 2]) << 12 | u_off[:, 3])
+                    _, inverse = np.unique(probe_keys, return_inverse=True)
+                else:
+                    _, inverse = np.unique(np.column_stack((v_bands, v_users)), axis=0, return_inverse=True)
+                count = v_probe.sum(1)
+                cost = count * 8 + (opt_ranks[v_idx] * v_probe).sum(1)
+                best = np.full(len(v_idx), np.inf)
+                np.minimum.at(best, inverse, cost)
+                drop = cost != best[inverse]
+                if drop.any():
+                    viable[v_idx[drop]] = False
         score[~viable] = -np.inf
 
         opt_cells = keys // self.nbands
@@ -660,10 +830,10 @@ class FDOCCScheduler(PairScheduler):
             if not np.isfinite(c_score).any():
                 continue
             c_keys = keys[idx]
-            c_users = options.users[idx]
-            c_ranks = options.ranks[idx]
-            c_mcs = options.mcs[idx]
-            c_probe = options.probe[idx]
+            c_users = opt_users[idx]
+            c_ranks = opt_ranks[idx]
+            c_mcs = opt_mcs[idx]
+            c_probe = opt_probe[idx]
             c_present = present[idx]
             c_new = new[idx]
             while True:

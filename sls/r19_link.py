@@ -143,6 +143,43 @@ class BandLink:
         self._upper_intervals = upper_intervals
         self._tbler_ref = self.tbler
         self._low_cbler_ref = getattr(self, "low_cbler", None)
+        self._inv_beta = -1.0 / self.beta
+        self._beta_t = torch.from_numpy(self.beta[None].copy())
+        self._inv_beta_t = torch.from_numpy(self._inv_beta[None].copy())
+        self._weights_t = torch.from_numpy(self.weights.copy())
+        # Partition columns by modulation order (64-QAM, 16-QAM, QPSK) for exact
+        # 1D binary search whenever beta, thresholds, and thr/beta are monotone.
+        mod = self.modulation_order[self.mcs]
+        blocks = []
+        can_bsearch = upper_intervals
+        for qm in (6, 4, 2):
+            cs = np.flatnonzero(mod == qm)
+            if not cs.size:
+                continue
+            c_lo, c_hi = int(cs[0]), int(cs[-1])
+            if not np.array_equal(cs, np.arange(c_lo, c_hi + 1)):
+                can_bsearch = False
+                break
+            b_blk = self.beta[c_lo:c_hi + 1]
+            if (np.diff(b_blk) < 0.0).any():
+                can_bsearch = False
+                break
+            thr_blk = self._thresholds[:, :, c_lo:c_hi + 1]
+            vc_blk = self._valid_col[:, :, c_lo:c_hi + 1]
+            if (vc_blk[..., 1:] & ~vc_blk[..., :-1]).any():
+                can_bsearch = False
+                break
+            if (thr_blk[..., 1:] < thr_blk[..., :-1]).any():
+                can_bsearch = False
+                break
+            q_blk = thr_blk / b_blk[None, None, :]
+            both_valid = vc_blk[..., :-1] & vc_blk[..., 1:]
+            if both_valid.any() and (q_blk[..., 1:][both_valid] < q_blk[..., :-1][both_valid] * (1.0 + 1.e-9)).any():
+                can_bsearch = False
+                break
+            blocks.append((c_lo, c_hi))
+        self._bsearch_blocks = tuple(blocks)
+        self._can_bsearch = bool(can_bsearch and blocks)
 
     def _add_measured_grants(self):
         # Scope the override to the same resource allocation as the measured
@@ -314,23 +351,48 @@ class BandLink:
         with np.errstate(divide="ignore"):
             return np.clip(shift[:, None] - beta * np.log(mean), .001, 1.e6)
 
+    def _effective_rank_torch(self, xr, bands, rank, beta):
+        xr_t = torch.from_numpy(np.ascontiguousarray(xr, dtype=np.float64))
+        b_idx = torch.from_numpy(np.ascontiguousarray(bands, dtype=np.int64))
+        if beta.shape[0] == 1 and beta.shape[1] == len(self.beta) and np.array_equal(beta[0], self.beta):
+            b_t = self._beta_t
+            inv_b_t = self._inv_beta_t
+        else:
+            b_t = torch.from_numpy(np.ascontiguousarray(beta, dtype=np.float64))
+            inv_b_t = -1.0 / b_t
+        minimum = xr_t.amin(dim=(1, 2))
+        shift = (minimum - 500.0).clamp_min_(0.0)
+        centered = (xr_t - shift[:, None, None]).clamp_min_(0.0)
+        terms = torch.exp_(centered[..., None] * inv_b_t[:, None, None, :])
+        per_f = terms[:, :, 0] if rank == 1 else terms.sum(dim=2)
+        w = self._weights_t[b_idx]
+        mean = (per_f * w[:, :, None]).sum(dim=1).mul_(1.0 / rank)
+        return (shift[:, None] - b_t * torch.log_(mean)).clamp_(0.001, 1.0e6).numpy()
+
     def _effective(self, x, bands, ranks, beta):
         # Work in float64, including a zero-SINR stream in the EESM mean.
         # beta is [UE, candidates] or [1,candidates] for batch broadcasting.
         n = len(bands)
+        n_cols = beta.shape[1]
         if n == 0:
-            return np.empty((0, beta.shape[1]), dtype=np.float64)
+            return np.empty((0, n_cols), dtype=np.float64)
         whole_slot = x.ndim == 4
+        use_torch = (not whole_slot) and self._all_pos_weights
         r0 = int(ranks[0])
         if (ranks == r0).all():
+            if use_torch and (n * n_cols) >= 16384:
+                return self._effective_rank_torch(x[:, :, :r0], bands, r0, beta)
             return self._effective_rank(x[:, :, :r0], bands, r0, beta, whole_slot)
-        out = np.empty((n, beta.shape[1]), dtype=np.float64)
+        out = np.empty((n, n_cols), dtype=np.float64)
         single_beta = beta.shape[0] == 1
         for r in (1, 2, 3, 4):
             idx = np.flatnonzero(ranks == r)
             if idx.size:
                 br = beta if single_beta else beta[idx]
-                out[idx] = self._effective_rank(x[idx, :, :r], bands[idx], r, br, whole_slot)
+                if use_torch and (idx.size * n_cols) >= 16384:
+                    out[idx] = self._effective_rank_torch(x[idx, :, :r], bands[idx], r, br)
+                else:
+                    out[idx] = self._effective_rank(x[idx, :, :r], bands[idx], r, br, whole_slot)
         return out
 
     def _prob(self, effective, bands, ranks, col):
@@ -442,6 +504,40 @@ class BandLink:
                 max_x[idx] = np.where(w_mask, xr, -np.inf).max(axis=axes)
         return min_x, max_x
 
+    def _eval_1col_centered(self, centered, w, shift, ranks, cols):
+        """Fast single-column EESM on precomputed centered [k, 2, 4] and weights [k, 2]."""
+        b_val = self.beta[cols]
+        r1 = ranks == 1
+        if r1.all():
+            mean = (w[:, 0] * np.exp(-centered[:, 0, 0] / b_val)
+                    + w[:, 1] * np.exp(-centered[:, 1, 0] / b_val))
+        elif (ranks == 2).all():
+            mean = (w[:, 0] * (np.exp(-centered[:, 0, 0] / b_val) + np.exp(-centered[:, 0, 1] / b_val))
+                    + w[:, 1] * (np.exp(-centered[:, 1, 0] / b_val) + np.exp(-centered[:, 1, 1] / b_val))) * 0.5
+        elif (ranks <= 2).all():
+            mean = (w[:, 0] * np.exp(-centered[:, 0, 0] / b_val)
+                    + w[:, 1] * np.exp(-centered[:, 1, 0] / b_val))
+            r2 = ~r1
+            b2 = b_val[r2]
+            mean[r2] = (mean[r2]
+                        + w[r2, 0] * np.exp(-centered[r2, 0, 1] / b2)
+                        + w[r2, 1] * np.exp(-centered[r2, 1, 1] / b2)) * 0.5
+        else:
+            out = np.empty(len(ranks), dtype=np.float64)
+            for r in (1, 2, 3, 4):
+                idx = np.flatnonzero(ranks == r)
+                if not idx.size:
+                    continue
+                br = b_val[idx]
+                t = np.exp(-centered[idx, :, :r] / br[:, None, None])
+                pf = t[:, :, 0] if r == 1 else t.sum(axis=2)
+                m_r = (pf * w[idx]).sum(axis=1) / r
+                with np.errstate(divide="ignore"):
+                    out[idx] = np.clip(shift[idx] - br * np.log(m_r), .001, 1.e6)
+            return out
+        with np.errstate(divide="ignore"):
+            return np.clip(shift - b_val * np.log(mean), .001, 1.e6)
+
     def _select_core(self, pred, bands, ranks, offset_db=None, *, floor_probe=None, need_floor=False, need_prob=False):
         x, bands, ranks, active = self._inputs(pred, bands, ranks)
         selected = np.full(bands.size, -1, dtype=np.int32)
@@ -455,11 +551,14 @@ class BandLink:
             floor_probe = np.asarray(floor_probe)
             if floor_probe.shape != bands.shape or floor_probe.dtype.kind != "b":
                 raise ValueError("pass one boolean floor_probe flag per UE")
-        if not active.any():
+        all_active = bool(active.all())
+        if not bands.size or (not all_active and not active.any()):
             return selected, used_floor, prob
 
-        xa = x[active]
-        b, r = bands[active], ranks[active]
+        xa = x if all_active else x[active]
+        b = bands if all_active else bands[active]
+        r = ranks if all_active else ranks[active]
+        off_a = None if offset_db is None else (offset if all_active else offset[active])
         m = len(b)
         use_fast = (self._upper_intervals and self.tbler is self._tbler_ref
                     and (self.min_mcs != 0 or self.low_cbler is self._low_cbler_ref))
@@ -467,24 +566,31 @@ class BandLink:
             eff = self._effective(xa, b, r, self.beta[None])
             col = self._all_cols
             original = self._prob(eff, b, r, col)
-            adjusted = original if offset_db is None else self._prob(eff * 10**(offset[active, None]/10), b, r, col)
+            adjusted = original if offset_db is None else self._prob(eff * 10**(off_a[:, None]/10), b, r, col)
             best_col = np.where((adjusted <= self.target) & np.isfinite(original), self.columns, -1).max(axis=1)
             recover = np.zeros(m, dtype=bool)
             if offset_db is not None:
                 recover = (best_col < 0) & (original[:, 0] <= self.target)
                 if floor_probe is not None:
-                    recover &= floor_probe[active]
+                    recover &= floor_probe if all_active else floor_probe[active]
                 best_col = np.where(recover, 0, best_col)
-            selected[active] = np.where(best_col >= 0, best_col + self.min_mcs, -1)
-            if need_floor or need_prob:
-                used_floor[active] = recover
+            if all_active:
+                selected[:] = np.where(best_col >= 0, best_col + self.min_mcs, -1)
+                if need_floor or need_prob:
+                    used_floor[:] = recover
+            else:
+                selected[active] = np.where(best_col >= 0, best_col + self.min_mcs, -1)
+                if need_floor or need_prob:
+                    used_floor[active] = recover
             if need_prob:
                 sent = best_col >= 0
                 if sent.any():
                     s_rows = np.flatnonzero(sent)
-                    act_idx = np.flatnonzero(active)
-                    prob[act_idx[s_rows]] = np.where(
-                        recover[s_rows], original[s_rows, 0], adjusted[s_rows, best_col[s_rows]])
+                    vals = np.where(recover[s_rows], original[s_rows, 0], adjusted[s_rows, best_col[s_rows]])
+                    if all_active:
+                        prob[s_rows] = vals
+                    else:
+                        prob[np.flatnonzero(active)[s_rows]] = vals
             return selected, used_floor, prob
 
         min_x, max_x = self._min_max_sinr(xa, b, r)
@@ -495,75 +601,175 @@ class BandLink:
             hi_adj = hi_eff * (1. + 1.e-12)
             scale = None
         else:
-            scale = 10. ** (offset[active] / 10.)
+            scale = np.power(10., off_a / 10.)
             lo_adj = (lo_eff * (1. - 1.e-12)) * scale
             hi_adj = (hi_eff * (1. + 1.e-12)) * scale
-        thr = self._thresholds[b, r - 1]
-        vcol = self._valid_col[b, r - 1]
-        definitely_ok = vcol & (lo_adj[:, None] >= thr)
-        best_col = np.where(definitely_ok, self.columns, -1).max(axis=1)
-        uncertain = vcol & (hi_adj[:, None] >= thr) & (self.columns[None, :] > best_col[:, None])
+
         if need_prob:
             eff_sel = np.empty(m, dtype=np.float64)
             has_eff = np.zeros(m, dtype=bool)
-        if uncertain.any():
-            u_rows, u_cols = np.nonzero(uncertain)
-            eff_u = self._effective(xa[u_rows], b[u_rows], r[u_rows], self.beta[u_cols, None])[:, 0]
-            adj_u = eff_u if scale is None else eff_u * scale[u_rows]
-            ok_u = adj_u >= thr[u_rows, u_cols]
-            if ok_u.any():
-                ok_rows = u_rows[ok_u]
-                ok_cols = u_cols[ok_u]
-                best_col[ok_rows] = ok_cols
-                if need_prob:
-                    eff_sel[ok_rows] = eff_u[ok_u]
-                    has_eff[ok_rows] = True
-        recover = np.zeros(m, dtype=bool)
-        if offset_db is not None:
-            need_probe = best_col < 0
-            if floor_probe is not None:
-                need_probe &= floor_probe[active]
-            if need_probe.any():
-                p_idx = np.flatnonzero(need_probe)
-                vcol0 = self._valid_col[b[p_idx], r[p_idx] - 1, 0]
-                thr0 = self._thresholds[b[p_idx], r[p_idx] - 1, 0]
-                def0 = vcol0 & (lo_eff[p_idx] * (1. - 1.e-12) >= thr0)
-                poss0 = vcol0 & (hi_eff[p_idx] * (1. + 1.e-12) >= thr0)
-                unc0 = poss0 & ~def0
-                ok0 = def0.copy()
-                if unc0.any():
-                    u0 = p_idx[unc0]
-                    eff0 = self._effective(xa[u0], b[u0], r[u0], self.beta[0:1, None])[:, 0]
-                    pass0 = eff0 >= thr0[unc0]
-                    ok0[unc0] = pass0
-                    if need_prob and pass0.any():
-                        eff_sel[u0[pass0]] = eff0[pass0]
-                        has_eff[u0[pass0]] = True
-                if ok0.any():
-                    rec_idx = p_idx[ok0]
-                    best_col[rec_idx] = 0
-                    recover[rec_idx] = True
-        selected[active] = np.where(best_col >= 0, best_col + self.min_mcs, -1)
-        if need_floor or need_prob:
-            used_floor[active] = recover
+
+        if self._can_bsearch and xa.ndim == 3 and self._all_pos_weights:
+            shift = np.maximum(min_x - 500., 0.)
+            centered = np.maximum(xa - shift[:, None, None], 0.)
+            w = self.weights[b]
+            thr_all = self._thresholds
+            vcol_all = self._valid_col
+            r1 = r - 1
+            best_col = np.full(m, -1, dtype=np.int32)
+            rem = np.arange(m, dtype=np.intp)
+            for c_lo, c_hi in self._bsearch_blocks:
+                if not rem.size:
+                    break
+                rb = b[rem]
+                rr1 = r1[rem]
+                possible = vcol_all[rb, rr1, c_lo] & (hi_adj[rem] >= thr_all[rb, rr1, c_lo])
+                if not possible.any():
+                    continue
+                idx = rem[possible]
+                ib, ir1 = b[idx], r1[idx]
+                blk_thr = thr_all[ib, ir1, c_lo:c_hi + 1]
+                blk_vc = vcol_all[ib, ir1, c_lo:c_hi + 1]
+                lo_b = (blk_vc & (lo_adj[idx, None] >= blk_thr)).sum(axis=1) - 1
+                hi_b = (blk_vc & (hi_adj[idx, None] >= blk_thr)).sum(axis=1) - 1
+                need = hi_b > lo_b
+                if need.any():
+                    ni = np.flatnonzero(need)
+                    b_idx = idx[ni]
+                    b_lo = lo_b[ni]
+                    b_hi = hi_b[ni]
+                    while b_idx.size:
+                        mid = (b_lo + b_hi + 1) // 2
+                        col_m = c_lo + mid
+                        eff_m = self._eval_1col_centered(
+                            centered[b_idx], w[b_idx], shift[b_idx], r[b_idx], col_m)
+                        adj_m = eff_m if scale is None else eff_m * scale[b_idx]
+                        ok = adj_m >= thr_all[b[b_idx], r1[b_idx], col_m]
+                        if ok.any():
+                            ok_i = b_idx[ok]
+                            best_col[ok_i] = col_m[ok]
+                            if need_prob:
+                                eff_sel[ok_i] = eff_m[ok]
+                                has_eff[ok_i] = True
+                        b_lo = np.where(ok, mid, b_lo)
+                        b_hi = np.where(ok, b_hi, mid - 1)
+                        cont = b_hi > b_lo
+                        if not cont.any():
+                            break
+                        b_idx = b_idx[cont]
+                        b_lo = b_lo[cont]
+                        b_hi = b_hi[cont]
+                    already = (~need) & (lo_b >= 0)
+                    if already.any():
+                        best_col[idx[already]] = c_lo + lo_b[already]
+                    fallback_lo = need & (lo_b >= 0) & (best_col[idx] < 0)
+                    if fallback_lo.any():
+                        best_col[idx[fallback_lo]] = c_lo + lo_b[fallback_lo]
+                else:
+                    best_col[idx] = c_lo + lo_b
+                rem = rem[best_col[rem] < 0]
+
+            recover = np.zeros(m, dtype=bool)
+            if offset_db is not None and rem.size:
+                if floor_probe is None:
+                    p_idx = rem
+                else:
+                    fp_a = floor_probe if all_active else floor_probe[active]
+                    p_idx = rem[fp_a[rem]]
+                if p_idx.size:
+                    vcol0 = vcol_all[b[p_idx], r1[p_idx], 0]
+                    thr0 = thr_all[b[p_idx], r1[p_idx], 0]
+                    def0 = vcol0 & (lo_eff[p_idx] * (1. - 1.e-12) >= thr0)
+                    poss0 = vcol0 & (hi_eff[p_idx] * (1. + 1.e-12) >= thr0)
+                    unc0 = poss0 & ~def0
+                    ok0 = def0.copy()
+                    if unc0.any():
+                        u0 = p_idx[unc0]
+                        eff0 = self._eval_1col_centered(
+                            centered[u0], w[u0], shift[u0], r[u0], np.zeros(len(u0), dtype=np.intp))
+                        pass0 = eff0 >= thr0[unc0]
+                        ok0[unc0] = pass0
+                        if need_prob and pass0.any():
+                            eff_sel[u0[pass0]] = eff0[pass0]
+                            has_eff[u0[pass0]] = True
+                    if ok0.any():
+                        rec_idx = p_idx[ok0]
+                        best_col[rec_idx] = 0
+                        recover[rec_idx] = True
+            eval_missing = lambda mi, mc: self._eval_1col_centered(
+                centered[mi], w[mi], shift[mi], r[mi], mc)
+        else:
+            thr = self._thresholds[b, r - 1]
+            vcol = self._valid_col[b, r - 1]
+            definitely_ok = vcol & (lo_adj[:, None] >= thr)
+            best_col = np.where(definitely_ok, self.columns, -1).max(axis=1)
+            uncertain = vcol & (hi_adj[:, None] >= thr) & (self.columns[None, :] > best_col[:, None])
+            if uncertain.any():
+                u_rows, u_cols = np.nonzero(uncertain)
+                eff_u = self._effective(xa[u_rows], b[u_rows], r[u_rows], self.beta[u_cols, None])[:, 0]
+                adj_u = eff_u if scale is None else eff_u * scale[u_rows]
+                ok_u = adj_u >= thr[u_rows, u_cols]
+                if ok_u.any():
+                    ok_rows = u_rows[ok_u]
+                    ok_cols = u_cols[ok_u]
+                    best_col[ok_rows] = ok_cols
+                    if need_prob:
+                        eff_sel[ok_rows] = eff_u[ok_u]
+                        has_eff[ok_rows] = True
+            recover = np.zeros(m, dtype=bool)
+            if offset_db is not None:
+                need_probe = best_col < 0
+                if floor_probe is not None:
+                    need_probe &= floor_probe if all_active else floor_probe[active]
+                if need_probe.any():
+                    p_idx = np.flatnonzero(need_probe)
+                    vcol0 = self._valid_col[b[p_idx], r[p_idx] - 1, 0]
+                    thr0 = self._thresholds[b[p_idx], r[p_idx] - 1, 0]
+                    def0 = vcol0 & (lo_eff[p_idx] * (1. - 1.e-12) >= thr0)
+                    poss0 = vcol0 & (hi_eff[p_idx] * (1. + 1.e-12) >= thr0)
+                    unc0 = poss0 & ~def0
+                    ok0 = def0.copy()
+                    if unc0.any():
+                        u0 = p_idx[unc0]
+                        eff0 = self._effective(xa[u0], b[u0], r[u0], self.beta[0:1, None])[:, 0]
+                        pass0 = eff0 >= thr0[unc0]
+                        ok0[unc0] = pass0
+                        if need_prob and pass0.any():
+                            eff_sel[u0[pass0]] = eff0[pass0]
+                            has_eff[u0[pass0]] = True
+                    if ok0.any():
+                        rec_idx = p_idx[ok0]
+                        best_col[rec_idx] = 0
+                        recover[rec_idx] = True
+            eval_missing = lambda mi, mc: self._effective(xa[mi], b[mi], r[mi], self.beta[mc, None])[:, 0]
+
+        if all_active:
+            selected[:] = np.where(best_col >= 0, best_col + self.min_mcs, -1)
+            if need_floor or need_prob:
+                used_floor[:] = recover
+        else:
+            selected[active] = np.where(best_col >= 0, best_col + self.min_mcs, -1)
+            if need_floor or need_prob:
+                used_floor[active] = recover
         if need_prob:
             sent = best_col >= 0
             if sent.any():
                 missing_eff = sent & ~has_eff
                 if missing_eff.any():
                     mi = np.flatnonzero(missing_eff)
-                    mc = best_col[mi]
-                    eff_sel[mi] = self._effective(xa[mi], b[mi], r[mi], self.beta[mc, None])[:, 0]
+                    eff_sel[mi] = eval_missing(mi, best_col[mi])
                 s_idx = np.flatnonzero(sent)
                 s_col = best_col[s_idx]
                 if offset_db is None:
                     adj_sel = eff_sel[s_idx]
                 else:
-                    scale_sel = np.power(10., np.where(recover[s_idx], 0., offset[active][s_idx]) / 10.)
+                    scale_sel = np.where(recover[s_idx], 1.0, scale[s_idx])
                     adj_sel = eff_sel[s_idx] * scale_sel
                 p_sel = self._prob(adj_sel[:, None], b[s_idx], r[s_idx], s_col[:, None])[:, 0]
-                act_idx = np.flatnonzero(active)
-                prob[act_idx[s_idx]] = p_sel
+                if all_active:
+                    prob[s_idx] = p_sel
+                else:
+                    prob[np.flatnonzero(active)[s_idx]] = p_sel
         return selected, used_floor, prob
 
     def select(self, pred, bands, ranks, offset_db=None, *, floor_probe=None, return_floor=False):

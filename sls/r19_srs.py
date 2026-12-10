@@ -25,7 +25,8 @@ def estimate_sounding(observations, ls_variance):
         disturbance = residual.abs().square().mean((1, 3)).clamp_min(1.)
     else:
         disturbance = raw.real.new_ones((n, 128))
-    variance = disturbance[:, :, None] * ls_variance
+    ls_var = ls_variance[:, None, :] if ls_variance.ndim == 2 else ls_variance
+    variance = disturbance[:, :, None] * ls_var
     power = raw.abs().square().mean((1, 4))
     # Empirical Bayes across the 128 directions of the same UE/frequency.
     # Eight complex LS coefficients per direction provide a noisy estimate
@@ -59,6 +60,9 @@ def estimate_sounding(observations, ls_variance):
     smooth = torch.fft.ifft2(smooth.unflatten(2, (8, 16)), dim=(2, 3), norm="ortho")
     h = smooth.flatten(1, 3).transpose(1, 2)
     return h, uncertainty.transpose(1, 2)
+
+
+_DEFAULT_ESTIMATE_SOUNDING = estimate_sounding
 
 
 class PilotSounding:
@@ -112,12 +116,14 @@ class PilotSounding:
     def observe(self, rx, ids, bands, slot, truth):
         """Use the complete allocated comb, including inter-hop overlap at the carrier edge."""
         dev = rx.device
-        tensor = lambda x: torch.as_tensor(x, device=dev)
         cells, combs = rx.serving[ids], self.comb[ids]
-        amplitudes = tensor(self.amplitude[ids, bands].astype(np.float32))
+        amplitudes = torch.as_tensor(self.amplitude[ids, bands].astype(np.float32), device=dev)
         output = torch.empty_like(truth)
         uncertainty = truth.real.new_empty((len(ids), 2, 128))
+        energy_gpu = torch.zeros((len(ids), 4), dtype=torch.float64, device=dev)
         previous_noise = {}
+        batch_estimate = estimate_sounding is _DEFAULT_ESTIMATE_SOUNDING
+        pending_batches = {}
         for band, comb in np.unique(np.stack((bands, combs), 1), axis=0):
             pilots, projection, root, variance = full_hop_filters(self.bands, band, comb, rx.cells, dev)
             target = np.flatnonzero((bands == band) & (combs == comb))
@@ -126,25 +132,40 @@ class PilotSounding:
             sources = np.flatnonzero((combs == comb) & (self.starts[bands] < first+width) & (crb_end > first))
             # All target sectors receive these transmitted REs, including any
             # overlap between distinct hops (3 PRBs in the 273-PRB resource plan).
-            tx = pilots.new_zeros((len(sources), 6*width, 4))
-            for source_band in np.unique(bands[sources]):
-                source_rows = np.flatnonzero(bands[sources] == source_band)
-                a, b = self.starts[source_band], self.starts[source_band]+self.widths[source_band]
-                lo, hi = max(a, first), min(b, first+width)
-                source_pilots = (pilots if source_band == band else
-                                 full_hop_filters(self.bands, source_band, comb, rx.cells, dev)[0])
-                tx[tensor(source_rows), 6*(lo-first):6*(hi-first)] = source_pilots[
-                    tensor(cells[sources[source_rows]]), 6*(lo-a):6*(hi-a)]
+            src_bands = bands[sources]
+            uniq_src_bands = np.unique(src_bands)
+            if uniq_src_bands.size == 1 and int(uniq_src_bands[0]) == int(band):
+                tx = pilots[torch.as_tensor(cells[sources], device=dev, dtype=torch.long)]
+            else:
+                tx = pilots.new_zeros((len(sources), 6*width, 4))
+                for source_band in uniq_src_bands:
+                    source_rows = np.flatnonzero(src_bands == source_band)
+                    a, b = self.starts[source_band], self.starts[source_band]+self.widths[source_band]
+                    lo, hi = max(a, first), min(b, first+width)
+                    source_pilots = (pilots if source_band == band else
+                                     full_hop_filters(self.bands, source_band, comb, rx.cells, dev)[0])
+                    sb_idx = torch.as_tensor(
+                        np.stack((source_rows, cells[sources[source_rows]]), axis=0),
+                        device=dev, dtype=torch.long,
+                    )
+                    tx[sb_idx[0], 6*(lo-first):6*(hi-first)] = source_pilots[sb_idx[1], 6*(lo-a):6*(hi-a)]
             tone_hz = (12*first + torch.arange(6*width, device=dev)*2 + comb + .5
                        - 6*sum(self.bands)) * 30000.
             target_pos = np.arange(len(target)).repeat(len(sources))
             source_pos = np.tile(np.arange(len(sources)), len(target))
             dest, src = target[target_pos], sources[source_pos]
-            selected = rx.channel.srs_projected_links(cells[dest], ids[src], tone_hz, tx[tensor(source_pos)],
-                                                      projection[tensor(cells[dest])], slot + SRS_SYMBOL_CENTER)
-            waves = selected * amplitudes[tensor(src), None, None]
+            pair_idx = torch.as_tensor(
+                np.stack((source_pos, cells[dest], src), axis=0), device=dev, dtype=torch.long,
+            )
+            source_pos_t, dest_cells_t, src_t = pair_idx[0], pair_idx[1], pair_idx[2]
+            own_pos = np.flatnonzero(dest == src)
+            t_own_idx = torch.as_tensor(np.stack((target, own_pos), axis=0), device=dev, dtype=torch.long)
+            target_t, own_pos_t = t_own_idx[0], t_own_idx[1]
+            selected = rx.channel.srs_projected_links(cells[dest], ids[src], tone_hz, tx[source_pos_t],
+                                                      projection[dest_cells_t], slot + SRS_SYMBOL_CENTER)
+            waves = selected * amplitudes[src_t, None, None]
             received = waves.reshape(len(target), len(sources), 256, -1).sum(1)
-            own = waves[tensor(dest == src)]
+            own = waves[own_pos_t]
             noise = torch.randn(received.shape, dtype=received.dtype, device=dev, generator=rx.generator)
             projected_noise = noise @ root
             previous = previous_noise.get((self.overlap.get(band), comb))
@@ -153,24 +174,60 @@ class PilotSounding:
                 common, left, right = np.intersect1d(prev_cells, cells[target], return_indices=True)
                 if len(common):
                     a, b = overlapping_noise_roots(self.bands, self.overlap[band], band, comb, rx.cells, dev)
-                    key = tensor(common)
-                    projected_noise[tensor(right)] = prev_noise[tensor(left)] @ a[key] + noise[tensor(right)] @ b[key]
+                    ov_idx = torch.as_tensor(np.stack((common, left, right), axis=0), device=dev, dtype=torch.long)
+                    key, left_t, right_t = ov_idx[0], ov_idx[1], ov_idx[2]
+                    projected_noise[right_t] = prev_noise[left_t] @ a[key] + noise[right_t] @ b[key]
             if band in self.overlap.values():
                 previous_noise[band, comb] = cells[target], noise
             measured = received + projected_noise
-            fitted, error = estimate_sounding(measured, variance)
-            scale = amplitudes[tensor(target), None, None, None]
-            output[tensor(target)] = fitted / scale
-            uncertainty[tensor(target)] = error / scale[:, 0].square()
-            # Truth is used only for these diagnostics after the estimate has been fixed.
-            raw = measured[..., :8].unflatten(-1, (2, 4)).transpose(1, 2) / scale
-            foreign = (received-own)[..., :8].unflatten(-1, (2, 4)).transpose(1, 2) / scale
-            ref = truth[tensor(target)]
-            self.energy[ids[target]] += torch.stack([
-                v.abs().square().double().sum((1, 2, 3)) for v in (ref, output[tensor(target)]-ref, raw-ref, foreign)
-            ], dim=-1).cpu().numpy()
+            scale = amplitudes[target_t, None, None, None]
+            if batch_estimate:
+                n_stat = measured.shape[-1]
+                pending_batches.setdefault(n_stat, []).append((target_t, measured, variance, scale, received - own))
+            else:
+                fitted, error = estimate_sounding(measured, variance)
+                est_t = fitted / scale
+                output[target_t] = est_t
+                uncertainty[target_t] = error / scale[:, 0].square()
+                raw = measured[..., :8].unflatten(-1, (2, 4)).transpose(1, 2) / scale
+                foreign = (received - own)[..., :8].unflatten(-1, (2, 4)).transpose(1, 2) / scale
+                ref = truth[target_t]
+                energy_gpu[target_t] = torch.stack([
+                    v.abs().square().double().sum((1, 2, 3)) for v in (ref, est_t - ref, raw - ref, foreign)
+                ], dim=-1)
             self.cross_links += np.count_nonzero(cells[dest] != cells[src])
+        if pending_batches:
+            for items in pending_batches.values():
+                if len(items) == 1:
+                    target_t, measured, variance, scale, foreign_raw = items[0]
+                    fitted, error = estimate_sounding(measured, variance)
+                    est_t = fitted / scale
+                    output[target_t] = est_t
+                    uncertainty[target_t] = error / scale[:, 0].square()
+                    raw = measured[..., :8].unflatten(-1, (2, 4)).transpose(1, 2) / scale
+                    foreign = foreign_raw[..., :8].unflatten(-1, (2, 4)).transpose(1, 2) / scale
+                    ref = truth[target_t]
+                    energy_gpu[target_t] = torch.stack([
+                        v.abs().square().double().sum((1, 2, 3)) for v in (ref, est_t - ref, raw - ref, foreign)
+                    ], dim=-1)
+                else:
+                    target_all = torch.cat([it[0] for it in items], dim=0)
+                    meas_all = torch.cat([it[1] for it in items], dim=0)
+                    var_all = torch.cat([it[2][None].expand(len(it[0]), -1) for it in items], dim=0)
+                    scale_all = torch.cat([it[3] for it in items], dim=0)
+                    for_all = torch.cat([it[4] for it in items], dim=0)
+                    fitted, error = estimate_sounding(meas_all, var_all)
+                    est_all = fitted / scale_all
+                    output[target_all] = est_all
+                    uncertainty[target_all] = error / scale_all[:, 0].square()
+                    raw = meas_all[..., :8].unflatten(-1, (2, 4)).transpose(1, 2) / scale_all
+                    foreign = for_all[..., :8].unflatten(-1, (2, 4)).transpose(1, 2) / scale_all
+                    ref = truth[target_all]
+                    energy_gpu[target_all] = torch.stack([
+                        v.abs().square().double().sum((1, 2, 3)) for v in (ref, est_all - ref, raw - ref, foreign)
+                    ], dim=-1)
+        self.energy[ids] += energy_gpu.cpu().numpy()
         self.last_variance = uncertainty
         self.count[ids] += 1
-        self.cap_count += int(self.capped[ids,bands].sum())
+        self.cap_count += int(self.capped[ids, bands].sum())
         return output
