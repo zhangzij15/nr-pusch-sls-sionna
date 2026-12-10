@@ -8,7 +8,7 @@
 
 - [1. 命令行接口（CLI）与常见场景速查](#1-命令行接口cli与常见场景速查)
 - [2. 内置预设（`PRESETS`）对照表](#2-内置预设presets对照表)
-- [3. 完整 CLI 参数分组手册（47 项）](#3-完整-cli-参数分组手册47-项)
+- [3. 完整 CLI 参数分组手册（48 项）](#3-完整-cli-参数分组手册48-项)
 - [4. Python 高层编程接口](#4-python-高层编程接口)
 - [5. 输出目录、断点续跑与数据模式](#5-输出目录断点续跑与数据模式)
 
@@ -54,9 +54,9 @@ pusch-sls [OPTIONS]          # 通过 `pip install -e .` 安装后可用
 
 ---
 
-## 3. 完整 CLI 参数分组手册（47 项）
+## 3. 完整 CLI 参数分组手册（48 项）
 
-以下 5 组表格涵盖 [`sls/api.py`](../sls/api.py) `build_arg_parser()` 定义的全部 47 个 CLI 标志（含 `BooleanOptionalAction` 的肯定/否定成对形式）。
+以下 5 组表格涵盖 [`sls/api.py`](../sls/api.py) `build_arg_parser()` 定义的全部 48 个 CLI 标志（含 `BooleanOptionalAction` 的肯定/否定成对形式）。
 
 ### 3.1 预设与扫描模式（5 项）
 
@@ -112,15 +112,16 @@ pusch-sls [OPTIONS]          # 通过 `pip install -e .` 安装后可用
 | `--max-power-dbm` | float | 终端最大总发射功率上限 $`P_{\max}`$（dBm） |
 | `--noise-figure-db` | float | 基站接收机噪声系数 NF（dB） |
 
-### 3.5 设备、并发、输出与断点续跑（7 项）
+### 3.5 设备、并发、输出与断点续跑（8 项）
 
 | 参数 | 类型 / 可选值 | 说明 |
 | --- | --- | --- |
 | `--device` | str | 计算设备：`auto`（有 CUDA 自动选 `cuda:0`，否则 `cpu`）、`cpu`、`cuda` 或 `cuda:<idx>` |
-| `--workers` | int (`1..4`) | `--csi-sweep` 模式下同一种子内共享单份只读信道并发推进的 CSI 模式数（默认 `1`；8 GB GPU 推荐 `2`，实测提速 `1.33–1.40×` 且与串行逐比特一致） |
-| `--torch-threads` | int (`>= 1`) | 覆写 PyTorch CPU 算子内线程数（默认串行 `3` / 并行 `4`） |
+| `--workers` | int (`1..4`) | `--csi-sweep` 或多种子运行的并发工作数（默认 `1`；8 GB GPU 推荐 `2`，且与串行 `--workers 1` 逐比特一致） |
+| `--parallel-backend` | `{auto, process, thread}` | `--workers > 1` 时的并发后端：`auto`（默认，CUDA 选用 `spawn` 多进程并串行化信道初始化、CPU 选用共享信道多线程）、`process`（独立 OS 进程混合分片：多种子按整颗种子分片，单种子按同 `srs_csi` 模式对分片）或 `thread`（单种子共享只读信道多线程） |
+| `--torch-threads` | int (`>= 1`) | 覆写每个 worker 的 PyTorch CPU 算子内线程数（未指定时自动调优：串行 `3`、多线程 `4`、多进程每进程 `clamp(cpu // (2*workers), 2, 4)`） |
 | `--output` | path | 结果输出目录；省略时自动生成至 `results/<preset_or_tag>_<mode>` |
-| `--resume` / `--no-resume` | bool | 默认启用 `--resume`，自动复用通过哈希与指纹校验的已有 `seeds/seed_<N>.json`（`--workers` 不同也完全互通） |
+| `--resume` / `--no-resume` | bool | 默认启用 `--resume`，自动复用通过哈希与指纹校验的已有 `seeds/seed_<N>.json`（不同 `--workers` 与 `--parallel-backend` 之间 100% 互通） |
 | `--report-only` | flag | 不运行仿真，仅从 `--output` 已有种子重新生成图、CSV、JSON 与 Markdown 报告（须配合 `--output`；4 条件扫描目录会先逐一重生成 4 个子模式报告再生成顶层对照报告） |
 
 > [!TIP]
@@ -186,8 +187,8 @@ pusch-sls [OPTIONS]          # 通过 `pip install -e .` 安装后可用
 | --- | --- | --- |
 | `PRESETS` / `preset_config(name, **overrides)` | [`sls/api.py`](../sls/api.py) | 基于内置预设生成 `SimulationConfig`，支持覆写任意字段及 `only_full` 别名 |
 | `resolve_device(device)` | [`sls/api.py`](../sls/api.py) | 规范化 `auto` / `cpu` / `cuda` / `cuda:<idx>` 设备字符串 |
-| `run_simulation(config, output_dir=None, *, resume=True, generate_report=True, verbose=True, torch_threads=None)` | [`sls/api.py`](../sls/api.py) | 运行单一 `(srs_csi, dmrs_csi)` 配置；`output_dir=None` 为纯内存模式（双业务时同样附加 `summary["ftp3"]` 与落盘模式对齐）；返回 `{"configuration", "records", "summary", ["output_dir"]}` |
-| `run_csi_sweep(config, output_dir, *, resume=True, generate_report=True, verbose=True, workers=1, torch_threads=None)` | [`sls/api.py`](../sls/api.py) | 在相同物理撒点上运行全部 4 种成对模式（支持 `workers=1..4` 共享信道并发且逐比特一致）并生成子目录与总对照报告；返回 `{"output_dir", "modes", "records", "summary"}` |
+| `run_simulation(config, output_dir=None, *, resume=True, generate_report=True, verbose=True, workers=1, torch_threads=None, parallel_backend="auto")` | [`sls/api.py`](../sls/api.py) | 运行单一 `(srs_csi, dmrs_csi)` 配置（支持 `workers=1..4` 与 `parallel_backend="auto"\|"process"\|"thread"` 多种子并发）；`output_dir=None` 为纯内存模式（双业务时同样附加 `summary["ftp3"]` 与落盘模式对齐）；返回 `{"configuration", "records", "summary", ["output_dir"]}` |
+| `run_csi_sweep(config, output_dir, *, resume=True, generate_report=True, verbose=True, workers=1, torch_threads=None, parallel_backend="auto")` | [`sls/api.py`](../sls/api.py) | 在相同物理撒点上运行全部 4 种成对模式（支持 `workers=1..4` 与 `parallel_backend="auto"\|"process"\|"thread"` 并发且 0-ULP 逐比特一致）并生成子目录与总对照报告；返回 `{"output_dir", "modes", "records", "summary"}` |
 | `cli_main(argv=None)` | [`sls/api.py`](../sls/api.py) | 以编程方式调用完整命令行入口，返回进程退出码 `0` |
 | `summarize_single_run(rows, *, traffic="full_buffer", config=None)` | [`sls/reporting.py`](../sls/reporting.py) | 聚合 UE 分位数、均值、系统吞吐量、零速率比例、初传/总 BLER、秩占比、分速度统计及可选 MU/SRS/Oracle 诊断 |
 | `summarize_csi_sweep(output_dir, *, traffic="full_buffer")` | [`sls/reporting.py`](../sls/reporting.py) | 跨 4 子目录校验 `drop_fingerprint_sha256` 与种子一致性，返回 `(summary_dict, curves_dict)` |

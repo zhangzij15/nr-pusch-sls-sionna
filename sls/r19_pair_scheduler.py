@@ -68,6 +68,18 @@ class PairScheduler:
             mid = (np.nextafter(edges, np.float32(0)).astype(float) + edges) * .5
             edges = np.where(mid.astype(np.float32) < edges, np.nextafter(mid, np.inf), mid)
         self.edges = np.where(admission.has_admissible_cell, edges, np.inf)
+        self._col0 = np.zeros((1, 1), dtype=int)
+        enc_native = np.isfinite(link.tbler).all(axis=-1)
+        if link.min_mcs == 0:
+            self.encodable = np.concatenate((np.ones((self.nbands, 4, 3), dtype=bool), enc_native), axis=-1)
+        else:
+            self.encodable = enc_native
+
+    @property
+    def raw(self):
+        if not len(self.band):
+            return np.empty((0, len(self.link.mcs)))
+        return self.link._prob(self.eff, self.band, self.layers, self.link.columns[None])
 
     def _init_chase(self):
         self.past_grid = np.zeros((self.users, 2, 4))
@@ -107,7 +119,7 @@ class PairScheduler:
         solo_g = np.where(side == 0, self.left[g], self.right[g])
         self.solo_row = self.row[c, b, solo_g, self.layers - 1, 0]
         self.eff = np.empty((len(b), len(self.link.mcs)))
-        self.raw = np.empty_like(self.eff)
+        self.raw0 = np.empty(len(b))
         self.breaks = np.empty_like(self.eff) if self.monotone else None
         self._link_rows(np.arange(len(b)))
         self.seen = stamp
@@ -124,23 +136,36 @@ class PairScheduler:
         self.coherence, self.age_epoch = predictor.coherence, predictor.age_epoch
 
     def _link_rows(self, rows):
+        if not len(rows):
+            return
+        grid_flat = self.grid.reshape(-1, 2, 4)
         for i in range(0, len(rows), 1024):
             s = rows[i:i+1024]
-            x = self.grid.reshape(-1, 2, 4)[self.grid_indices[s]].astype(float)
-            self.eff[s] = self.link._effective(x, self.band[s], self.layers[s], self.link.beta[None])
-            self.raw[s] = self.link._prob(self.eff[s], self.band[s], self.layers[s], self.link.columns[None])
-        if self.monotone:
-            # For every column m store the first multiplicative OLLA scale
-            # admitting any column >= m. The sorted row supports binary search.
-            threshold = self.edges[self.band[rows], self.layers[rows] - 1]
-            valid_col = np.isfinite(threshold) & np.isfinite(self.raw[rows])
-            eff = self.eff[rows]
-            ratio = np.divide(threshold, eff, out=np.full_like(threshold, np.inf), where=valid_col)
-            # Match the multiplication in BandLink.select at floating-point ties.
-            lower = np.where(valid_col, np.nextafter(ratio, 0.), 0.)
-            ratio = np.where(valid_col & (eff * lower >= threshold), lower, ratio)
-            ratio = np.where(valid_col & (eff * ratio < threshold), np.nextafter(ratio, np.inf), ratio)
-            self.breaks[rows] = np.minimum.accumulate(ratio[:, ::-1], axis=1)[:, ::-1]
+            b_s, r_s = self.band[s], self.layers[s]
+            x = grid_flat[self.grid_indices[s]].astype(float)
+            eff = self.link._effective(x, b_s, r_s, self.link.beta[None])
+            self.eff[s] = eff
+            self.raw0[s] = self.link._prob(eff[:, :1], b_s, r_s, self._col0)[:, 0]
+            if self.monotone:
+                # For every column m store the first multiplicative OLLA scale
+                # admitting any column >= m. The sorted row supports binary search.
+                threshold = self.edges[b_s, r_s - 1]
+                valid_col = np.isfinite(threshold) & self.encodable[b_s, r_s - 1]
+                ratio = np.divide(threshold, eff, out=np.full_like(threshold, np.inf), where=valid_col)
+                # Match the multiplication in BandLink.select at floating-point ties.
+                bits = ratio.view(np.int64)
+                pos_finite = valid_col & (bits > 0) & (bits < 0x7ff0000000000000)
+                if np.all(pos_finite | ~valid_col | (bits == 0)):
+                    lower = np.where(pos_finite, bits - 1, 0).view(np.float64)
+                    ratio = np.where(valid_col & (eff * lower >= threshold), lower, ratio)
+                    step_up = valid_col & (eff * ratio < threshold)
+                    if step_up.any():
+                        ratio[step_up] = (ratio[step_up].view(np.int64) + 1).view(np.float64)
+                else:
+                    lower = np.where(valid_col, np.nextafter(ratio, 0.), 0.)
+                    ratio = np.where(valid_col & (eff * lower >= threshold), lower, ratio)
+                    ratio = np.where(valid_col & (eff * ratio < threshold), np.nextafter(ratio, np.inf), ratio)
+                self.breaks[s] = np.minimum.accumulate(ratio[:, ::-1], axis=1)[:, ::-1]
 
     def _select(self, offsets, probe, available_bits=None):
         scale = np.power(10., np.asarray(offsets, dtype=float) / 10)
@@ -159,14 +184,22 @@ class PairScheduler:
                 step //= 2
         else:
             p = self.link._prob(self.eff * scale[:, None], self.band, self.layers, self.link.columns[None])
-            col = np.where((p <= self.link.target) & np.isfinite(self.raw), self.link.columns, -1).max(1)
-        floor = (col < 0) & (self.raw[:, 0] <= self.link.target)
+            col = np.where((p <= self.link.target) & self.encodable[self.band, self.layers - 1],
+                           self.link.columns, -1).max(1)
+        floor = (col < 0) & (self.raw0 <= self.link.target)
         if probe is not None:
             floor &= np.asarray(probe, dtype=bool)[self.owner]
         col = np.where(floor, 0, col)
+        normal_tx = (col >= 0) & ~floor
+        p = np.zeros(n, dtype=float)
+        if normal_tx.any():
+            nt = np.flatnonzero(normal_tx)
+            jn = col[nt]
+            p[nt] = self.link._prob((self.eff[nt, jn] * scale[nt])[:, None],
+                                    self.band[nt], self.layers[nt], jn[:, None])[:, 0]
+        if floor.any():
+            p[floor] = self.raw0[floor]
         j = col.clip(min=0)
-        p = self.link._prob((self.eff[rows, j] * scale)[:, None], self.band, self.layers, j[:, None])[:, 0]
-        p = np.where(floor, self.raw[:, 0], p)
         payload = self.link.tbs[self.band, self.layers - 1, j]
         if available_bits is not None:
             payload = np.minimum(payload, available_bits[self.owner])

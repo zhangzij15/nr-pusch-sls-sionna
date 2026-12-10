@@ -23,17 +23,26 @@ LOSS_FLOOR = math.log1p(math.exp(-DECODER_LLR_MAX))
 def _constants(order, device, dtype):
     levels = np.unique(qam(order, precision="double").real)
     # PAM indices are the native bit labels for one axis of the QAM grid.
-    gray = np.argsort(pam(order//2, normalize=False, precision="double").real)
+    gray = np.argsort(pam(order // 2, normalize=False, precision="double").real)
     size = levels.size
     indices = []
-    for bit in range(order//2):
+    for bit in range(order // 2):
         labels = (gray >> bit) & 1
         indices.append(tuple(torch.as_tensor(x, device=device) for x in
                              (np.flatnonzero(labels == 0), np.flatnonzero(labels == 1),
-                              labels[size//2:].astype(bool))))
+                              labels[size // 2:].astype(bool))))
     nodes, weights = np.polynomial.hermite.hermgauss(20)
     return (*(torch.as_tensor(x, device=device, dtype=dtype)
               for x in (levels, nodes, weights / math.sqrt(math.pi))), indices)
+
+
+@lru_cache(maxsize=24)
+def _stacked_bit_indices(order, device, dtype):
+    indices = _constants(order, device, dtype)[3]
+    zeros = torch.stack([z for z, _, _ in indices], dim=0)
+    ones = torch.stack([o for _, o, _ in indices], dim=0)
+    true_labels = torch.stack([t for _, _, t in indices], dim=0).T[None, :, None, None, :].contiguous()
+    return zeros, ones, true_labels
 
 
 @lru_cache(maxsize=8)
@@ -47,12 +56,12 @@ def _sharp_rule(center, amplitude, levels, scale, logarithmic, decoder_excess):
     """Resolve PAM decision transitions and the high-SNR Gaussian tail in noise coordinates."""
     nodes, weights, base = _piecewise_nodes(center.device, center.dtype)
     boundary = (amplitude[:, None] * ((levels[1:] + levels[:-1]) / 2))[:, None, None, :] - center[..., None]
-    inverse_slope = (1. / (2*(levels[1] - levels[0])*amplitude*scale))[:, None, None, None]
+    inverse_slope = (1. / (2 * (levels[1] - levels[0]) * amplitude * scale))[:, None, None, None]
     transition = 3 * inverse_slope
-    cuts = (boundary-transition, boundary, boundary+transition)
+    cuts = (boundary - transition, boundary, boundary + transition)
     if decoder_excess:
         sat = DECODER_LLR_MAX * inverse_slope
-        cuts += (boundary-sat, boundary+sat)
+        cuts += (boundary - sat, boundary + sat)
     edges = base.expand(*center.shape, -1)
     if logarithmic:
         # In the deep tail the decision surface can be many noise standard
@@ -62,14 +71,14 @@ def _sharp_rule(center, amplitude, levels, scale, logarithmic, decoder_excess):
         steps = levels[1:] - levels[0]
         shift = (amplitude * scale)[:, None] * steps
         tilt = torch.cat((-shift, shift), -1)[:, None, None, :].expand(*center.shape, -1)
-        edges = torch.cat((edges, *cuts, boundary-span, boundary+span, tilt-4, tilt, tilt+4), -1)
+        edges = torch.cat((edges, *cuts, boundary - span, boundary + span, tilt - 4, tilt, tilt + 4), -1)
     else:
-        edges = torch.cat((edges, *(cut.clamp(-12.,12.) for cut in cuts)), -1)
+        edges = torch.cat((edges, *(cut.clamp(-12., 12.) for cut in cuts)), -1)
     edges = edges.sort(dim=-1).values
     half = (.5 * edges.diff(dim=-1)).unsqueeze(-1)
     noise = (edges[..., :-1, None] + half * (1. + nodes)).flatten(-2)
     measure = (half * (weights / math.sqrt(math.pi))).flatten(-2)
-    return center[..., None] + noise, measure.log()-noise.square() if logarithmic else measure*(-noise.square()).exp()
+    return center[..., None] + noise, measure.log() - noise.square() if logarithmic else measure * (-noise.square()).exp()
 
 
 def _bit_loss(real, imag, assumed, order, *, metric_scale=None, aligned=False, logarithmic=False,
@@ -78,25 +87,32 @@ def _bit_loss(real, imag, assumed, order, *, metric_scale=None, aligned=False, l
     # switch sign between those nodes, so integrate on both sides explicitly.
     levels = _constants(order, real.device, real.dtype)[0]
     scale = torch.ones_like(assumed) if metric_scale is None else metric_scale
-    slope = 2*(levels[1]-levels[0])*assumed*scale
+    slope = 2 * (levels[1] - levels[0]) * assumed * scale
     sharp = slope > 4.
     if logarithmic and decoder_excess:
-        sharp |= slope*(real.abs() + imag.abs()) > DECODER_LLR_MAX
+        sharp |= slope * (real.abs() + imag.abs()) > DECODER_LLR_MAX
+    sharp_np = sharp.cpu().numpy()
+    if not sharp_np.any():
+        return _integrate_loss(real, imag, assumed, order, scale,
+                               aligned, logarithmic, False, decoder_excess, centered)
+    if sharp_np.all():
+        return _integrate_loss(real, imag, assumed, order, scale,
+                               aligned, logarithmic, True, decoder_excess, centered)
     result = torch.empty_like(real)
     for is_sharp in (False, True):
-        subset = sharp if is_sharp else ~sharp
-        if subset.any():
-            result[subset] = _integrate_loss(real[subset], imag[subset], assumed[subset], order, scale[subset],
-                                             aligned, logarithmic, is_sharp, decoder_excess, centered)
+        idx_np = np.flatnonzero(sharp_np if is_sharp else ~sharp_np)
+        idx = torch.as_tensor(idx_np, device=real.device, dtype=torch.long)
+        result[idx] = _integrate_loss(real[idx], imag[idx], assumed[idx], order, scale[idx],
+                                      aligned, logarithmic, is_sharp, decoder_excess, centered)
     return result
 
 
 def _integrate_loss(real, imag, assumed, order, metric_scale, aligned, logarithmic, sharp, decoder_excess, centered):
     # All amplitudes are in units of the complex disturbance standard deviation.
-    levels, nodes, weights, indices = _constants(order, real.device, real.dtype)
-    in_phase = levels[len(levels)//2:]
+    levels, nodes, weights, _ = _constants(order, real.device, real.dtype)
+    in_phase = levels[len(levels) // 2:]
     quadrature = levels[:1] if aligned else levels
-    center = real[:, None, None]*in_phase[None, :, None] - imag[:, None, None]*quadrature
+    center = real[:, None, None] * in_phase[None, :, None] - imag[:, None, None] * quadrature
     if sharp:
         samples, weights = _sharp_rule(center, assumed, levels, metric_scale, logarithmic, decoder_excess)
     else:
@@ -106,58 +122,60 @@ def _integrate_loss(real, imag, assumed, order, metric_scale, aligned, logarithm
     scale = metric_scale[:, None, None, None]
     if order == 2:
         # For positive true I, this is log p(y|+a)/p(y|-a).
-        llr = 4*levels[-1]*assumed[:, None, None, None]*samples*scale
-        signed_errors = [-llr]
+        llr = 4 * levels[-1] * assumed[:, None, None, None] * samples * scale
+        signed_errors = (-llr).unsqueeze(0)
     else:
         reference = (assumed[:, None] * levels)[:, None, None, None, :]
         if centered:
             # Cancel the common squared observation before computing either
             # partition. Evaluate nearly equal log-partitions relative to
             # their common value at a zero decoder metric.
-            metric = (2*samples[..., None] - reference) * (reference * scale[..., None])
+            metric = (2 * samples[..., None] - reference) * (reference * scale[..., None])
             small_metric = metric.abs().amax(-1) < 1.
             relative = torch.expm1(metric.clamp(-1., 1.))
         else:
             metric = -(samples[..., None] - reference).square()
             metric *= scale[..., None]
-        signed_errors = []
-        for zeros, ones, true_labels in indices:
-            llr = torch.logsumexp(metric[..., ones], -1) - torch.logsumexp(metric[..., zeros], -1)
-            if centered:
-                relative_llr = torch.log1p(relative[..., ones].mean(-1)) - torch.log1p(relative[..., zeros].mean(-1))
-                llr = torch.where(small_metric, relative_llr, llr)
-            signed_errors.append(torch.where(true_labels[None, :, None, None], -llr, llr))
+        zeros_idx, ones_idx, true_labels = _stacked_bit_indices(order, real.device, real.dtype)
+        llr = torch.logsumexp(metric[..., ones_idx], -1) - torch.logsumexp(metric[..., zeros_idx], -1)
+        if centered:
+            relative_llr = (torch.log1p(relative[..., ones_idx].mean(-1))
+                            - torch.log1p(relative[..., zeros_idx].mean(-1)))
+            llr = torch.where(small_metric[..., None], relative_llr, llr)
+        signed_errors = torch.where(true_labels, -llr, llr).movedim(-1, 0).contiguous()
     if centered:
-        errors = torch.stack(signed_errors)
-        half = .5 * (errors.clamp(-DECODER_LLR_MAX, DECODER_LLR_MAX) if decoder_excess else errors)
+        half = .5 * (signed_errors.clamp(-DECODER_LLR_MAX, DECODER_LLR_MAX) if decoder_excess else signed_errors)
         # softplus(x) - ln(2) = x/2 + log(cosh(x/2)). Keep the
         # quadratic term accurate at low information and avoid overflow.
         magnitude = half.abs()
-        log_cosh = torch.where(magnitude < 1., torch.log1p(2*torch.sinh(.5*magnitude.clamp_max(1.)).square()),
-                               magnitude + softplus(-2*magnitude) - math.log(2.))
+        log_cosh = torch.where(magnitude < 1., torch.log1p(2 * torch.sinh(.5 * magnitude.clamp_max(1.)).square()),
+                               magnitude + softplus(-2 * magnitude) - math.log(2.))
         return ((half + log_cosh) * weights).sum(-1).mean((0, 2, 3))
     if decoder_excess:
         # Subtract the universal loss at perfect decisions analytically:
         # softplus(x)-softplus(-L) = log1p(sigmoid(-L)*expm1(x+L)).
         # This preserves the invertible excess in the saturated high-SNR tail.
         p_floor = 1. / (1. + math.exp(DECODER_LLR_MAX))
-        losses = [torch.log1p(p_floor*torch.expm1(x.clamp(-DECODER_LLR_MAX, DECODER_LLR_MAX) + DECODER_LLR_MAX))
-                  for x in signed_errors]
+        losses = torch.log1p(p_floor * torch.expm1(
+            signed_errors.clamp(-DECODER_LLR_MAX, DECODER_LLR_MAX) + DECODER_LLR_MAX))
         if logarithmic:
-            log_losses = torch.stack([torch.logsumexp(x.log() + weights, -1) for x in losses], -1).flatten(1)
+            log_losses = torch.logsumexp(losses.log() + weights, -1).movedim(0, -1).flatten(1)
             return torch.logsumexp(log_losses, -1) - math.log(log_losses.size(-1))
-        return (sum(losses)*weights).sum(-1).mean((1, 2)) / len(losses)
+        total = losses[0]
+        for bit in range(1, losses.size(0)):
+            total = total + losses[bit]
+        return (total * weights).sum(-1).mean((1, 2)) / losses.size(0)
     if logarithmic:
         # log(softplus(x)) tends to x for negative x. Retain the exponent
         # even when the probability itself would underflow double precision.
-        log_losses = []
-        for value in signed_errors:
-            log_softplus = torch.where(value < -40., value, softplus(value.clamp_min(-40.)).log())
-            log_losses.append(torch.logsumexp(log_softplus + weights, -1))
-        log_losses = torch.stack(log_losses, -1).flatten(1)
+        log_softplus = torch.where(signed_errors < -40., signed_errors, softplus(signed_errors.clamp_min(-40.)).log())
+        log_losses = torch.logsumexp(log_softplus + weights, -1).movedim(0, -1).flatten(1)
         return torch.logsumexp(log_losses, -1) - math.log(log_losses.size(-1))
-    loss = sum(softplus(value) for value in signed_errors)
-    return (loss*weights).sum(-1).mean((1, 2)) / len(signed_errors)
+    sp = softplus(signed_errors)
+    total = sp[0]
+    for bit in range(1, sp.size(0)):
+        total = total + sp[bit]
+    return (total * weights).sum(-1).mean((1, 2)) / sp.size(0)
 
 
 @lru_cache(maxsize=12)
@@ -165,25 +183,81 @@ def _awgn_curve(order, device, clip_llr):
     # This short one-dimensional inverse is shared across all grants. Match
     # numerical quadrature on the two channels to avoid a baseline offset.
     db = torch.arange(-100., 60.01, .05, dtype=torch.float64)
-    amp = torch.pow(10., db/20.)
+    amp = torch.pow(10., db / 20.)
     axis = -torch.cat([_bit_loss(a, torch.zeros_like(a), a, order, aligned=True, logarithmic=True, decoder_excess=clip_llr)
                        for a in amp.split(256)])
     axis = torch.cummax(axis, dim=0).values
     return axis.to(device), db.to(device)
 
 
+def _parse_modulation_orders(modulation_order, shape, device):
+    """Validate QAM orders on CPU when possible and return (orders_gpu_or_None, orders_cpu_or_None, present_orders)."""
+    if isinstance(modulation_order, (bool, np.bool_)):
+        raise ValueError("Table 1 supports 2, 4 or 6 bits per QAM symbol")
+    if isinstance(modulation_order, (int, np.integer)):
+        val = int(modulation_order)
+        if val not in (2, 4, 6):
+            raise ValueError("Table 1 supports 2, 4 or 6 bits per QAM symbol")
+        return None, None, (val,)
+    if torch.is_tensor(modulation_order):
+        if (modulation_order.dtype == torch.bool or modulation_order.is_floating_point()
+                or modulation_order.is_complex()):
+            raise ValueError("Table 1 supports 2, 4 or 6 bits per QAM symbol")
+        if modulation_order.device.type == "cpu":
+            arr = modulation_order.numpy()
+            uniq = np.unique(arr)
+            if not np.isin(uniq, (2, 4, 6)).all():
+                raise ValueError("Table 1 supports 2, 4 or 6 bits per QAM symbol")
+            torch.broadcast_shapes(modulation_order.shape, shape)
+            present = tuple(int(o) for o in uniq)
+            if len(present) <= 1:
+                return None, None, present
+            return None, np.broadcast_to(arr, shape), present
+        orders = torch.broadcast_to(modulation_order.to(device=device), shape)
+        if not torch.all((orders == 2) | (orders == 4) | (orders == 6)):
+            raise ValueError("Table 1 supports 2, 4 or 6 bits per QAM symbol")
+        return orders, None, (2, 4, 6)
+    arr = np.asarray(modulation_order)
+    if arr.dtype.kind not in "iu":
+        raise ValueError("Table 1 supports 2, 4 or 6 bits per QAM symbol")
+    uniq = np.unique(arr)
+    if not np.isin(uniq, (2, 4, 6)).all():
+        raise ValueError("Table 1 supports 2, 4 or 6 bits per QAM symbol")
+    torch.broadcast_shapes(tuple(arr.shape), shape)
+    present = tuple(int(o) for o in uniq)
+    if len(present) <= 1:
+        return None, None, present
+    return None, np.broadcast_to(arr, shape), present
+
+
+def _bucket_chunk_size(order, same_axes, is_sharp, is_double, logarithmic=False):
+    """Bound temporary quadrature memory for sharp unaligned high-order QAM without adding syncs."""
+    if not is_sharp:
+        return 512
+    if not same_axes:
+        if order == 6:
+            if is_double:
+                return 16 if logarithmic else 32
+            return 64
+        if order == 4:
+            return 64 if is_double else 128
+        return 512
+    if order == 6 and is_double:
+        return 128 if logarithmic else 256
+    return 512
+
+
 @torch.inference_mode()
 def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_variance=None, clip_llr=True):
     """AWGN-equivalent SINR with LDPC input saturation. Disable clipping for raw APP diagnostics."""
-    variance = torch.as_tensor(variance, dtype=wanted.real.dtype, device=wanted.device)
+    device = wanted.device
+    variance = torch.as_tensor(variance, dtype=wanted.real.dtype, device=device)
     if metric_variance is None:
         metric_variance = variance
     else:
-        metric_variance = torch.as_tensor(metric_variance, dtype=variance.dtype, device=variance.device)
+        metric_variance = torch.as_tensor(metric_variance, dtype=variance.dtype, device=device)
     wanted, assumed, variance, metric_variance = torch.broadcast_tensors(wanted, assumed, variance, metric_variance)
-    orders = torch.broadcast_to(torch.as_tensor(modulation_order, device=wanted.device), wanted.shape)
-    if not torch.all((orders == 2) | (orders == 4) | (orders == 6)):
-        raise ValueError("Table 1 supports 2, 4 or 6 bits per QAM symbol")
+    orders_t, orders_cpu, present_orders = _parse_modulation_orders(modulation_order, wanted.shape, device)
     # Standardize the amplitude before squaring. An arbitrary small filter
     # normalization can make |wanted|² underflow while its SINR is finite.
     std = torch.where(variance > 0, variance, 1.).sqrt()
@@ -191,63 +265,150 @@ def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_
     usable = (assumed.abs() > 0) & (wanted.abs() > 0) & (variance > 0) & (metric_variance > 0)
     # Independently contracted matrix diagonals can differ by several ULPs.
     eps = torch.finfo(wanted.real.dtype).eps
-    same_gain = (wanted-assumed).abs() <= 8*eps*torch.maximum(wanted.abs(), assumed.abs())
-    same_variance = (variance-metric_variance).abs() <= 8*eps*torch.maximum(variance, metric_variance)
+    same_gain = (wanted - assumed).abs() <= 8 * eps * torch.maximum(wanted.abs(), assumed.abs())
+    same_variance = (variance - metric_variance).abs() <= 8 * eps * torch.maximum(variance, metric_variance)
     matched = same_gain & same_variance & usable
     result = torch.where(matched, coherent, 0.)
-    for order in (2, 4, 6):
-        selected = usable & ~matched & (orders == order)
-        if not selected.any():
-            continue
-        h, est = wanted[selected], assumed[selected]
-        std = variance[selected].sqrt()
-        rotated = h * (est.conj()/est.abs()) / std
-        amp = est.abs() / std
-        scale_d = variance[selected].double() / metric_variance[selected].double()
+    if not present_orders:
+        return result
+    active_mask = (usable & ~matched).reshape(-1)
+    wanted_flat = wanted.reshape(-1)
+    assumed_flat = assumed.reshape(-1)
+    var_flat = variance.reshape(-1)
+    mvar_flat = metric_variance.reshape(-1)
+    coherent_flat = coherent.reshape(-1)
+    result_flat = result.reshape(-1)
+    if orders_t is None and active_mask.numel() <= 65536:
+        base_np = np.flatnonzero(active_mask.cpu().numpy())
+        if base_np.size == 0:
+            return result
+        if orders_cpu is None:
+            order_groups = [(present_orders[0], torch.as_tensor(base_np, device=device, dtype=torch.long))]
+        else:
+            orders_sel_cpu = orders_cpu.reshape(-1)[base_np]
+            parts, sizes, orders_hit = [], [], []
+            for order in present_orders:
+                sub = base_np[orders_sel_cpu == order]
+                if sub.size:
+                    orders_hit.append(order)
+                    parts.append(sub)
+                    sizes.append(int(sub.size))
+            packed = torch.as_tensor(np.concatenate(parts), device=device, dtype=torch.long)
+            order_groups = list(zip(orders_hit, packed.split(sizes)))
+    else:
+        base_idx = torch.nonzero(active_mask, as_tuple=True)[0]
+        if base_idx.numel() == 0:
+            return result
+        if orders_t is None and orders_cpu is None:
+            order_groups = [(present_orders[0], base_idx)]
+        else:
+            orders_sel_cpu = (orders_cpu.reshape(-1)[base_idx.cpu().numpy()]
+                              if orders_cpu is not None else orders_t.reshape(-1)[base_idx].cpu().numpy())
+            order_groups = []
+            for order in present_orders:
+                pos = np.flatnonzero(orders_sel_cpu == order)
+                if pos.size:
+                    if pos.size == orders_sel_cpu.size:
+                        order_groups.append((order, base_idx))
+                    else:
+                        order_groups.append((order, base_idx[torch.as_tensor(pos, device=device, dtype=torch.long)]))
+
+    zero_information = math.log(2.) - (LOSS_FLOOR if clip_llr else 0.)
+    zero_target = -math.log(zero_information)
+
+    for order, sel_idx in order_groups:
+        h = wanted_flat[sel_idx]
+        est = assumed_flat[sel_idx]
+        v_sel = var_flat[sel_idx]
+        mv_sel = mvar_flat[sel_idx]
+        std_sel = v_sel.sqrt()
+        rotated = h * (est.conj() / est.abs()) / std_sel
+        amp = est.abs() / std_sel
+        scale_d = v_sel.double() / mv_sel.double()
         scale = scale_d.to(amp.dtype)
         # With the two axes aligned, the orthogonal PAM symbol has no
         # influence on a bit metric. Allow only roundoff in this decision.
-        aligned = rotated.imag.abs() <= 8*eps*rotated.real.abs()
-        target = torch.empty_like(amp, dtype=torch.float64)
-        zero_information = math.log(2.) - (LOSS_FLOOR if clip_llr else 0.)
-        zero_target = -math.log(zero_information)
+        aligned = rotated.imag.abs() <= 8 * eps * rotated.real.abs()
+        if amp.dtype == torch.float32:
+            bound = 2.0 * (rotated.real.abs() + rotated.imag.abs()) + 1.5 * amp + 12.0
+            overflow = (~torch.isfinite(scale)) | (bound.double().square() * scale_d > 1e35)
+        else:
+            overflow = torch.zeros_like(aligned)
+        levels = _constants(order, device, amp.dtype)[0]
+        sharp = (2 * (levels[1] - levels[0]) * amp * scale) > 4.
+        # Consolidate all routing flags for this order into one tiny D2H transfer.
+        flags = torch.stack((aligned, overflow, sharp), dim=0).cpu().numpy()
+        aligned_np, overflow_np, sharp_np = flags[0], flags[1], flags[2]
+        safe_np = ~overflow_np
+        n_sel = len(amp)
+        loss = torch.full((n_sel,), float("nan"), dtype=torch.float64, device=device)
+        main_specs, main_parts, main_sizes = [], [], []
         for same_axes in (True, False):
-            subset = aligned if same_axes else ~aligned
-            if not subset.any():
-                continue
-            # Bound working memory. Use log-domain integration only in the
-            # near-zero-loss tail, and double near the zero-information limit.
-            subset_target = []
-            for z, a, s, sd in zip(rotated[subset].split(128), amp[subset].split(128),
-                                   scale[subset].split(128), scale_d[subset].split(128)):
-                if a.dtype == torch.float32:
-                    bound = 2.0 * (z.real.abs() + z.imag.abs()) + 1.5 * a + 12.0
-                    overflow = (~torch.isfinite(s)) | (bound.double().square() * sd > 1e35)
-                else:
-                    overflow = None
-                if overflow is not None and overflow.any():
-                    loss = torch.full(a.shape, float("nan"), dtype=torch.float64, device=a.device)
-                    safe = ~overflow
-                    if safe.any():
-                        loss[safe] = _bit_loss(z.real[safe], z.imag[safe], a[safe], order,
-                                               metric_scale=s[safe], aligned=same_axes,
-                                               decoder_excess=clip_llr).double()
-                else:
-                    loss = _bit_loss(z.real, z.imag, a, order, metric_scale=s, aligned=same_axes,
-                                     decoder_excess=clip_llr).double()
-                log_loss = loss.log()
-                sensitive = ~torch.isfinite(loss) | (loss < 1e-25) | ((loss-zero_information).abs() < 1e-4)
-                if sensitive.any():
-                    zd, ad = z[sensitive].to(torch.complex128), a[sensitive].double()
-                    log_loss[sensitive] = _bit_loss(zd.real, zd.imag, ad, order, metric_scale=sd[sensitive],
-                                                     aligned=same_axes, logarithmic=True, decoder_excess=clip_llr)
-                subset_target.append(-log_loss)
-            target[subset] = torch.cat(subset_target)
-        axis, db = _awgn_curve(order, wanted.device, clip_llr)
-        upper = torch.searchsorted(axis, target).clamp(1, len(axis)-1)
-        lo = upper-1
-        frac = ((target-axis[lo]) / (axis[upper]-axis[lo]).clamp_min(1e-15)).clamp(0., 1.)
-        equivalent = torch.pow(10., (db[lo] + frac*(db[upper]-db[lo]))/10.)
+            axis_np = aligned_np if same_axes else ~aligned_np
+            for is_sharp in (False, True):
+                bucket = np.flatnonzero(safe_np & axis_np & (sharp_np if is_sharp else ~sharp_np))
+                if bucket.size:
+                    main_specs.append((same_axes, is_sharp, bucket.size == n_sel))
+                    if bucket.size != n_sel:
+                        main_parts.append(bucket)
+                        main_sizes.append(int(bucket.size))
+        main_packed = (torch.as_tensor(np.concatenate(main_parts), device=device, dtype=torch.long).split(main_sizes)
+                       if main_parts else ())
+        packed_iter = iter(main_packed)
+        is_double_main = amp.dtype == torch.float64
+        for same_axes, is_sharp, is_all in main_specs:
+            bucket_t = None if is_all else next(packed_iter)
+            bucket_len = n_sel if is_all else len(bucket_t)
+            step = _bucket_chunk_size(order, same_axes, is_sharp, is_double_main, logarithmic=False)
+            for start in range(0, bucket_len, step):
+                idx = slice(start, start + step) if is_all else bucket_t[start:start + step]
+                z_b = rotated[idx]
+                loss[idx] = _integrate_loss(
+                    z_b.real, z_b.imag, amp[idx], order, scale[idx],
+                    same_axes, False, is_sharp, clip_llr, False,
+                ).double()
+        log_loss = loss.log()
+        sensitive = ~torch.isfinite(loss) | (loss < 1e-25) | ((loss - zero_information).abs() < 1e-4)
+        levels_d = _constants(order, device, torch.float64)[0]
+        rot_r_d = rotated.real.double()
+        rot_i_d = rotated.imag.double()
+        amp_d = amp.double()
+        slope_d = 2 * (levels_d[1] - levels_d[0]) * amp_d * scale_d
+        sharp_d = slope_d > 4.
+        if clip_llr:
+            sharp_d = sharp_d | (slope_d * (rot_r_d.abs() + rot_i_d.abs()) > DECODER_LLR_MAX)
+        sens_flags = torch.stack((sensitive, sharp_d), dim=0).cpu().numpy()
+        sens_np, sharp_d_np = sens_flags[0], sens_flags[1]
+        if sens_np.any():
+            sens_specs, sens_parts, sens_sizes = [], [], []
+            for same_axes in (True, False):
+                axis_np = aligned_np if same_axes else ~aligned_np
+                for is_sharp in (False, True):
+                    bucket = np.flatnonzero(sens_np & axis_np & (sharp_d_np if is_sharp else ~sharp_d_np))
+                    if bucket.size:
+                        sens_specs.append((same_axes, is_sharp, bucket.size == n_sel))
+                        if bucket.size != n_sel:
+                            sens_parts.append(bucket)
+                            sens_sizes.append(int(bucket.size))
+            sens_packed = (torch.as_tensor(np.concatenate(sens_parts), device=device, dtype=torch.long).split(sens_sizes)
+                           if sens_parts else ())
+            sens_iter = iter(sens_packed)
+            for same_axes, is_sharp, is_all in sens_specs:
+                bucket_t = None if is_all else next(sens_iter)
+                bucket_len = n_sel if is_all else len(bucket_t)
+                step = _bucket_chunk_size(order, same_axes, is_sharp, True, logarithmic=True)
+                for start in range(0, bucket_len, step):
+                    idx = slice(start, start + step) if is_all else bucket_t[start:start + step]
+                    log_loss[idx] = _integrate_loss(
+                        rot_r_d[idx], rot_i_d[idx], amp_d[idx], order, scale_d[idx],
+                        same_axes, True, is_sharp, clip_llr, False,
+                    )
+        target = -log_loss
+        axis, db = _awgn_curve(order, device, clip_llr)
+        upper = torch.searchsorted(axis, target).clamp(1, len(axis) - 1)
+        lo = upper - 1
+        frac = ((target - axis[lo]) / (axis[upper] - axis[lo]).clamp_min(1e-15)).clamp(0., 1.)
+        equivalent = torch.pow(10., (db[lo] + frac * (db[upper] - db[lo])) / 10.)
         below_grid = target < axis[0]
         equivalent = equivalent.masked_fill(below_grid, 0.)
         # Invert from zero to the first AWGN point in linear SINR. Integrate
@@ -255,15 +416,30 @@ def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_
         # are lost when subtracting the two uncentered expectations.
         floor_information = -zero_information * torch.expm1(zero_target - axis[0])
         near_zero = below_grid & (target >= zero_target - 1e-12)
-        for same_axes in (True, False):
-            subset = near_zero & (aligned == same_axes)
-            indices = torch.where(subset)[0]
-            for block in indices.split(128):
-                if not block.numel():
-                    continue
-                z, a, s = rotated[block].to(torch.complex128), amp[block].double(), scale_d[block]
-                loss = _bit_loss(z.real, z.imag, a, order, metric_scale=s, aligned=same_axes,
-                                 decoder_excess=clip_llr, centered=True)
-                equivalent[block] = (-loss / floor_information).clamp(0., 1.) * torch.pow(10., db[0]/10.)
-        result[selected] = torch.minimum(equivalent.to(result.dtype), coherent[selected])
+        if near_zero.any():
+            sharp_c = slope_d > 4.
+            nz_flags = torch.stack((near_zero, sharp_c), dim=0).cpu().numpy()
+            nz_np, sharp_c_np = nz_flags[0], nz_flags[1]
+            db0_lin = torch.pow(10., db[0] / 10.)
+            nz_specs, nz_parts, nz_sizes = [], [], []
+            for same_axes in (True, False):
+                axis_np = aligned_np if same_axes else ~aligned_np
+                for is_sharp in (False, True):
+                    bucket = np.flatnonzero(nz_np & axis_np & (sharp_c_np if is_sharp else ~sharp_c_np))
+                    if bucket.size:
+                        nz_specs.append((same_axes, is_sharp))
+                        nz_parts.append(bucket)
+                        nz_sizes.append(int(bucket.size))
+            nz_packed = (torch.as_tensor(np.concatenate(nz_parts), device=device, dtype=torch.long).split(nz_sizes)
+                         if nz_parts else ())
+            for (same_axes, is_sharp), bucket_t in zip(nz_specs, nz_packed):
+                step = _bucket_chunk_size(order, same_axes, is_sharp, True, logarithmic=False)
+                for start in range(0, len(bucket_t), step):
+                    idx = bucket_t[start:start + step]
+                    c_loss = _integrate_loss(
+                        rot_r_d[idx], rot_i_d[idx], amp_d[idx], order, scale_d[idx],
+                        same_axes, False, is_sharp, clip_llr, True,
+                    )
+                    equivalent[idx] = (-c_loss / floor_information).clamp(0., 1.) * db0_lin
+        result_flat[sel_idx] = torch.minimum(equivalent.to(result.dtype), coherent_flat[sel_idx])
     return result

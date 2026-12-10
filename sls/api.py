@@ -1,14 +1,20 @@
 """High-level configuration, preset, execution, and CLI API for R19 PUSCH SLS."""
 
+import os
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("KMP_BLOCKTIME", "0")
+
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
 import math
+import multiprocessing
 from numbers import Integral, Real
-import os
 from pathlib import Path
 import re
 import threading
+import time
 from typing import Sequence
 
 import numpy as np
@@ -552,8 +558,173 @@ def _configuration_record(
     return record
 
 
+PARALLEL_BACKENDS = ("auto", "process", "thread")
+_WORKER_INIT_LOCK = None
+_WORKER_LINK_CACHE = {}
+
+
+class _null_context:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _resolve_backend(parallel_backend: str, workers: int, device_type: str) -> str:
+    if not isinstance(parallel_backend, str) or parallel_backend not in PARALLEL_BACKENDS:
+        raise ValueError(f"parallel_backend must be one of {PARALLEL_BACKENDS}, got {parallel_backend!r}")
+    if workers <= 1:
+        return "thread"
+    if parallel_backend == "auto":
+        return "process" if device_type == "cuda" else "thread"
+    return parallel_backend
+
+
+def _resolve_torch_threads(requested: int | None, backend: str, workers: int) -> int:
+    if requested is not None:
+        return _require_int(requested, "torch_threads")
+    if backend == "process" and workers > 1:
+        return max(2, min(4, (os.cpu_count() or 8) // (2 * workers)))
+    return 4 if workers > 1 else min(3, os.cpu_count() or 1)
+
+
+def _partition_modes_contiguous(
+    modes_list: Sequence[tuple[str, str]],
+    num_shards: int,
+) -> list[list[tuple[str, str]]]:
+    """Partition sorted modes into contiguous shards so same-srs_csi pairs stay together."""
+    ordered = sorted(modes_list)
+    if not ordered:
+        return []
+    k = max(1, min(int(num_shards), len(ordered)))
+    q, r = divmod(len(ordered), k)
+    chunks = []
+    offset = 0
+    for shard in range(k):
+        size = q + (1 if shard < r else 0)
+        chunks.append(ordered[offset : offset + size])
+        offset += size
+    return chunks
+
+
+def _init_process_worker(init_lock, torch_threads: int) -> None:
+    global _WORKER_INIT_LOCK
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("KMP_BLOCKTIME", "0")
+    _WORKER_INIT_LOCK = init_lock
+    torch.set_num_threads(int(torch_threads))
+
+
+def _process_worker_task(task: dict):
+    """Picklable top-level worker executing one seed or mode-shard in a spawned process."""
+    seed = task["seed"]
+    modes_to_run = task["modes"]
+    paths = task["paths"]
+    signatures = task["signatures"]
+    cached_fps = task["cached_fingerprints"]
+    config: SimulationConfig = task["config"]
+    net_cfg: SimConfig = task["net_cfg"]
+    verbose: bool = task["verbose"]
+    dev = torch.device(config.device)
+
+    link_key = (config.min_mcs, net_cfg.bler_target, config.dmrs_symbols)
+    link = _WORKER_LINK_CACHE.get(link_key)
+    if link is None:
+        link = BandLink(
+            band_prbs=BANDS,
+            min_mcs=config.min_mcs,
+            target=net_cfg.bler_target,
+            dmrs_symbols=config.dmrs_symbols,
+        )
+        _WORKER_LINK_CACHE[link_key] = link
+
+    channel = None
+    done_rows = {}
+    try:
+        lock = _WORKER_INIT_LOCK if _WORKER_INIT_LOCK is not None else _null_context()
+        with lock:
+            channel = draw_channel(
+                seed,
+                config.device,
+                config.channel_model,
+                net_cfg,
+                config.outdoor_only,
+                config.outdoor_mixed_speeds,
+            )
+            if hasattr(channel, "_prepare_beamspace"):
+                channel._prepare_beamspace()
+            fingerprint = drop_fingerprint(channel)
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+                torch.cuda.empty_cache()
+
+        for srs, dmrs in modes_to_run:
+            if cached_fps.get((srs, dmrs)) == fingerprint:
+                continue
+            row = simulate(
+                seed,
+                config.warmup_slots,
+                config.measurement_slots,
+                config.device,
+                link,
+                config.channel_model,
+                net_cfg,
+                config.rank_policy,
+                config.only_full,
+                config.probe_slots,
+                config.trace_slots,
+                config.pf_admission,
+                config.outdoor_only,
+                config.outdoor_mixed_speeds,
+                srs,
+                dmrs,
+                channel,
+                config.dmrs_model,
+                config.rank1_rescue,
+                config.mu_irc,
+                config.srs_model,
+                config.mu_prediction,
+                dmrs_symbols=config.dmrs_symbols,
+                precoding=config.precoding,
+                codebook_subset=config.codebook_subset,
+                full_power_mode=config.full_power_mode,
+                ruu_mode=config.ruu_mode,
+            )
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            row.update(signature=signatures[srs, dmrs], drop_fingerprint_sha256=fingerprint)
+            row["payload_sha256"] = seed_payload_sha256(row)
+            if paths is not None:
+                save_json(Path(paths[srs, dmrs]), row)
+            done_rows[srs, dmrs] = row
+            if verbose:
+                print(
+                    f"seed {seed} SRS {srs} DMRS {dmrs} complete ({row['runtime_seconds']:.1f} s)",
+                    flush=True,
+                )
+        return seed, fingerprint, done_rows
+    finally:
+        if channel is not None:
+            channel = None
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+
+
 def _install_threadsafe_home(channel) -> None:
     """Give each worker thread its own channel.home(slot) cache without mutating channel."""
+    if hasattr(channel, "_compute_home"):
+        tls = threading.local()
+
+        @torch.inference_mode()
+        def _home(slot):
+            if getattr(tls, "slot", None) != slot:
+                tls.cache = channel._compute_home(slot)
+                tls.slot = slot
+            return tls.cache
+
+        channel.home = _home
+        return
     if not hasattr(channel, "_home_omega"):
         return
     tls = threading.local()
@@ -606,7 +777,7 @@ def _prewarm_device_caches(channel, config: SimulationConfig, num_cells: int) ->
             _training_pilots(widths, num_cells, slot_in_frame, dev, config.dmrs_symbols, config.ruu_mode)
     if config.mu_irc or config.dmrs_model == "nr_ls":
         from sls.r19_dmrs import dmrs_ls_projections, dmrs_pilot_symbols
-        from sls.r19_soft_qam import _awgn_curve, _constants, _piecewise_nodes
+        from sls.r19_soft_qam import _awgn_curve, _constants, _piecewise_nodes, _stacked_bit_indices
 
         for slot_in_frame in range(20):
             dmrs_pilot_symbols(widths, num_cells, slot_in_frame, dev)
@@ -615,6 +786,7 @@ def _prewarm_device_caches(channel, config: SimulationConfig, num_cells: int) ->
             _piecewise_nodes(dev, dtype)
             for order in (2, 4, 6):
                 _constants(order, dev, dtype)
+                _stacked_bit_indices(order, dev, dtype)
         for order in (2, 4, 6):
             _awgn_curve(order, dev, True)
     if config.srs_model == "pilot_ls":
@@ -644,6 +816,351 @@ def _prewarm_device_caches(channel, config: SimulationConfig, num_cells: int) ->
         torch.cuda.synchronize(dev)
 
 
+def _run_process_modes(
+    config: SimulationConfig,
+    net_cfg: SimConfig,
+    modes: Sequence[tuple[str, str]],
+    mode_dirs: dict,
+    signatures: dict,
+    output_dir: Path | None,
+    *,
+    resume: bool,
+    verbose: bool,
+    workers: int,
+    torch_threads: int,
+    records: dict,
+) -> None:
+    """Execute seeds/mode-shards across spawned OS processes with serialized channel init."""
+    t_sweep = time.perf_counter()
+    seed_list = list(config.seed_range)
+    seed_cached = {}
+    seed_done = {seed: {} for seed in seed_list}
+    seed_paths = {
+        seed: (
+            {mode: mode_dirs[mode] / "seeds" / f"seed_{seed}.json" for mode in modes}
+            if output_dir is not None
+            else None
+        )
+        for seed in seed_list
+    }
+    pending_seeds = []
+
+    for seed in seed_list:
+        cached = {}
+        if output_dir is not None and resume:
+            for srs, dmrs in modes:
+                cached[srs, dmrs] = resumable_seed(
+                    seed_paths[seed][srs, dmrs],
+                    seed,
+                    signatures[srs, dmrs],
+                    srs,
+                    dmrs,
+                    config.srs_model,
+                    only_full=config.only_full,
+                    num_users=net_cfg.num_users,
+                    dmrs_symbols=config.dmrs_symbols,
+                    precoding=config.precoding,
+                    codebook_subset=config.codebook_subset,
+                    full_power_mode=config.full_power_mode,
+                    ruu_mode=config.ruu_mode,
+                )
+        seed_cached[seed] = cached
+        cached_drops = {row["drop_fingerprint_sha256"] for row in cached.values() if row is not None}
+        if len(cached_drops) == 1 and len(cached) == len(modes) and all(row is not None for row in cached.values()):
+            for srs, dmrs in modes:
+                row = cached[srs, dmrs]
+                seed_done[seed][srs, dmrs] = row
+                if verbose:
+                    print(f"seed {seed} SRS {srs} DMRS {dmrs} complete (cached)", flush=True)
+        else:
+            pending_seeds.append(seed)
+
+    # Hybrid sharding:
+    # - When pending_seeds >= workers: shard whole seeds across processes (zero duplicate draw_channel).
+    # - When pending_seeds < workers: split each seed's pending modes into contiguous shards,
+    #   keeping same-srs_csi pairs together in one process.
+    tasks = []
+    seed_authoritative_fp = {}
+    if pending_seeds:
+        whole_seed_mode = len(pending_seeds) >= workers
+        shards_per_seed = 1 if whole_seed_mode else max(1, workers // len(pending_seeds))
+        for seed in pending_seeds:
+            cached = seed_cached[seed]
+            cached_fps = {
+                m: row["drop_fingerprint_sha256"]
+                for m, row in cached.items()
+                if row is not None
+            }
+            if whole_seed_mode:
+                mode_shards = [list(modes)]
+            else:
+                cached_drops = set(cached_fps.values())
+                if len(cached_drops) == 1:
+                    to_run = [m for m in modes if m not in cached_fps]
+                    if not to_run:
+                        to_run = list(modes)
+                else:
+                    to_run = list(modes)
+                mode_shards = _partition_modes_contiguous(to_run, shards_per_seed)
+            str_paths = None if seed_paths[seed] is None else {m: str(p) for m, p in seed_paths[seed].items()}
+            for shard_modes in mode_shards:
+                tasks.append(
+                    dict(
+                        seed=seed,
+                        modes=shard_modes,
+                        paths=str_paths,
+                        signatures=signatures,
+                        cached_fingerprints=cached_fps,
+                        config=config,
+                        net_cfg=net_cfg,
+                        verbose=verbose,
+                    )
+                )
+
+    if len(tasks) == 1:
+        # Single unit of work: run in-process without spawn overhead.
+        seed, fp, done_rows = _process_worker_task(tasks[0])
+        seed_authoritative_fp[seed] = fp
+        seed_done[seed].update(done_rows)
+    elif len(tasks) > 1:
+        effective_workers = min(workers, len(tasks))
+        ctx = multiprocessing.get_context("spawn")
+        init_lock = ctx.Lock()
+        pool = ProcessPoolExecutor(
+            max_workers=effective_workers,
+            mp_context=ctx,
+            initializer=_init_process_worker,
+            initargs=(init_lock, torch_threads),
+        )
+        futures = {}
+        try:
+            futures = {pool.submit(_process_worker_task, task): task for task in tasks}
+            for fut in as_completed(futures):
+                seed, fp, done_rows = fut.result()
+                seed_authoritative_fp[seed] = fp
+                seed_done[seed].update(done_rows)
+        except BaseException:
+            for fut in futures:
+                fut.cancel()
+            procs = getattr(pool, "_processes", None)
+            if procs:
+                for proc in list(procs.values()):
+                    if proc.is_alive():
+                        proc.terminate()
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
+
+    # Reconcile any cached rows against authoritative drop fingerprints.
+    for seed in pending_seeds:
+        fp = seed_authoritative_fp[seed]
+        cached = seed_cached[seed]
+        mismatched = []
+        for srs, dmrs in modes:
+            if (srs, dmrs) in seed_done[seed]:
+                continue
+            row = cached.get((srs, dmrs))
+            if row is not None and row["drop_fingerprint_sha256"] == fp:
+                seed_done[seed][srs, dmrs] = row
+                if verbose:
+                    print(f"seed {seed} SRS {srs} DMRS {dmrs} complete (cached)", flush=True)
+            else:
+                mismatched.append((srs, dmrs))
+        if mismatched:
+            str_paths = None if seed_paths[seed] is None else {m: str(p) for m, p in seed_paths[seed].items()}
+            _, _, extra_rows = _process_worker_task(
+                dict(
+                    seed=seed,
+                    modes=mismatched,
+                    paths=str_paths,
+                    signatures=signatures,
+                    cached_fingerprints={},
+                    config=config,
+                    net_cfg=net_cfg,
+                    verbose=verbose,
+                )
+            )
+            seed_done[seed].update(extra_rows)
+
+    if verbose and pending_seeds:
+        print(
+            f"process sweep ({len(pending_seeds)} seeds, {len(tasks)} shards) "
+            f"wall={time.perf_counter() - t_sweep:.1f} s",
+            flush=True,
+        )
+
+    for seed in seed_list:
+        for mode in modes:
+            records[mode].append(seed_done[seed][mode])
+
+
+def _run_thread_modes(
+    config: SimulationConfig,
+    net_cfg: SimConfig,
+    dev: torch.device,
+    modes: Sequence[tuple[str, str]],
+    mode_dirs: dict,
+    signatures: dict,
+    output_dir: Path | None,
+    *,
+    resume: bool,
+    verbose: bool,
+    workers: int,
+    records: dict,
+) -> None:
+    """Execute seeds sequentially, optionally overlapping CSI modes via shared-channel threads."""
+    link = BandLink(
+        band_prbs=BANDS,
+        min_mcs=config.min_mcs,
+        target=net_cfg.bler_target,
+        dmrs_symbols=config.dmrs_symbols,
+    )
+    for seed in config.seed_range:
+        cached = {}
+        if output_dir is not None and resume:
+            for srs, dmrs in modes:
+                seed_path = mode_dirs[srs, dmrs] / "seeds" / f"seed_{seed}.json"
+                cached[srs, dmrs] = resumable_seed(
+                    seed_path,
+                    seed,
+                    signatures[srs, dmrs],
+                    srs,
+                    dmrs,
+                    config.srs_model,
+                    only_full=config.only_full,
+                    num_users=net_cfg.num_users,
+                    dmrs_symbols=config.dmrs_symbols,
+                    precoding=config.precoding,
+                    codebook_subset=config.codebook_subset,
+                    full_power_mode=config.full_power_mode,
+                    ruu_mode=config.ruu_mode,
+                )
+        cached_drops = {row["drop_fingerprint_sha256"] for row in cached.values() if row is not None}
+        channel = None
+        try:
+            if len(cached_drops) != 1 or len(cached) != len(modes) or any(row is None for row in cached.values()):
+                channel = draw_channel(
+                    seed,
+                    config.device,
+                    config.channel_model,
+                    net_cfg,
+                    config.outdoor_only,
+                    config.outdoor_mixed_speeds,
+                )
+                fingerprint = drop_fingerprint(channel)
+            else:
+                fingerprint = next(iter(cached_drops))
+
+            pending = []
+            done_rows = {}
+            for srs, dmrs in modes:
+                row = cached.get((srs, dmrs))
+                if row is not None and row["drop_fingerprint_sha256"] == fingerprint:
+                    done_rows[srs, dmrs] = row
+                    if verbose:
+                        print(f"seed {seed} SRS {srs} DMRS {dmrs} complete (cached)", flush=True)
+                else:
+                    pending.append((srs, dmrs))
+
+            if pending:
+                abort = threading.Event()
+
+                def _run_mode(srs: str, dmrs: str, shared_channel):
+                    if abort.is_set():
+                        return None
+                    try:
+                        # Share the default CUDA stream so PyTorch reuses a single caching
+                        # allocator pool across worker threads while overlapping CPU
+                        # scheduling/NumPy work with GPU kernel execution.
+                        row = simulate(
+                            seed,
+                            config.warmup_slots,
+                            config.measurement_slots,
+                            config.device,
+                            link,
+                            config.channel_model,
+                            net_cfg,
+                            config.rank_policy,
+                            config.only_full,
+                            config.probe_slots,
+                            config.trace_slots,
+                            config.pf_admission,
+                            config.outdoor_only,
+                            config.outdoor_mixed_speeds,
+                            srs,
+                            dmrs,
+                            shared_channel,
+                            config.dmrs_model,
+                            config.rank1_rescue,
+                            config.mu_irc,
+                            config.srs_model,
+                            config.mu_prediction,
+                            dmrs_symbols=config.dmrs_symbols,
+                            precoding=config.precoding,
+                            codebook_subset=config.codebook_subset,
+                            full_power_mode=config.full_power_mode,
+                            ruu_mode=config.ruu_mode,
+                        )
+                        if dev.type == "cuda":
+                            torch.cuda.synchronize(dev)
+                        row.update(signature=signatures[srs, dmrs], drop_fingerprint_sha256=fingerprint)
+                        row["payload_sha256"] = seed_payload_sha256(row)
+                        if output_dir is not None:
+                            save_json(mode_dirs[srs, dmrs] / "seeds" / f"seed_{seed}.json", row)
+                        return (srs, dmrs), row
+                    except BaseException:
+                        abort.set()
+                        raise
+
+                effective_workers = min(workers, len(pending))
+                if effective_workers > 1:
+                    _install_threadsafe_home(channel)
+                    _prewarm_device_caches(channel, config, net_cfg.num_sectors)
+                    pool = ThreadPoolExecutor(max_workers=effective_workers)
+                    futures = {}
+                    try:
+                        futures = {
+                            pool.submit(_run_mode, srs, dmrs, channel): (srs, dmrs) for srs, dmrs in pending
+                        }
+                        for fut in as_completed(futures):
+                            result = fut.result()
+                            if result is None:
+                                continue
+                            key, row = result
+                            done_rows[key] = row
+                            if verbose:
+                                print(
+                                    f"seed {seed} SRS {key[0]} DMRS {key[1]} complete ({row['runtime_seconds']:.1f} s)",
+                                    flush=True,
+                                )
+                    except BaseException:
+                        abort.set()
+                        for fut in futures:
+                            fut.cancel()
+                        pool.shutdown(wait=True, cancel_futures=True)
+                        raise
+                    else:
+                        pool.shutdown(wait=True)
+                else:
+                    for srs, dmrs in pending:
+                        key, row = _run_mode(srs, dmrs, channel)
+                        done_rows[key] = row
+                        if verbose:
+                            print(
+                                f"seed {seed} SRS {key[0]} DMRS {key[1]} complete ({row['runtime_seconds']:.1f} s)",
+                                flush=True,
+                            )
+        finally:
+            if channel is not None:
+                channel = None
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
+
+        for mode in modes:
+            records[mode].append(done_rows[mode])
+
+
 def _execute_modes(
     config: SimulationConfig,
     modes: Sequence[tuple[str, str]],
@@ -654,6 +1171,7 @@ def _execute_modes(
     verbose: bool,
     workers: int = 1,
     torch_threads: int | None = None,
+    parallel_backend: str = "auto",
 ):
     workers = _require_int(workers, "workers")
     if workers < 1 or workers > 4:
@@ -662,11 +1180,12 @@ def _execute_modes(
         torch_threads = _require_int(torch_threads, "torch_threads")
         if torch_threads < 1:
             raise ValueError("torch_threads must be at least 1")
-    default_threads = min(4 if workers > 1 else 3, os.cpu_count() or 1)
+    dev = torch.device(config.device)
+    backend = _resolve_backend(parallel_backend, workers, dev.type)
+    resolved_threads = _resolve_torch_threads(torch_threads, backend, workers)
     prev_threads = torch.get_num_threads()
-    torch.set_num_threads(default_threads if torch_threads is None else torch_threads)
+    torch.set_num_threads(resolved_threads)
     try:
-        dev = torch.device(config.device)
         net_cfg = config.network_config()
         model_hash = simulation_hash(
             config.pf_admission,
@@ -681,12 +1200,7 @@ def _execute_modes(
             ruu_mode=config.ruu_mode,
         )
         base_signature = _seed_signature_prefix(config, model_hash)
-        link = BandLink(
-            band_prbs=BANDS,
-            min_mcs=config.min_mcs,
-            target=net_cfg.bler_target,
-            dmrs_symbols=config.dmrs_symbols,
-        )
+        signatures = {(srs, dmrs): base_signature + [f"srs-{srs}", f"dmrs-{dmrs}"] for srs, dmrs in modes}
 
         mode_dirs = {}
         mode_configs = {}
@@ -700,150 +1214,34 @@ def _execute_modes(
                 mode_dirs[srs, dmrs] = mdir
 
         records = {mode: [] for mode in modes}
-        for seed in config.seed_range:
-            signatures = {(srs, dmrs): base_signature + [f"srs-{srs}", f"dmrs-{dmrs}"] for srs, dmrs in modes}
-            cached = {}
-            if output_dir is not None and resume:
-                for srs, dmrs in modes:
-                    seed_path = mode_dirs[srs, dmrs] / "seeds" / f"seed_{seed}.json"
-                    cached[srs, dmrs] = resumable_seed(
-                        seed_path,
-                        seed,
-                        signatures[srs, dmrs],
-                        srs,
-                        dmrs,
-                        config.srs_model,
-                        only_full=config.only_full,
-                        num_users=net_cfg.num_users,
-                        dmrs_symbols=config.dmrs_symbols,
-                        precoding=config.precoding,
-                        codebook_subset=config.codebook_subset,
-                        full_power_mode=config.full_power_mode,
-                        ruu_mode=config.ruu_mode,
-                    )
-            cached_drops = {row["drop_fingerprint_sha256"] for row in cached.values() if row is not None}
-            channel = None
-            try:
-                if len(cached_drops) != 1 or len(cached) != len(modes) or any(row is None for row in cached.values()):
-                    channel = draw_channel(
-                        seed,
-                        config.device,
-                        config.channel_model,
-                        net_cfg,
-                        config.outdoor_only,
-                        config.outdoor_mixed_speeds,
-                    )
-                    fingerprint = drop_fingerprint(channel)
-                else:
-                    fingerprint = next(iter(cached_drops))
-
-                pending = []
-                done_rows = {}
-                for srs, dmrs in modes:
-                    row = cached.get((srs, dmrs))
-                    if row is not None and row["drop_fingerprint_sha256"] == fingerprint:
-                        done_rows[srs, dmrs] = row
-                        if verbose:
-                            print(f"seed {seed} SRS {srs} DMRS {dmrs} complete (cached)", flush=True)
-                    else:
-                        pending.append((srs, dmrs))
-
-                if pending:
-                    abort = threading.Event()
-
-                    def _run_mode(srs: str, dmrs: str, shared_channel):
-                        if abort.is_set():
-                            return None
-                        try:
-                            # Share the default CUDA stream so PyTorch reuses a single caching
-                            # allocator pool across worker threads while overlapping CPU
-                            # scheduling/NumPy work with GPU kernel execution.
-                            row = simulate(
-                                seed,
-                                config.warmup_slots,
-                                config.measurement_slots,
-                                config.device,
-                                link,
-                                config.channel_model,
-                                net_cfg,
-                                config.rank_policy,
-                                config.only_full,
-                                config.probe_slots,
-                                config.trace_slots,
-                                config.pf_admission,
-                                config.outdoor_only,
-                                config.outdoor_mixed_speeds,
-                                srs,
-                                dmrs,
-                                shared_channel,
-                                config.dmrs_model,
-                                config.rank1_rescue,
-                                config.mu_irc,
-                                config.srs_model,
-                                config.mu_prediction,
-                                dmrs_symbols=config.dmrs_symbols,
-                                precoding=config.precoding,
-                                codebook_subset=config.codebook_subset,
-                                full_power_mode=config.full_power_mode,
-                                ruu_mode=config.ruu_mode,
-                            )
-                            if dev.type == "cuda":
-                                torch.cuda.synchronize(dev)
-                            row.update(signature=signatures[srs, dmrs], drop_fingerprint_sha256=fingerprint)
-                            row["payload_sha256"] = seed_payload_sha256(row)
-                            if output_dir is not None:
-                                save_json(mode_dirs[srs, dmrs] / "seeds" / f"seed_{seed}.json", row)
-                            return (srs, dmrs), row
-                        except BaseException:
-                            abort.set()
-                            raise
-
-                    effective_workers = min(workers, len(pending))
-                    if effective_workers > 1:
-                        _install_threadsafe_home(channel)
-                        _prewarm_device_caches(channel, config, net_cfg.num_sectors)
-                        pool = ThreadPoolExecutor(max_workers=effective_workers)
-                        futures = {}
-                        try:
-                            futures = {
-                                pool.submit(_run_mode, srs, dmrs, channel): (srs, dmrs) for srs, dmrs in pending
-                            }
-                            for fut in as_completed(futures):
-                                result = fut.result()
-                                if result is None:
-                                    continue
-                                key, row = result
-                                done_rows[key] = row
-                                if verbose:
-                                    print(
-                                        f"seed {seed} SRS {key[0]} DMRS {key[1]} complete ({row['runtime_seconds']:.1f} s)",
-                                        flush=True,
-                                    )
-                        except BaseException:
-                            abort.set()
-                            for fut in futures:
-                                fut.cancel()
-                            pool.shutdown(wait=True, cancel_futures=True)
-                            raise
-                        else:
-                            pool.shutdown(wait=True)
-                    else:
-                        for srs, dmrs in pending:
-                            key, row = _run_mode(srs, dmrs, channel)
-                            done_rows[key] = row
-                            if verbose:
-                                print(
-                                    f"seed {seed} SRS {key[0]} DMRS {key[1]} complete ({row['runtime_seconds']:.1f} s)",
-                                    flush=True,
-                                )
-            finally:
-                if channel is not None:
-                    channel = None
-                    if dev.type == "cuda":
-                        torch.cuda.empty_cache()
-
-            for mode in modes:
-                records[mode].append(done_rows[mode])
+        if backend == "process" and workers > 1:
+            _run_process_modes(
+                config,
+                net_cfg,
+                modes,
+                mode_dirs,
+                signatures,
+                output_dir,
+                resume=resume,
+                verbose=verbose,
+                workers=workers,
+                torch_threads=resolved_threads,
+                records=records,
+            )
+        else:
+            _run_thread_modes(
+                config,
+                net_cfg,
+                dev,
+                modes,
+                mode_dirs,
+                signatures,
+                output_dir,
+                resume=resume,
+                verbose=verbose,
+                workers=workers,
+                records=records,
+            )
         return mode_dirs, mode_configs, records
     finally:
         torch.set_num_threads(prev_threads)
@@ -856,7 +1254,9 @@ def run_simulation(
     resume: bool = True,
     generate_report: bool = True,
     verbose: bool = True,
+    workers: int = 1,
     torch_threads: int | None = None,
+    parallel_backend: str = "auto",
 ) -> dict:
     """Run a single (srs_csi, dmrs_csi) configuration with optional atomic caching and reporting."""
     out = Path(output_dir) if output_dir is not None else None
@@ -868,8 +1268,9 @@ def run_simulation(
         is_sweep=False,
         resume=resume,
         verbose=verbose,
-        workers=1,
+        workers=workers,
         torch_threads=torch_threads,
+        parallel_backend=parallel_backend,
     )
     rows = records[mode]
     cfg_dict = configs[mode]
@@ -894,6 +1295,7 @@ def run_csi_sweep(
     verbose: bool = True,
     workers: int = 1,
     torch_threads: int | None = None,
+    parallel_backend: str = "auto",
 ) -> dict:
     """Run all four paired (SRS ICE/RCE x DMRS ICE/RCE) modes on identical channel drops."""
     out = Path(output_dir)
@@ -906,6 +1308,7 @@ def run_csi_sweep(
         verbose=verbose,
         workers=workers,
         torch_threads=torch_threads,
+        parallel_backend=parallel_backend,
     )
     if generate_report:
         for mode, mdir in mode_dirs.items():
@@ -1014,13 +1417,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--workers",
         type=int,
         default=1,
-        help="Concurrent CSI modes per seed sharing one read-only channel in --csi-sweep (1..4; 2 recommended for 8 GB GPUs)",
+        help="Concurrent workers for --csi-sweep or multi-seed runs (1..4; 2 recommended for 8 GB GPUs)",
+    )
+    parser.add_argument(
+        "--parallel-backend",
+        choices=PARALLEL_BACKENDS,
+        default="auto",
+        help="Parallel backend when --workers > 1: 'auto' uses 'process' (spawn) on CUDA and 'thread' on CPU",
     )
     parser.add_argument(
         "--torch-threads",
         type=int,
         default=None,
-        help="Override PyTorch intra-op CPU thread count (defaults to 3 serial / 4 when --workers > 1)",
+        help="Override PyTorch intra-op CPU thread count per worker (auto-tuned when unset)",
     )
     parser.add_argument("--output", type=Path, default=None, help="Output directory for seeds and reports")
     parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
@@ -1139,6 +1548,7 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
             generate_report=True,
             workers=args.workers,
             torch_threads=args.torch_threads,
+            parallel_backend=args.parallel_backend,
         )
     else:
         run_simulation(
@@ -1146,6 +1556,8 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
             out,
             resume=args.resume,
             generate_report=True,
+            workers=args.workers,
             torch_threads=args.torch_threads,
+            parallel_backend=args.parallel_backend,
         )
     return 0

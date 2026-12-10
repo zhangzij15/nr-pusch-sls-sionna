@@ -25,9 +25,11 @@ class R19Channel:
 
     @torch.inference_mode()
     def __init__(self, seed, device="cpu", subband_prbs=WIDTHS, doppler_groups=4, *,
-                 users_per_sector=5, outdoor_only=False, outdoor_mixed_speeds=False):
+                 users_per_sector=5, outdoor_only=False, outdoor_mixed_speeds=False,
+                 keep_diffuse_bank=True):
         device = "cuda:0" if str(device) == "cuda" else str(device)
         self.device = torch.device(device)
+        self._one = torch.ones((), device=self.device, dtype=torch.float32)
         self.subband_prbs = tuple(subband_prbs)
         if (not self.subband_prbs or min(self.subband_prbs) <= 0
                 or sum(self.subband_prbs) != 273 or doppler_groups < 1):
@@ -94,13 +96,29 @@ class R19Channel:
         frequencies = (center_prb + .5 - sum(subband_prbs)/2.) * 360000.
         self.center_hz = frequencies
         # One extra group contains only the deterministic LOS component.
-        bins = doppler_groups + 1
-        self._bank = torch.empty((21, self.users, len(widths), bins, 1024), dtype=torch.complex64, device=device)
-        self._omega = torch.empty((21, self.users, bins), device=device)
         ray_count = math.prod(rays.aoa.shape[-2:])
-        self._home_rays = torch.empty((self.users, ray_count, 1024), dtype=torch.complex64, device=device)
-        self._home_freq = torch.empty((self.users, len(widths), ray_count), dtype=torch.complex64, device=device)
-        self._home_omega = torch.empty((self.users, ray_count), device=device)
+        if self.device.type == "cuda":
+            self._home_rays = torch.empty((self.users, ray_count, 1024), dtype=torch.complex64,
+                                          device="cpu", pin_memory=True)
+            self._home_freq = torch.empty((self.users, len(widths), ray_count), dtype=torch.complex64,
+                                          device="cpu", pin_memory=True)
+            self._home_omega = torch.empty((self.users, ray_count), dtype=torch.float32,
+                                           device="cpu", pin_memory=True)
+        else:
+            self._home_rays = torch.empty((self.users, ray_count, 1024), dtype=torch.complex64, device=device)
+            self._home_freq = torch.empty((self.users, len(widths), ray_count), dtype=torch.complex64, device=device)
+            self._home_omega = torch.empty((self.users, ray_count), device=device)
+        if keep_diffuse_bank:
+            bins = doppler_groups + 1
+            self._bank = torch.empty((21, self.users, len(widths), bins, 1024), dtype=torch.complex64, device=device)
+            self._omega = torch.empty((21, self.users, bins), device=device)
+        else:
+            if self.device.type == "cuda":
+                self._direct_cpu = torch.empty((21, self.users, len(widths), 1024), dtype=torch.complex64,
+                                               device="cpu", pin_memory=True)
+            else:
+                self._direct_cpu = torch.empty((21, self.users, len(widths), 1024), dtype=torch.complex64, device=device)
+            self._direct_omega = torch.empty((21, self.users), device=device)
         gain = channel._step_12(torch.ones_like(lsp.sf.transpose(1, 2)), lsp.sf.transpose(1, 2),
                                 lsp.pathloss)[0].T
         spread = sc.get_param("cDS")[0] * 1e-9
@@ -140,11 +158,8 @@ class R19Channel:
                 omega = ((dirs * velocity).sum(-1) * (2 * math.pi / gen._lambda_0))[0].flatten(-2)
                 los_dirs = gen._unit_sphere_vector(top.los_zod, top.los_aod).squeeze(-1)
                 omega_los = (los_dirs * topology[4][:, us, None, :]).sum(-1)[0] * (2 * math.pi / gen._lambda_0)
-                max_doppler = (self.speed_kmh[us] / 3.6 * 2 * math.pi / gen._lambda_0)[:, None, None]
-                group_ids = ((omega / max_doppler + 1.) * (doppler_groups / 2)).long().clamp(0, doppler_groups-1)
-                w = rt.powers[0].repeat_interleave(nr, dim=-1)
                 angle = -2 * math.pi * frequencies[:, None] * delays[:, :, None, :]
-                fw = torch.polar(torch.ones_like(angle), angle)
+                fw = self._unit_polar(angle)
                 hp = hp.flatten(2, 3).flatten(-2)
                 if hasattr(self, "_keep_exact_rays"):
                     self._keep_exact_rays(cs, us, hp, fw, omega, delays, rt.delays.amin(-1)[0])
@@ -158,29 +173,64 @@ class R19Channel:
                 local_c = best_cell[local_u]
                 self.serving[u + local_u] = c + local_c
                 strongest_gain[u + local_u] = best[local_u]
-                self._home_rays[u + local_u] = hp[local_u, local_c]
-                self._home_freq[u + local_u] = fw[local_u, local_c]
-                self._home_omega[u + local_u] = omega[local_u, local_c]
-                for j in range(doppler_groups):
-                    weights = w * (group_ids == j)
-                    mean = (weights * omega).sum(-1) / weights.sum(-1).clamp_min(1e-30)
-                    self._omega[cs, us, j] = mean.T
-                    block = (fw * (group_ids == j)[:, :, None, :]) @ hp
-                    self._bank[cs, us, :, j] = block.transpose(0, 1)
+                if local_u.numel():
+                    if self.device.type == "cuda":
+                        dst_u = (u + local_u).cpu()
+                        self._home_rays[dst_u] = hp[local_u, local_c].cpu()
+                        self._home_freq[dst_u] = fw[local_u, local_c].cpu()
+                        self._home_omega[dst_u] = omega[local_u, local_c].cpu()
+                    else:
+                        self._home_rays[u + local_u] = hp[local_u, local_c]
+                        self._home_freq[u + local_u] = fw[local_u, local_c]
+                        self._home_omega[u + local_u] = omega[local_u, local_c]
+                if keep_diffuse_bank:
+                    max_doppler = (self.speed_kmh[us] / 3.6 * 2 * math.pi / gen._lambda_0)[:, None, None]
+                    group_ids = ((omega / max_doppler + 1.) * (doppler_groups / 2)).long().clamp(0, doppler_groups - 1)
+                    w = rt.powers[0].repeat_interleave(nr, dim=-1)
+                    for j in range(doppler_groups):
+                        weights = w * (group_ids == j)
+                        mean = (weights * omega).sum(-1) / weights.sum(-1).clamp_min(1e-30)
+                        self._omega[cs, us, j] = mean.T
+                        block = (fw * (group_ids == j)[:, :, None, :]) @ hp
+                        self._bank[cs, us, :, j] = block.transpose(0, 1)
                 angle_los = -2 * math.pi * frequencies * rt.delays.amin(-1)[0, :, :, None]
-                freq_los = torch.polar(torch.ones_like(angle_los), angle_los)
-                self._omega[cs, us, -1] = omega_los.T
-                self._bank[cs, us, :, -1] = (direct.flatten(-2)[:, :, None] * freq_los[..., None]).transpose(0, 1)
+                freq_los = self._unit_polar(angle_los)
+                los_block = (direct.flatten(-2)[:, :, None] * freq_los[..., None]).transpose(0, 1)
+                if keep_diffuse_bank:
+                    self._omega[cs, us, -1] = omega_los.T
+                    self._bank[cs, us, :, -1] = los_block
+                else:
+                    self._direct_omega[cs, us] = omega_los.T
+                    if self.device.type == "cuda":
+                        self._direct_cpu[cs, us].copy_(los_block.contiguous())
+                    else:
+                        self._direct_cpu[cs, us] = los_block
         self.pathloss_db = self.coupling_loss_db[self.serving, self._uids]
+        self._serving_cpu = self.serving.cpu()
+        self._uids_cpu = self._uids.cpu()
         # All synchronous sites use the UE's serving-site timing advance.
         # Sionna's cluster delays are relative to each link's first ray;
         # restore the differential geometric delay using wrap-around distance.
         distance = sc.distance_3d[0]
         self.timing_offset_s = (distance - distance[self.serving, self._uids]) / 299792458.
         angle = -2 * math.pi * self.timing_offset_s[..., None] * frequencies
-        timing_phase = torch.polar(torch.ones_like(angle), angle)
-        self._bank.mul_(timing_phase[..., None, None])
-        if hasattr(self, "_freq"):
+        timing_phase = self._unit_polar(angle)
+        if keep_diffuse_bank:
+            self._bank.mul_(timing_phase[..., None, None])
+        else:
+            if self.device.type == "cuda":
+                for c in range(21):
+                    d_gpu = self._direct_cpu[c].to(self.device, non_blocking=True)
+                    d_gpu.mul_(timing_phase[c, :, :, None])
+                    self._direct_cpu[c].copy_(d_gpu)
+                del d_gpu
+            else:
+                self._direct_cpu.mul_(timing_phase[..., None])
+        if hasattr(self, "_freq_br"):
+            self._freq_br.mul_(timing_phase[:, :, :, None])
+            self._delays.add_(self.timing_offset_s[..., None])
+            self._los_delays.add_(self.timing_offset_s)
+        elif hasattr(self, "_freq"):
             self._freq.mul_(timing_phase[:, :, None, :])
             self._delays.add_(self.timing_offset_s[..., None])
             self._los_delays.add_(self.timing_offset_s)
@@ -203,16 +253,36 @@ class R19Channel:
             self.meta.update(outdoor_mixed_speeds=True, indoor_kmh=None, outdoor_kmh=None,
                              speed_counts_kmh={"3": n_slow, "30": self.users - n_slow})
 
+    def _unit_polar(self, phase):
+        if phase.dtype == torch.float32 and phase.device == self._one.device:
+            return torch.polar(self._one.expand_as(phase), phase)
+        return torch.polar(phase.new_ones(()).expand_as(phase), phase)
+
+    def _compute_home(self, slot):
+        t = slot * .0005
+        los_angle = self._omega[self.serving, self._uids, -1] * t
+        los_phase = self._unit_polar(los_angle)
+        los = self._bank[self.serving, self._uids, :, -1] * los_phase[:, None, None]
+        if self.device.type == "cuda":
+            out = torch.empty((self.users, len(self.subband_prbs), 256, 4), dtype=torch.complex64, device=self.device)
+            for start in range(0, self.users, 32):
+                sl = slice(start, start + 32)
+                omega = self._home_omega[sl].to(self.device, non_blocking=True)
+                freq = self._home_freq[sl].to(self.device, non_blocking=True)
+                rays = self._home_rays[sl].to(self.device, non_blocking=True)
+                phase = self._unit_polar(omega * t)
+                nlos = (freq * phase[:, None]) @ rays
+                out[sl] = (nlos + los[sl]).unflatten(-1, (256, 4))
+            return out
+        angle = self._home_omega * t
+        phase = self._unit_polar(angle)
+        nlos = (self._home_freq * phase[:, None]) @ self._home_rays
+        return (nlos + los).unflatten(-1, (256, 4))
+
     def home(self, slot):
         """Return [UE,B,256,4] with exact individual Doppler for every serving ray."""
         if self._home_slot != slot:
-            angle = self._home_omega * (slot * .0005)
-            phase = torch.polar(torch.ones_like(angle), angle)
-            nlos = (self._home_freq * phase[:, None]) @ self._home_rays
-            los_angle = self._omega[self.serving, self._uids, -1] * (slot * .0005)
-            los_phase = torch.polar(torch.ones_like(los_angle), los_angle)
-            los = self._bank[self.serving, self._uids, :, -1] * los_phase[:, None, None]
-            self._home_cache = (nlos + los).unflatten(-1, (256, 4))
+            self._home_cache = self._compute_home(slot)
             self._home_slot = slot
         return self._home_cache
 
@@ -222,7 +292,7 @@ class R19Channel:
             return self._cached[sectors, users, bands]
         coef = self._bank[sectors, users, bands]
         angle = self._omega[sectors, users] * (slot * .0005)
-        phase = torch.polar(torch.ones_like(angle), angle)
+        phase = self._unit_polar(angle)
         approx = (phase.unsqueeze(-2) @ coef).squeeze(-2).unflatten(-1, (256, 4))
         same = self.serving[users] == sectors
         return torch.where(same[..., None, None], self.home(slot)[users, bands], approx)
@@ -234,7 +304,7 @@ class R19Channel:
         if band is not None:
             return self.links(self._cells[:, None], self._uids[None, :], band, slot)
         phase = self._omega * (slot * .0005)
-        rot = torch.polar(torch.ones_like(phase), phase)
+        rot = self._unit_polar(phase)
         self._cached = (rot[:, :, None, None, :] @ self._bank).squeeze(-2).unflatten(-1, (256, 4))
         self._cached[self.serving, self._uids] = self.home(slot)
         self._cached_slot = slot

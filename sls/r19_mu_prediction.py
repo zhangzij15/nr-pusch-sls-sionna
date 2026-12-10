@@ -3,6 +3,24 @@ import numpy as np
 import torch
 from scipy.special import j0
 
+from .r19_srs import SRS_SYMBOL_CENTER
+
+
+_OLDER_4 = np.array([[(state >> j) & 1 != 0 for j in range(4)] for state in range(16)], dtype=bool)
+
+# Collision-free per-group stream slot IDs in 0..9 across all valid (owner, rank, layer):
+# solo (owner=0, r=1..4) -> 0..9; multi-user (owners 0..3, r<=2) -> 0..2, 3..5, 6..8, 9.
+_SLOT_TABLE = np.full((4, 4, 4), -1, dtype=np.int64)
+_SLOT_TABLE[0, 0, 0] = 0
+_SLOT_TABLE[0, 1, 0], _SLOT_TABLE[0, 1, 1] = 1, 2
+_SLOT_TABLE[0, 2, 0], _SLOT_TABLE[0, 2, 1], _SLOT_TABLE[0, 2, 2] = 3, 4, 5
+_SLOT_TABLE[0, 3, 0], _SLOT_TABLE[0, 3, 1], _SLOT_TABLE[0, 3, 2], _SLOT_TABLE[0, 3, 3] = 6, 7, 8, 9
+_SLOT_TABLE[1, 0, 0] = 3
+_SLOT_TABLE[1, 1, 0], _SLOT_TABLE[1, 1, 1] = 4, 5
+_SLOT_TABLE[2, 0, 0] = 6
+_SLOT_TABLE[2, 1, 0], _SLOT_TABLE[2, 1, 1] = 7, 8
+_SLOT_TABLE[3, 0, 0] = 9
+
 
 def select_directions(first, second=None, paired=None):
     """Return the eight production DFT directions for each proposed solo/pair grant."""
@@ -70,9 +88,14 @@ class MatchedPrediction:
         shape = (len(serving), len(band_prbs))
         self.last_report = np.full(shape, -1, dtype=np.int64)
         self.power = np.zeros((*shape, 128), dtype=np.float32)
+        self.top4 = np.zeros((*shape, 4), dtype=np.intp)
+        self.solo_dirs = np.zeros((*shape, 8), dtype=np.intp)
+        self._dirs_valid = np.zeros(shape, dtype=bool)
         # Direction is indexed before frequency and polarization to gather
         # just the eight required bins per candidate.
         self.response = torch.empty((*shape, 128, 2, 2, 4), dtype=torch.complex64, device=self.device)
+        self._eye4 = torch.eye(4, device=self.device, dtype=torch.complex128)
+        self._older_4_t = torch.as_tensor(_OLDER_4, device=self.device)
         self.rank_response = None
         self.alternate_rank_response = None
         self._rank_mode = None
@@ -169,7 +192,15 @@ class MatchedPrediction:
                 self.alternate_response[idx, band] = precoded_response(earlier)
                 self.last_cfr[idx, band] = h
             self.response[idx, band] = precoded_response(h)
-        self.power[ids, bands] = np.asarray(beam_energy, dtype=np.float32)
+        p = np.asarray(beam_energy, dtype=np.float32)
+        self.power[ids, bands] = p
+        if len(ids):
+            top4 = np.argsort(-p, axis=-1, kind="stable")[:, :4]
+            self.top4[ids, bands] = top4
+            score = p.astype(np.float64)
+            score[np.arange(len(p))[:, None], top4] += 3.
+            self.solo_dirs[ids, bands] = np.argsort(-score, axis=-1, kind="stable")[:, :8]
+            self._dirs_valid[ids, bands] = True
         self.last_report[ids, bands] = slot
         self.covariance = covariance
         self.epoch += 1
@@ -183,7 +214,6 @@ class MatchedPrediction:
         """
         if not self.use_aging:
             return
-        from .r19_srs import SRS_SYMBOL_CENTER
         elapsed = np.maximum(0., slot + .5 - self.last_report - SRS_SYMBOL_CENTER) * .0005
         correlation = j0(2 * np.pi * self.doppler_hz[:, None] * elapsed) ** 2
         updated = np.where(self.last_report >= 0, np.rint(16 * correlation) / 16, 1.).astype(np.float32)
@@ -234,7 +264,7 @@ class MatchedPrediction:
         return self._sinr_from_gram(r, count).float().cpu().numpy()
 
     def _sinr_from_gram(self, r, count):
-        inverse = torch.linalg.inv(r + torch.eye(4, device=self.device, dtype=r.dtype))
+        inverse = torch.linalg.inv(r + self._eye4)
         mse = inverse.diagonal(dim1=-2, dim2=-1).real
         transfer = r @ inverse
         desired = transfer.diagonal(dim1=-2, dim2=-1).real.clamp_min(0.)
@@ -248,9 +278,40 @@ class MatchedPrediction:
             sinr = desired / mse
         return sinr
 
-    @torch.inference_mode()
-    def evaluate_groups(self, users, ranks, bands):
-        """Forecast up to four streams, using -1/0 for unused user/rank slots."""
+    def _select_group_directions_cached(self, group_users, group_bands):
+        present = group_users >= 0
+        safe_u = group_users.clip(min=0)
+        if not np.all(~present | self._dirs_valid[safe_u, group_bands[:, None]]):
+            return _select_group_directions(self.power[safe_u, group_bands[:, None]], present)
+        directions = np.empty((len(group_bands), 8), dtype=np.intp)
+        solo = group_users[:, 1] < 0
+        if solo.any():
+            directions[solo] = self.solo_dirs[group_users[solo, 0], group_bands[solo]]
+        if not solo.all():
+            m_idx = np.flatnonzero(~solo)
+            u_m = group_users[m_idx]
+            b_m = group_bands[m_idx]
+            score = self.power[u_m[:, 0], b_m].astype(np.float64)
+            score += self.power[u_m[:, 1], b_m]
+            preferred = np.zeros_like(score, dtype=bool)
+            r_m = np.arange(len(m_idx))[:, None]
+            preferred[r_m, self.top4[u_m[:, 0], b_m]] = True
+            preferred[r_m, self.top4[u_m[:, 1], b_m]] = True
+            has2 = u_m[:, 2] >= 0
+            if has2.any():
+                i2 = np.flatnonzero(has2)
+                score[i2] += self.power[u_m[i2, 2], b_m[i2]]
+                preferred[i2[:, None], self.top4[u_m[i2, 2], b_m[i2]]] = True
+                has3 = u_m[:, 3] >= 0
+                if has3.any():
+                    i3 = np.flatnonzero(has3)
+                    score[i3] += self.power[u_m[i3, 3], b_m[i3]]
+                    preferred[i3[:, None], self.top4[u_m[i3, 3], b_m[i3]]] = True
+            score += 3. * preferred
+            directions[m_idx] = np.argsort(-score, axis=-1, kind="stable")[:, :8]
+        return directions
+
+    def _prepare_group_queries(self, users, ranks, bands):
         users, ranks, bands = (np.asarray(a, dtype=int) for a in (users, ranks, bands))
         shape = (len(bands), 4)
         if users.shape != shape or ranks.shape != shape or bands.ndim != 1:
@@ -269,27 +330,84 @@ class MatchedPrediction:
                 or np.any(present & (self.last_report[safe, bands[:, None]] < 0))
                 or np.any((np.diff(users, axis=1) <= 0) & present[:, 1:])):
             raise ValueError("candidate users must be ordered, distinct, served by the same cell, and have released SRS")
-        result = np.zeros((*shape, 2, 4), dtype=np.float32)
         if not len(bands):
-            return result
-        unique, inverse = np.unique(np.column_stack((users, bands)), axis=0, return_inverse=True)
-        group_users, group_bands = unique[:, :4], unique[:, 4]
-        directions = _select_group_directions(self.power[group_users.clip(min=0), group_bands[:, None]], group_users >= 0)
-        for start in range(0, len(bands), 512):
-            end = min(start + 512, len(bands))
-            section = slice(start, end)
-            ids, inv = np.unique(inverse[section], return_inverse=True)
-            covariance = self.covariance.lookup(self.serving[group_users[ids, 0]], group_bands[ids], directions[ids])
-            chol = torch.linalg.cholesky(covariance.to(device=self.device, dtype=torch.complex128))[inv]
-            values, rows, owners, stream, layer = self._forecast_group_batch(
-                safe[section], ranks[section], bands[section], directions[inverse[section]], chol)
-            result[rows + start, owners, :, layer] = values[rows, :, stream]
-        return result
+            return users, ranks, bands, safe, None, None, None, None
+        if n + 1 <= 4096 and b <= 32768:
+            u_off = (users + 1).astype(np.int64)
+            keys = (((((u_off[:, 0] << 12) | u_off[:, 1]) << 12) | u_off[:, 2]) << 12
+                    | u_off[:, 3]) << 15 | bands.astype(np.int64)
+            _, unique_idx, inverse = np.unique(keys, return_index=True, return_inverse=True)
+            group_users, group_bands = users[unique_idx], bands[unique_idx]
+        else:
+            unique, inverse = np.unique(np.column_stack((users, bands)), axis=0, return_inverse=True)
+            group_users, group_bands = unique[:, :4], unique[:, 4]
+        directions = self._select_group_directions_cached(group_users, group_bands)
+        return users, ranks, bands, safe, group_users, group_bands, directions, inverse
 
-    def _forecast_group_batch(self, users, ranks, bands, directions, chol):
+    def _whiten_group_batch(self, users, ranks, bands, group_users, group_bands, group_directions, inv, chol_unique,
+                            *, need_previous):
         rows, owners, layer = np.nonzero(np.arange(4) < ranks[..., None])
         start_stream = ranks.cumsum(1) - ranks
         stream = start_stream[rows, owners] + layer
+        m = len(bands)
+        u_count = len(group_bands)
+        use_rank = self.rank_response is not None
+        cur_bank = self.rank_response if use_rank else self.response
+        prev_bank = (self.alternate_rank_response if use_rank else self.alternate_response) if need_previous else None
+
+        raw_slot = _SLOT_TABLE[owners, ranks[rows, owners] - 1, layer]
+        used_slots = np.unique(raw_slot)
+        k = len(used_slots)
+        if k > 0 and (u_count * k) < (m * 4):
+            remap = np.empty(10, dtype=np.int64)
+            remap[used_slots] = np.arange(k, dtype=np.int64)
+            compact = remap[raw_slot]
+            g_stream = inv[rows]
+            u_users = np.broadcast_to(group_users[:, :1].clip(min=0), (u_count, k)).copy()
+            u_layers = np.zeros((u_count, k), dtype=np.int64)
+            u_rank_idx = np.zeros((u_count, k), dtype=np.int64)
+            u_scales = np.zeros((u_count, k), dtype=np.float64)
+            u_users[g_stream, compact] = users[rows, owners]
+            u_layers[g_stream, compact] = layer
+            u_rank_idx[g_stream, compact] = ranks[rows, owners] - 1
+            u_scales[g_stream, compact] = ranks[rows, owners].astype(np.float64) ** -.5
+            stream_slot = np.full((m, 4), k, dtype=np.int64)
+            stream_slot[rows, stream] = compact
+
+            u_users_t = torch.as_tensor(u_users[:, :, None], dtype=torch.long, device=self.device)
+            g_bands_t = torch.as_tensor(group_bands[:, None, None], dtype=torch.long, device=self.device)
+            g_dirs_t = torch.as_tensor(group_directions[:, None], dtype=torch.long, device=self.device)
+            u_layers_t = torch.as_tensor(u_layers[:, :, None, None, None, None], dtype=torch.long, device=self.device)
+            u_scales_t = torch.as_tensor(u_scales[:, None, None], dtype=torch.float64, device=self.device)
+            u_rank_t = (torch.as_tensor(u_rank_idx[:, :, None], dtype=torch.long, device=self.device)
+                        if use_rank else None)
+            inv_t = torch.as_tensor(inv, dtype=torch.long, device=self.device)
+            slot_t = torch.as_tensor(stream_slot, dtype=torch.long, device=self.device)
+
+            def build_cols(bank):
+                if use_rank:
+                    cfr = bank[u_users_t, g_bands_t, u_rank_t, g_dirs_t]
+                else:
+                    cfr = bank[u_users_t, g_bands_t, g_dirs_t]
+                cfr = torch.take_along_dim(cfr, u_layers_t, dim=-1).squeeze(-1)
+                return cfr.permute(0, 3, 4, 2, 1).flatten(2, 3).to(torch.complex128) * u_scales_t
+
+            if need_previous:
+                cols_both = torch.cat((build_cols(cur_bank), build_cols(prev_bank)), dim=-1)
+                w_both = torch.linalg.solve_triangular(chol_unique, cols_both, upper=False)
+                zero_col = w_both.new_zeros((u_count, 2, 16, 1))
+                w_cur_pad = torch.cat((w_both[..., :k], zero_col), dim=-1).permute(0, 3, 1, 2)
+                w_prev_pad = torch.cat((w_both[..., k:], zero_col), dim=-1).permute(0, 3, 1, 2)
+                current = w_cur_pad[inv_t[:, None], slot_t].permute(0, 2, 3, 1).contiguous()
+                previous = w_prev_pad[inv_t[:, None], slot_t].permute(0, 2, 3, 1).contiguous()
+            else:
+                w_cur = torch.linalg.solve_triangular(chol_unique, build_cols(cur_bank), upper=False)
+                zero_col = w_cur.new_zeros((u_count, 2, 16, 1))
+                w_cur_pad = torch.cat((w_cur, zero_col), dim=-1).permute(0, 3, 1, 2)
+                current = w_cur_pad[inv_t[:, None], slot_t].permute(0, 2, 3, 1).contiguous()
+                previous = None
+            return current, previous, rows, owners, stream, layer
+
         stream_users = np.broadcast_to(users[:, :1], users.shape).copy()
         stream_users[rows, stream] = users[rows, owners]
         stream_layers = np.zeros_like(users)
@@ -298,41 +416,169 @@ class MatchedPrediction:
         stream_rank_idx[rows, stream] = ranks[rows, owners] - 1
         scales = np.zeros_like(ranks, dtype=float)
         scales[rows, stream] = ranks[rows, owners].astype(float) ** -.5
-        tensor = lambda x: torch.as_tensor(x, device=self.device)
-        use_rank = self.rank_response is not None
 
-        def white(bank):
+        su_t = torch.as_tensor(stream_users[:, :, None], dtype=torch.long, device=self.device)
+        b_t = torch.as_tensor(bands[:, None, None], dtype=torch.long, device=self.device)
+        d_t = torch.as_tensor(group_directions[inv][:, None], dtype=torch.long, device=self.device)
+        sl_t = torch.as_tensor(stream_layers[:, :, None, None, None, None], dtype=torch.long, device=self.device)
+        sc_t = torch.as_tensor(scales[:, None, None], dtype=torch.float64, device=self.device)
+        sr_t = (torch.as_tensor(stream_rank_idx[:, :, None], dtype=torch.long, device=self.device)
+                if use_rank else None)
+        if u_count == m and np.array_equal(inv, np.arange(m)):
+            chol = chol_unique
+        else:
+            chol = chol_unique[torch.as_tensor(inv, dtype=torch.long, device=self.device)]
+
+        def build_direct(bank):
             if use_rank:
-                cfr = bank[tensor(stream_users[:, :, None]), tensor(bands[:, None, None]),
-                           tensor(stream_rank_idx[:, :, None]), tensor(directions[:, None])]
+                cfr = bank[su_t, b_t, sr_t, d_t]
             else:
-                cfr = bank[tensor(stream_users[:, :, None]), tensor(bands[:, None, None]),
-                           tensor(directions[:, None])]
-            cfr = torch.take_along_dim(cfr, tensor(stream_layers[:, :, None, None, None, None]), dim=-1).squeeze(-1)
-            columns = cfr.permute(0, 3, 4, 2, 1).flatten(2, 3).to(torch.complex128)
-            return torch.linalg.solve_triangular(chol, columns * tensor(scales[:, None, None]), upper=False)
+                cfr = bank[su_t, b_t, d_t]
+            cfr = torch.take_along_dim(cfr, sl_t, dim=-1).squeeze(-1)
+            return cfr.permute(0, 3, 4, 2, 1).flatten(2, 3).to(torch.complex128) * sc_t
 
-        current = white(self.rank_response if use_rank else self.response)
-        count = tensor(ranks.sum(1)[:, None, None])
+        if need_previous:
+            cols_both = torch.cat((build_direct(cur_bank), build_direct(prev_bank)), dim=-1)
+            w_both = torch.linalg.solve_triangular(chol, cols_both, upper=False)
+            current, previous = w_both[..., :4].contiguous(), w_both[..., 4:].contiguous()
+        else:
+            current = torch.linalg.solve_triangular(chol, build_direct(cur_bank), upper=False)
+            previous = None
+        return current, previous, rows, owners, stream, layer
+
+    @torch.inference_mode()
+    def evaluate_groups(self, users, ranks, bands):
+        """Forecast up to four streams, using -1/0 for unused user/rank slots."""
+        users, ranks, bands, safe, group_users, group_bands, directions, inverse = self._prepare_group_queries(
+            users, ranks, bands)
+        result = np.zeros((*users.shape, 2, 4), dtype=np.float32)
+        if not len(bands):
+            return result
+        cov_lookup = (None if self.covariance is None
+                      else getattr(self.covariance, "_lookup_unchecked", self.covariance.lookup))
+        for start in range(0, len(bands), 512):
+            end = min(start + 512, len(bands))
+            section = slice(start, end)
+            ids, inv = np.unique(inverse[section], return_inverse=True)
+            covariance = cov_lookup(self.serving[group_users[ids, 0]], group_bands[ids], directions[ids])
+            chol_unique = torch.linalg.cholesky(covariance.to(device=self.device, dtype=torch.complex128))
+            values, rows, owners, stream, layer = self._forecast_group_batch(
+                safe[section], ranks[section], bands[section],
+                group_users[ids], group_bands[ids], directions[ids], inv, chol_unique)
+            result[rows + start, owners, :, layer] = values[rows, :, stream]
+        return result
+
+    def _forecast_group_batch(self, users, ranks, bands, group_users, group_bands, group_directions, inv, chol_unique):
+        current, previous, rows, owners, stream, layer = self._whiten_group_batch(
+            users, ranks, bands, group_users, group_bands, group_directions, inv, chol_unique,
+            need_previous=self.use_aging)
+        count = torch.as_tensor(ranks.sum(1)[:, None, None], device=self.device)
         if not self.use_aging:
             values = self._sinr_from_gram(current.mH @ current, count)
         else:
-            previous = white(self.alternate_rank_response if use_rank else self.alternate_response)
+            m = len(bands)
             weights = np.where(ranks > 0, self.coherence[users, bands[:, None]], 1.)
             stream_owner = np.zeros_like(users)
             stream_owner[rows, stream] = owners
-            rate = current.real.new_zeros((len(bands), 2, 4))
+            stream_owner_t = torch.as_tensor(stream_owner, dtype=torch.long, device=self.device)
+            rate = current.real.new_zeros((m, 2, 4))
             states = 1 << int((ranks > 0).sum(1).max())
+            state_weights = np.where(
+                _OLDER_4[:states, None, :], 1. - weights[None, :, :], weights[None, :, :]).prod(axis=2)
+            state_weights_t = torch.as_tensor(state_weights, dtype=torch.float64, device=self.device)
             for state in range(states):
-                older = (state & (1 << np.arange(4))) != 0
-                weight = np.where(older, 1. - weights, weights).prod(1)
-                if not np.any(weight):
+                active = np.flatnonzero(state_weights[state] > 0.)
+                if not active.size:
                     continue
-                white_channels = torch.where(tensor(older[stream_owner])[:, None, None], previous, current)
-                sinr = self._sinr_from_gram(white_channels.mH @ white_channels, count)
-                rate += tensor(weight[:, None, None]) * torch.log1p(sinr)
+                if active.size == m:
+                    if state == 0:
+                        white_channels = current
+                    else:
+                        white_channels = torch.where(
+                            self._older_4_t[state][stream_owner_t][:, None, None], previous, current)
+                    sinr = self._sinr_from_gram(white_channels.mH @ white_channels, count)
+                    rate += state_weights_t[state, :, None, None] * torch.log1p(sinr)
+                else:
+                    act_t = torch.as_tensor(active, dtype=torch.long, device=self.device)
+                    if state == 0:
+                        white_channels = current[act_t]
+                    else:
+                        white_channels = torch.where(
+                            self._older_4_t[state][stream_owner_t[act_t]][:, None, None],
+                            previous[act_t], current[act_t])
+                    sinr = self._sinr_from_gram(white_channels.mH @ white_channels, count[act_t])
+                    rate[act_t] += state_weights_t[state, act_t, None, None] * torch.log1p(sinr)
             values = torch.expm1(rate)
         return values.float().cpu().numpy(), rows, owners, stream, layer
+
+    @torch.inference_mode()
+    def evaluate_group_states(self, users, ranks, bands):
+        """Return per-group float64 log1p(sinr) arrays of shape [2^K, 2, 4] (stream layout)."""
+        users, ranks, bands, safe, group_users, group_bands, directions, inverse = self._prepare_group_queries(
+            users, ranks, bands)
+        if not len(bands):
+            return []
+        cov_lookup = (None if self.covariance is None
+                      else getattr(self.covariance, "_lookup_unchecked", self.covariance.lookup))
+        out = []
+        for start in range(0, len(bands), 512):
+            end = min(start + 512, len(bands))
+            section = slice(start, end)
+            ids, inv = np.unique(inverse[section], return_inverse=True)
+            covariance = cov_lookup(self.serving[group_users[ids, 0]], group_bands[ids], directions[ids])
+            chol_unique = torch.linalg.cholesky(covariance.to(device=self.device, dtype=torch.complex128))
+            sec_users = safe[section]
+            sec_ranks = ranks[section]
+            sec_bands = bands[section]
+            current, previous, rows, owners, stream, _ = self._whiten_group_batch(
+                sec_users, sec_ranks, sec_bands,
+                group_users[ids], group_bands[ids], directions[ids], inv, chol_unique,
+                need_previous=self.use_aging)
+            m = len(sec_bands)
+            count = torch.as_tensor(sec_ranks.sum(1)[:, None, None], device=self.device)
+            if not self.use_aging:
+                log_s = torch.log1p(self._sinr_from_gram(current.mH @ current, count)).cpu().numpy()
+                for i in range(m):
+                    out.append(log_s[i:i + 1].copy())
+            else:
+                stream_owner = np.zeros_like(sec_users)
+                stream_owner[rows, stream] = owners
+                stream_owner_t = torch.as_tensor(stream_owner, dtype=torch.long, device=self.device)
+                n_states_row = 1 << (sec_ranks > 0).sum(1)
+                max_states = int(n_states_row.max())
+                buf_t = current.real.new_zeros((m, max_states, 2, 4))
+                for state in range(max_states):
+                    active = np.flatnonzero(state < n_states_row)
+                    if active.size == m:
+                        if state == 0:
+                            white_channels = current
+                        else:
+                            white_channels = torch.where(
+                                self._older_4_t[state][stream_owner_t][:, None, None], previous, current)
+                        sinr = self._sinr_from_gram(white_channels.mH @ white_channels, count)
+                        buf_t[:, state] = torch.log1p(sinr)
+                    else:
+                        act_t = torch.as_tensor(active, dtype=torch.long, device=self.device)
+                        if state == 0:
+                            white_channels = current[act_t]
+                        else:
+                            white_channels = torch.where(
+                                self._older_4_t[state][stream_owner_t[act_t]][:, None, None],
+                                previous[act_t], current[act_t])
+                        sinr = self._sinr_from_gram(white_channels.mH @ white_channels, count[act_t])
+                        buf_t[act_t, state] = torch.log1p(sinr)
+                buf = buf_t.cpu().numpy()
+                for i in range(m):
+                    out.append(buf[i, :int(n_states_row[i])].copy())
+        return out
+
+    @torch.inference_mode()
+    def mix_group_rates(self, rates):
+        """Convert float64 mixed log1p-SINR rates to float32 linear SINR on self.device."""
+        t = torch.from_numpy(np.ascontiguousarray(rates, dtype=np.float64))
+        if self.device.type != "cpu":
+            t = t.to(self.device)
+        return torch.expm1(t).float().cpu().numpy()
 
     @torch.inference_mode()
     def evaluate(self, users, partners, bands, *, return_states=False):
@@ -354,25 +600,40 @@ class MatchedPrediction:
             raise ValueError("candidate requires released SRS reports and distinct same-sector users")
         states = 4 if self.use_aging else 1
         result = np.zeros((len(users), states, 4, 2, 2, 4), dtype=np.float32)
-        for use_pair in (False, True):
-            indices = np.flatnonzero(paired == use_pair)
-            for start in range(0, len(indices), 512):
-                idx = indices[start:start+512]
-                u, v, b = users[idx], partners[idx], bands[idx]
-                directions = select_directions(self.power[u,b], self.power[v,b] if use_pair else None)
-                selected = torch.as_tensor(directions, device=self.device)
-                disturbance = self.covariance.lookup(self.serving[u], b, directions)
-                # SRS supplies the precoder, selected receive directions and
-                # an estimate of the future channel. Data detection uses DMRS,
-                # so sounding-estimator noise is not a PUSCH disturbance.
-                chol = torch.linalg.cholesky(disturbance.to(torch.complex128))
-                for state in range(states if use_pair else min(states, 2)):
-                    values = self._batch(u, v, b, use_pair, selected, chol, state & 1, state & 2)
-                    if use_pair:
-                        result[idx, state, :, 0, :, :2] = values[..., :2]
-                        result[idx, state, :, 1, :, :2] = values[..., 2:]
+        if len(users):
+            cov_lookup = (None if self.covariance is None
+                          else getattr(self.covariance, "_lookup_unchecked", self.covariance.lookup))
+            for use_pair in (False, True):
+                indices = np.flatnonzero(paired == use_pair)
+                for start in range(0, len(indices), 512):
+                    idx = indices[start:start+512]
+                    u, v, b = users[idx], partners[idx], bands[idx]
+                    if not use_pair and self._dirs_valid[u, b].all():
+                        directions = self.solo_dirs[u, b]
+                    elif use_pair and self._dirs_valid[u, b].all() and self._dirs_valid[v, b].all():
+                        score = self.power[u, b].astype(np.float64)
+                        score += self.power[v, b]
+                        preferred = np.zeros_like(score, dtype=bool)
+                        r_p = np.arange(len(u))[:, None]
+                        preferred[r_p, self.top4[u, b]] = True
+                        preferred[r_p, self.top4[v, b]] = True
+                        score += 3. * preferred
+                        directions = np.argsort(-score, axis=-1, kind="stable")[:, :8]
                     else:
-                        result[idx, state, :, 0] = values
+                        directions = select_directions(self.power[u,b], self.power[v,b] if use_pair else None)
+                    selected = torch.as_tensor(directions, device=self.device)
+                    disturbance = cov_lookup(self.serving[u], b, directions)
+                    # SRS supplies the precoder, selected receive directions and
+                    # an estimate of the future channel. Data detection uses DMRS,
+                    # so sounding-estimator noise is not a PUSCH disturbance.
+                    chol = torch.linalg.cholesky(disturbance.to(torch.complex128))
+                    for state in range(states if use_pair else min(states, 2)):
+                        values = self._batch(u, v, b, use_pair, selected, chol, state & 1, state & 2)
+                        if use_pair:
+                            result[idx, state, :, 0, :, :2] = values[..., :2]
+                            result[idx, state, :, 1, :, :2] = values[..., 2:]
+                        else:
+                            result[idx, state, :, 0] = values
         if not self.use_aging:
             return result[:, 0]
         log_rates = np.log1p(result)

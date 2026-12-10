@@ -45,14 +45,10 @@ def _precoder(rx, tx, band, rank):
     return rx.beam[tx, band]
 
 
-def receive_dmrs(rx, slot, bands, ranks, starts, active, cells, group_bands, directions, *, center_only=False):
-    """Sum the noiseless DMRS contributions at each receiving cell/band."""
-    group, tx_pos = np.nonzero(group_bands[:, None] == bands[active][None, :])
-    tx = active[tx_pos]
-    tensor = lambda x: torch.as_tensor(x, device=rx.device)
-    band = tensor(bands[tx])
-    widths = tuple(int(b) for b in rx.band_prbs)
+def _active_ue_transmission(rx, slot, bands, ranks, starts, active, *, center_only=False):
+    """Build per-active-UE precoders, amplitudes, DMRS pilot grids and active combs once."""
     dmrs_symbols = rx.dmrs_symbols
+    widths = tuple(int(b) for b in rx.band_prbs)
     if center_only:
         if dmrs_symbols != 1:
             raise ValueError("center_only requires single-symbol DMRS")
@@ -62,32 +58,79 @@ def receive_dmrs(rx, slot, bands, ranks, starts, active, cells, group_bands, dir
     else:
         grids, _ = _training_pilots(widths, rx.cells, int(slot) % 20, rx.device, dmrs_symbols,
                                     getattr(rx, "ruu_mode", "flat"))
-    grid = grids[band, :, :, tensor(rx.serving[tx])]
-    layers = np.arange(4) < ranks[tx, None]
-    port = np.minimum(starts[tx, None] + np.arange(4), 3)
+    act_bands = np.asarray(bands[active], dtype=np.int64)
+    act_ranks = np.asarray(ranks[active], dtype=np.int64)
+    act_starts = np.asarray(starts[active], dtype=np.int64)
+    act_serving = np.asarray(rx.serving[active], dtype=np.int64)
+    packed_idx = torch.as_tensor(
+        np.stack((np.asarray(active, dtype=np.int64), act_bands, act_serving), axis=0),
+        device=rx.device, dtype=torch.long,
+    )
+    act_t, band_t, serv_t = packed_idx[0], packed_idx[1], packed_idx[2]
+    grid = grids[band_t, :, :, serv_t]
+    layers = np.arange(4) < act_ranks[:, None]
+    port = np.minimum(act_starts[:, None] + np.arange(4), 3)
     if dmrs_symbols == 2:
-        wide = ranks[tx] >= 3
+        wide = act_ranks >= 3
         port[wide] = DOUBLE_DMRS_WIDE_PORTS
-    index = tensor(port)[:, None, None, :, None].expand(-1, 2, grids.size(2), -1, grids.size(-1))
-    streams = grid.gather(-2, index) * tensor(layers)[:, None, None, :, None]
-    amplitude = np.sqrt(rx.prb_w[tx, bands[tx]] / (ranks[tx] * rx.noise_w))
-    beam = _precoder(rx, tensor(tx), band, tensor(ranks[tx])) * tensor(amplitude.astype(np.float32))[:, None, None]
-    pilots = beam[:, None, None] @ streams.to(beam.dtype)
-    paths = tensor(cells[group]), tensor(tx), band, tensor(directions)[tensor(group)], slot
-    if dmrs_symbols == 1:
-        received = rx.channel.beamspace_dmrs(*paths, pilots)
-    else:
-        first = rx.channel.beamspace_dmrs(*paths, pilots[..., :12])
-        second = rx.channel.beamspace_dmrs(*paths, pilots[..., 12:], symbol=3)
-        received = torch.cat((first, second), dim=-1)
+    comb0 = (layers & (((port % 4) // 2) == 0)).any(axis=1)
+    comb1 = (layers & (((port % 4) // 2) == 1)).any(axis=1)
+    ue_comb = np.where(comb0 & comb1, 2, np.where(comb0, 0, np.where(comb1, 1, -1)))
+    index = torch.as_tensor(port, device=rx.device, dtype=torch.long)[:, None, None, :, None].expand(
+        -1, 2, grids.size(2), -1, grids.size(-1)
+    )
+    layers_t = torch.as_tensor(layers, device=rx.device)[:, None, None, :, None]
+    streams = grid.gather(-2, index) * layers_t
+    ue_precoder = _precoder(rx, act_t, band_t, act_ranks)
+    amplitude = np.sqrt(rx.prb_w[active, act_bands] / (act_ranks * rx.noise_w)).astype(np.float32)
+    ue_amp = torch.as_tensor(amplitude, device=rx.device)
+    beam = ue_precoder * ue_amp[:, None, None]
+    ue_pilots = beam[:, None, None] @ streams.to(beam.dtype)
+    return ue_pilots, ue_precoder, ue_amp, ue_comb
 
+
+def _sum_packed_dmrs(received, group, n_cells, device):
     # Each write is unique. Summing the packed cochannel contributions avoids
     # colliding CUDA atomics and preserves replay with common noise.
-    counts = np.bincount(group, minlength=len(cells))
+    counts = np.bincount(group, minlength=n_cells)
     position = np.arange(len(group)) - np.repeat(counts.cumsum() - counts, counts)
-    packed = received.new_zeros((len(cells), int(counts.max()), *received.shape[1:]))
-    packed[tensor(group), tensor(position)] = received
+    gp = torch.as_tensor(np.stack((group, position), axis=0), device=device, dtype=torch.long)
+    packed = received.new_zeros((n_cells, int(counts.max()), *received.shape[1:]))
+    packed[gp[0], gp[1]] = received
     return packed.sum(1)
+
+
+def receive_dmrs(rx, slot, bands, ranks, starts, active, cells, group_bands, directions, *, center_only=False):
+    """Sum the noiseless DMRS contributions at each receiving cell/band."""
+    group, tx_pos = np.nonzero(group_bands[:, None] == bands[active][None, :])
+    tx = active[tx_pos]
+    ue_pilots, _, _, ue_comb = _active_ue_transmission(
+        rx, slot, bands, ranks, starts, active, center_only=center_only,
+    )
+    link_idx = torch.as_tensor(
+        np.stack((cells[group], tx, bands[tx], group, tx_pos), axis=0),
+        device=rx.device, dtype=torch.long,
+    )
+    cells_t, tx_t, band_t, group_t, tx_pos_t = link_idx[0], link_idx[1], link_idx[2], link_idx[3], link_idx[4]
+    dir_t = torch.as_tensor(directions, device=rx.device, dtype=torch.long)[group_t]
+    pilots = ue_pilots[tx_pos_t]
+    paths = cells_t, tx_t, band_t, dir_t, slot
+    link_comb = ue_comb[tx_pos]
+    dmrs_symbols = rx.dmrs_symbols
+    has_fused = hasattr(rx.channel, "beamspace_slot_observations")
+    if dmrs_symbols == 1:
+        if has_fused:
+            received = rx.channel.beamspace_dmrs(*paths, pilots, active_comb=link_comb)
+        else:
+            received = rx.channel.beamspace_dmrs(*paths, pilots)
+    else:
+        if has_fused:
+            received = rx.channel.beamspace_dmrs(*paths, pilots, symbol=(2, 3), active_comb=link_comb)
+        else:
+            first = rx.channel.beamspace_dmrs(*paths, pilots[..., :12])
+            second = rx.channel.beamspace_dmrs(*paths, pilots[..., 12:], symbol=3)
+            received = torch.cat((first, second), dim=-1)
+    return _sum_packed_dmrs(received, group, len(cells), rx.device)
 
 
 def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, modulation_order=2, whole_slot=False):
@@ -107,7 +150,7 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
     users, layer = np.nonzero(np.arange(4) < ranks[active, None])
     local_ports = starts[active[users]] + layer
     if (max(multiplicity) > 2 * dmrs_symbols or min(local_ports) < 0 or max(local_ports) >= 4 or
-            np.unique(inverse[users]*4 + local_ports).size != users.size):
+            np.unique(inverse[users] * 4 + local_ports).size != users.size):
         raise ValueError("overlapping or out-of-range same-sector MU DMRS ports")
     wide = ranks[active] >= 3
     if np.any(starts[active[ranks[active] == 2]] % 2) or np.any(starts[active[wide]] != 0):
@@ -124,29 +167,52 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
     # Use the same receive direction selection as the pre-grant forecast.
     powers = rx.spatial_srs[active, bands[active]]
     directions = group_directions(powers, inverse, n)
-    tensor = lambda x: torch.as_tensor(x, device=rx.device)
-    def stream_channels(selected, symbols):
-        # Include every cochannel transmitter at the *victim's* symbol.
+    device = rx.device
+    tensor = lambda x: torch.as_tensor(x, device=device)
+
+    # Hoist per-active-UE precoder, amplitude, DMRS pilots and comb out of 21x link expansion.
+    ue_pilots, ue_precoder, ue_amp, ue_comb = _active_ue_transmission(
+        rx, slot, bands, ranks, starts, active,
+    )
+    dir_all_t = torch.as_tensor(directions, device=device, dtype=torch.long)
+
+    def _pack_effective(h, tx_pos_t, n_selected, selected_cells_t, p_t, stream_t, rows_t):
+        effective = h @ ue_precoder[tx_pos_t][:, None]
+        effective *= ue_amp[tx_pos_t][:, None, None, None]
+        table = effective.new_zeros((n_selected * rx.cells * 4, 2, 16))
+        table[rows_t] = effective.permute(0, 3, 1, 2)[p_t, stream_t]
+        table = table.reshape(n_selected, rx.cells, 4, 2, 16)
+        gi = torch.arange(n_selected, device=device)
+        home_eff = table[gi, selected_cells_t].permute(0, 2, 3, 1).contiguous()
+        table[gi, selected_cells_t] = 0
+        ext_eff = table.permute(0, 3, 4, 1, 2).flatten(-2)
+        return home_eff, ext_eff
+
+    def _link_layout(selected):
         group, tx_pos = np.nonzero(gb[selected, None] == bands[active][None, :])
         tx = active[tx_pos]
         dest = selected[group]
-        h = rx.channel.beamspace_links(tensor(cells[dest]), tensor(tx), tensor(gb[dest]),
-                                       tensor(directions[dest]), slot, data_symbol=tensor(symbols[group]),
-                                       data_only=True)[:, :, 0]
-        effective = h @ _precoder(rx, tensor(tx), tensor(bands[tx]), tensor(ranks[tx]))[:, None]
-        amplitude = np.sqrt(rx.prb_w[tx, bands[tx]] / (ranks[tx] * rx.noise_w))
-        effective *= tensor(amplitude.astype(np.float32))[:, None, None, None]
         p, stream = np.nonzero(np.arange(4) < ranks[tx, None])
         port = starts[tx[p]] + stream
-        rows = tensor((group[p]*rx.cells + rx.serving[tx[p]])*4 + port)
-        table = effective.new_zeros((len(selected)*rx.cells*4, 2, 16))
-        table[rows] = effective.permute(0, 3, 1, 2)[tensor(p), tensor(stream)]
-        table = table.reshape(len(selected), rx.cells, 4, 2, 16)
-        gi, cid = torch.arange(len(selected), device=rx.device), tensor(cells[selected])
-        home = table[gi, cid].permute(0, 2, 3, 1).contiguous()
-        table[gi, cid] = 0
-        external = table.permute(0, 3, 4, 1, 2).flatten(-2)
-        return home, external, h, group, tx
+        rows = (group[p] * rx.cells + rx.serving[tx[p]]) * 4 + port
+        link_idx = torch.as_tensor(
+            np.stack((cells[dest], tx, gb[dest], dest, tx_pos), axis=0),
+            device=device, dtype=torch.long,
+        )
+        stream_idx = torch.as_tensor(np.stack((rows, p, stream), axis=0), device=device, dtype=torch.long)
+        sel_cells_t = torch.as_tensor(cells[selected], device=device, dtype=torch.long)
+        return group, tx_pos, tx, link_idx, stream_idx, sel_cells_t
+
+    def stream_channels(selected, symbols):
+        group, tx_pos, tx, link_idx, stream_idx, sel_cells_t = _link_layout(selected)
+        h = rx.channel.beamspace_links(
+            link_idx[0], link_idx[1], link_idx[2], dir_all_t[link_idx[3]], slot,
+            data_symbol=symbols[group], data_only=True,
+        )[:, :, 0]
+        home_eff, ext_eff = _pack_effective(
+            h, link_idx[4], len(selected), sel_cells_t, stream_idx[1], stream_idx[2], stream_idx[0],
+        )
+        return home_eff, ext_eff, h, group, tx
 
     sampled = symbols_for_grants(slot, slot_symbols[0] if whole_slot else sample_symbols,
                                  rx.users, active, dmrs_symbols)
@@ -158,11 +224,49 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
     first = np.full(n, 14)
     np.minimum.at(first, inverse, sampled)
     all_groups = np.arange(n)
-    home, external, h, group, tx = stream_channels(all_groups, first)
-    secondary_data, secondary_probes = [], []
-    pending = np.where(sampled == first[inverse], 14, sampled)
     shared = np.flatnonzero(multiplicity >= 2)
     check = slot % 160 == 4 and len(shared) > 0
+    secondary_data, secondary_probes = [], []
+    later_probes = []
+    additional_data = None
+
+    if hasattr(rx.channel, "beamspace_slot_observations"):
+        group, tx_pos, tx, link_idx, stream_idx, sel_cells_t = _link_layout(all_groups)
+        data_syms = tuple(int(s) for s in slot_symbols) if whole_slot else first[group]
+        h_all, dmrs_rx = rx.channel.beamspace_slot_observations(
+            link_idx[0], link_idx[1], link_idx[2], dir_all_t[link_idx[3]], slot,
+            data_syms, ue_pilots, link_idx[4],
+            dmrs_symbols=dmrs_symbols, active_comb=ue_comb[tx_pos],
+        )
+        pilot_observation = _sum_packed_dmrs(dmrs_rx, group, n, device)
+        h = h_all[0]
+        home, external = _pack_effective(
+            h, link_idx[4], n, sel_cells_t, stream_idx[1], stream_idx[2], stream_idx[0],
+        )
+        if whole_slot:
+            extra_pairs = []
+            for s_idx in range(1, len(slot_symbols)):
+                hs = h_all[s_idx]
+                h_eff, e_eff = _pack_effective(
+                    hs, link_idx[4], n, sel_cells_t, stream_idx[1], stream_idx[2], stream_idx[0],
+                )
+                extra_pairs.append((h_eff, e_eff))
+                if check:
+                    later_probes.append((h_eff, e_eff, hs, group, tx))
+            additional_data = extra_pairs
+    else:
+        home, external, h, group, tx = stream_channels(all_groups, first)
+        pilot_observation = receive_dmrs(rx, slot, bands, ranks, starts, active, cells, gb, directions)
+        if whole_slot:
+            def later_samples():
+                for symbol in slot_symbols[1:]:
+                    observation = stream_channels(all_groups, np.full(n, symbol))
+                    if check:
+                        later_probes.append(observation)
+                    yield observation[:2]
+            additional_data = later_samples()
+
+    pending = np.where(sampled == first[inverse], 14, sampled)
     while (pending < 14).any():
         next_symbols = np.full(n, 14)
         np.minimum.at(next_symbols, inverse, pending)
@@ -175,25 +279,15 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
         if check:
             secondary_probes.append((selected, next_symbols, observation))
         pending[scores_at_time] = 14
-    later_probes = []
 
-    def later_samples():
-        for symbol in slot_symbols[1:]:
-            observation = stream_channels(all_groups, np.full(n, symbol))
-            if check:
-                later_probes.append(observation)
-            yield observation[:2]
-
-    additional_data = later_samples() if whole_slot else None
     history = getattr(rx, "mu_covariance", None)
     def record_measurement(cov):
         history.observe(slot, cells, gb, directions, cov)
     out = mu_pusch_sinr(home, external, port_mask, gb, cells,
                         band_prbs=rx.band_prbs, slot=slot, seed=rx.mu_seed, dmrs_csi=rx.dmrs_csi,
-                        num_cells=rx.cells, pilot_observation=receive_dmrs(rx, slot, bands, ranks, starts, active,
-                                                                        cells, gb, directions),
-                        modulation_order=tensor(qm), secondary_data=secondary_data, additional_data=additional_data,
-                        physical_ports=np.concatenate((directions, directions+128), axis=-1),
+                        num_cells=rx.cells, pilot_observation=pilot_observation,
+                        modulation_order=qm, secondary_data=secondary_data, additional_data=additional_data,
+                        physical_ports=np.concatenate((directions, directions + 128), axis=-1),
                         return_diagnostics=check, covariance_observer=record_measurement if history is not None else None,
                         dmrs_symbols=dmrs_symbols, port_mapping=port_mapping,
                         ruu_mode=getattr(rx, "ruu_mode", "flat"))
@@ -201,21 +295,21 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
         from .r19_mu_oracle import check_mu_oracle
         from .r19_mu_reference import check_mu_reference
         out, diag = out
-        i = shared[(slot//160) % len(shared)]
+        i = shared[(slot // 160) % len(shared)]
         def check_symbol(symbol, row, local, foreign, channels, group_ids, transmitters, sample=None):
             match = inverse == i
             if sample is None:
                 match &= sampled == symbol
             scored = active[match]
-            home_data, external_data = local[row:row+1], foreign[row:row+1]
-            matched = {k: diag[k][i:i+1] for k in ("matched_ice_sinr", "matched_rce_sinr")}
+            home_data, external_data = local[row:row + 1], foreign[row:row + 1]
+            matched = {k: diag[k][i:i + 1] for k in ("matched_ice_sinr", "matched_rce_sinr")}
             measured = out[i]
             if sample is not None:
                 matched = {k: v[..., sample] for k, v in matched.items()}
                 measured = measured[..., sample]
             rx.mu_reference.extend(check_mu_reference(
                 rx, slot, gb[i], cells[i], active[bands[active] == gb[i]], ranks, starts,
-                home_data, external_data, matched, 0, data_time=slot + (symbol+.5)/14, scored_users=scored))
+                home_data, external_data, matched, 0, data_time=slot + (symbol + .5) / 14, scored_users=scored))
             if history is not None:
                 own = np.flatnonzero((group_ids == row) & np.isin(transmitters, scored))
                 rows = check_mu_oracle(rx, slot, cells[i], gb[i], transmitters[own], ranks,

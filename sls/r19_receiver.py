@@ -245,15 +245,20 @@ class Receiver:
         if torch.is_tensor(ranks):
             if ranks.dtype == torch.bool or ranks.is_floating_point() or ranks.is_complex():
                 raise ValueError("rank for codebook precoder must be an integer in 1..4")
-            rank_idx = ranks.to(device=self.device, dtype=torch.long) - 1
-            if ((rank_idx < 0) | (rank_idx >= 4)).any():
-                raise ValueError("rank for codebook precoder must lie in 1..4")
+            if ranks.device.type == "cpu":
+                if ((ranks < 1) | (ranks > 4)).any():
+                    raise ValueError("rank for codebook precoder must lie in 1..4")
+                rank_idx = ranks.to(device=self.device, dtype=torch.long) - 1
+            else:
+                rank_idx = ranks.to(device=self.device, dtype=torch.long) - 1
+                if ((rank_idx < 0) | (rank_idx >= 4)).any():
+                    raise ValueError("rank for codebook precoder must lie in 1..4")
         elif isinstance(ranks, np.ndarray):
             if ranks.dtype.kind not in "iu":
                 raise ValueError("rank for codebook precoder must be an integer in 1..4")
-            rank_idx = torch.as_tensor(ranks, device=self.device, dtype=torch.long) - 1
-            if ((rank_idx < 0) | (rank_idx >= 4)).any():
+            if ((ranks < 1) | (ranks > 4)).any():
                 raise ValueError("rank for codebook precoder must lie in 1..4")
+            rank_idx = torch.as_tensor(ranks, device=self.device, dtype=torch.long) - 1
         elif isinstance(ranks, (bool, np.bool_)):
             raise ValueError("rank for codebook precoder must be an integer in 1..4")
         elif isinstance(ranks, (int, np.integer)):
@@ -268,9 +273,10 @@ class Receiver:
                     elif isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer)):
                         raise ValueError("rank for codebook precoder must be an integer in 1..4")
             _validate_int_seq(ranks)
-            rank_idx = torch.as_tensor(np.asarray(ranks, dtype=np.int64), device=self.device, dtype=torch.long) - 1
-            if ((rank_idx < 0) | (rank_idx >= 4)).any():
+            arr = np.asarray(ranks, dtype=np.int64)
+            if ((arr < 1) | (arr > 4)).any():
                 raise ValueError("rank for codebook precoder must lie in 1..4")
+            rank_idx = torch.as_tensor(arr, device=self.device, dtype=torch.long) - 1
         else:
             raise ValueError("rank for codebook precoder must be an integer in 1..4")
         return self.rank_beam[users, bands, rank_idx]

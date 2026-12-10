@@ -7,6 +7,13 @@ import torch
 
 _DIRECTIONS = 128
 _PORTS = 2 * _DIRECTIONS
+_DIR_SHIFTS = np.arange(8, dtype=np.int64) * 7
+
+
+def _as_int64_cpu(x):
+    if isinstance(x, torch.Tensor):
+        return x.detach().to(device="cpu", dtype=torch.long).numpy()
+    return np.asarray(x, dtype=np.int64)
 
 
 def _port_indices(directions):
@@ -29,20 +36,14 @@ class FrozenMuCovariance:
         self.prior_power = prior_power
         self.device = device
         self.thermal = torch.eye(16, device=device, dtype=torch.complex128)
+        self._cache = {}
+        self._cache_buf = None
+        self._cache_size = 0
+        self._pack_single_int = (cells * bands) <= 128
 
-    def lookup(self, cells, bands, directions):
-        """Return [group, frequency, 16, 16] in each candidate's ordered DFT basis."""
-        cells, bands, dirs = (torch.as_tensor(x, dtype=torch.long) for x in (cells, bands, directions))
-        if cells.ndim != 1 or bands.shape != cells.shape or dirs.shape != (len(cells), 8):
-            raise ValueError("Pass one cell, band and eight receive directions per candidate")
-        if (torch.any((cells < 0) | (cells >= self.cells)) or torch.any((bands < 0) | (bands >= self.bands))
-                or torch.any((dirs < 0) | (dirs >= _DIRECTIONS))
-                or torch.any(dirs.sort(dim=-1).values.diff(dim=-1) == 0)):
-            raise ValueError("Expected valid cell and band indices and distinct receive directions")
-        if self.excess is None:
-            return self.thermal.expand(len(cells), 2, 16, 16)
-        cells, bands, dirs = (x.to(self.device) for x in (cells, bands, dirs))
-        group = cells*self.bands + bands
+    def _compute_blocks(self, group_np, dirs_np):
+        group = torch.as_tensor(group_np, dtype=torch.long, device=self.device)
+        dirs = torch.as_tensor(dirs_np, dtype=torch.long, device=self.device)
         ports = _port_indices(dirs)
         idx = _matrix_indices(group, ports)
         matrix = self.excess[idx].permute(0, 3, 1, 2)
@@ -64,6 +65,85 @@ class FrozenMuCovariance:
         # Keep the projected matrix in solve precision through thermal loading.
         # A single-precision cast here can erase the noise floor of the nullspace.
         return self.thermal + psd * (scale.unsqueeze(-1) * scale.unsqueeze(-2))
+
+    def _lookup_unchecked(self, cells, bands, directions):
+        """Return [group, frequency, 16, 16] for pre-validated cell/band/direction arrays."""
+        cells_np = _as_int64_cpu(cells)
+        bands_np = _as_int64_cpu(bands)
+        dirs_np = _as_int64_cpu(directions)
+        n = len(cells_np)
+        if self.excess is None:
+            return self.thermal.expand(n, 2, 16, 16)
+        if n == 0:
+            return torch.empty((0, 2, 16, 16), device=self.device, dtype=torch.complex128)
+        group_np = cells_np * self.bands + bands_np
+        dir_key = (dirs_np << _DIR_SHIFTS).sum(axis=1)
+        if self._pack_single_int:
+            keys = ((group_np << 56) | dir_key).tolist()
+        else:
+            keys = list(zip(group_np.tolist(), dir_key.tolist()))
+
+        cache = self._cache
+        slots = [0] * n
+        miss_pos = []
+        miss_keys = []
+        miss_seen = {}
+        for i, key in enumerate(keys):
+            slot = cache.get(key)
+            if slot is not None:
+                slots[i] = slot
+            else:
+                local = miss_seen.get(key)
+                if local is None:
+                    local = len(miss_pos)
+                    miss_seen[key] = local
+                    miss_pos.append(i)
+                    miss_keys.append(key)
+                slots[i] = -1 - local
+
+        n_miss = len(miss_pos)
+        if n_miss:
+            pos_arr = np.asarray(miss_pos, dtype=np.int64)
+            # Keep the snapshot cache buffer in normal mode so mixed callers
+            # (inside and outside torch.inference_mode) can share one snapshot.
+            with torch.inference_mode(False), torch.no_grad():
+                computed = self._compute_blocks(group_np[pos_arr], dirs_np[pos_arr])
+                start = self._cache_size
+                end = start + n_miss
+                if self._cache_buf is None or end > self._cache_buf.shape[0]:
+                    new_cap = max(64, end) if self._cache_buf is None else max(end, self._cache_buf.shape[0] * 2)
+                    new_buf = torch.empty((new_cap, 2, 16, 16), device=self.device, dtype=torch.complex128)
+                    if start:
+                        new_buf[:start].copy_(self._cache_buf[:start])
+                    self._cache_buf = new_buf
+                self._cache_buf[start:end].copy_(computed)
+                self._cache_size = end
+            for local, key in enumerate(miss_keys):
+                cache[key] = start + local
+            if n_miss == n:
+                return computed
+            for i in range(n):
+                s = slots[i]
+                if s < 0:
+                    slots[i] = start + (-1 - s)
+
+        idx_t = torch.as_tensor(slots, dtype=torch.long, device=self.device)
+        return self._cache_buf[idx_t]
+
+    def lookup(self, cells, bands, directions, *, validate=True):
+        """Return [group, frequency, 16, 16] in each candidate's ordered DFT basis."""
+        cells_np = _as_int64_cpu(cells)
+        bands_np = _as_int64_cpu(bands)
+        dirs_np = _as_int64_cpu(directions)
+        if validate:
+            if cells_np.ndim != 1 or bands_np.shape != cells_np.shape or dirs_np.shape != (len(cells_np), 8):
+                raise ValueError("Pass one cell, band and eight receive directions per candidate")
+            if (np.any((cells_np < 0) | (cells_np >= self.cells))
+                    or np.any((bands_np < 0) | (bands_np >= self.bands))
+                    or np.any((dirs_np < 0) | (dirs_np >= _DIRECTIONS))
+                    or np.any(np.diff(np.sort(dirs_np, axis=-1), axis=-1) == 0)):
+                raise ValueError("Expected valid cell and band indices and distinct receive directions")
+        return self._lookup_unchecked(cells_np, bands_np, dirs_np)
 
 
 class CausalMuCovariance:

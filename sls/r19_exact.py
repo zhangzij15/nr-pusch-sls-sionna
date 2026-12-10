@@ -1,8 +1,66 @@
 """All-ray, four-port handheld to 256-port dual-polarized planar array channel."""
 
+import numpy as np
 import torch
 
 from .r19_channel import R19Channel, WIDTHS
+
+
+def _key_to_cpu(key):
+    if torch.is_tensor(key):
+        return key if key.device.type == "cpu" else key.cpu()
+    if isinstance(key, tuple):
+        return tuple(_key_to_cpu(k) for k in key)
+    if isinstance(key, list):
+        return [_key_to_cpu(k) for k in key]
+    return key
+
+
+def _as_cpu_long(x):
+    if torch.is_tensor(x):
+        return x.to(device="cpu", dtype=torch.long)
+    return torch.as_tensor(x, device="cpu", dtype=torch.long)
+
+
+class _PinnedOffloadProxy:
+    """Read-only proxy over a pinned CPU tensor that transfers indexed slices to target_device."""
+
+    __slots__ = ("_cpu", "_device")
+
+    def __init__(self, cpu_tensor, target_device):
+        self._cpu = cpu_tensor
+        self._device = target_device
+
+    @property
+    def shape(self):
+        return self._cpu.shape
+
+    @property
+    def dtype(self):
+        return self._cpu.dtype
+
+    @property
+    def ndim(self):
+        return self._cpu.ndim
+
+    @property
+    def device(self):
+        return self._cpu.device
+
+    def size(self, *args):
+        return self._cpu.size(*args)
+
+    def numel(self):
+        return self._cpu.numel()
+
+    def is_pinned(self):
+        return self._cpu.is_pinned()
+
+    def __len__(self):
+        return len(self._cpu)
+
+    def __getitem__(self, key):
+        return self._cpu[_key_to_cpu(key)].to(self._device, non_blocking=True)
 
 
 class R19ExactChannel(R19Channel):
@@ -19,52 +77,146 @@ class R19ExactChannel(R19Channel):
                  users_per_sector=5, outdoor_only=False, outdoor_mixed_speeds=False):
         super().__init__(seed, device, subband_prbs, doppler_groups=doppler_groups,
                          users_per_sector=users_per_sector, outdoor_only=outdoor_only,
-                         outdoor_mixed_speeds=outdoor_mixed_speeds)
-        self._direct = self._bank[:, :, :, -1].contiguous()
-        self._direct_omega = self._omega[..., -1].contiguous()
-        del self._bank, self._omega
+                         outdoor_mixed_speeds=outdoor_mixed_speeds, keep_diffuse_bank=False)
+        self._beam_frequency = torch.arange(2, device=self.device)
+        self._home_direct_omega = self._direct_omega[self.serving, self._uids].contiguous()
+        if self.device.type == "cuda":
+            self._home_direct_cpu = self._direct_cpu[self._serving_cpu, self._uids_cpu].contiguous().pin_memory()
+            self._direct = _PinnedOffloadProxy(self._direct_cpu, self.device)
+            self._steer = _PinnedOffloadProxy(self._steer_cpu, self.device)
+            torch.cuda.empty_cache()
+        else:
+            self._home_direct_cpu = self._direct_cpu[self.serving, self._uids].contiguous()
+            self._direct = self._direct_cpu
+            self._steer = self._steer_cpu
         self.meta.update(time_evolution="all native Sionna rays, individual exact Doppler on every link",
                          diffuse_storage="complex64 reference-port Jones fields and common array steering",
                          doppler_diffuse_groups=None)
 
+    @property
+    def _freq(self):
+        return self._freq_br.transpose(-1, -2)
+
     def _keep_exact_rays(self, cells, users, hp, fw, omega, delays, los_delays):
         # Input [UE,sector,ray,256*4]; physical locations are contiguous
         # within each polarization in Sionna PanelArray.ant_pos.
-        h = hp.unflatten(-1, (2,128,4))
+        h = hp.unflatten(-1, (2, 128, 4))
         ref = h[:, :, :, :, 0, :]
-        if not hasattr(self, "_steer"):
+        if not hasattr(self, "_steer_cpu"):
             n = hp.shape[2]
             shape = (21, self.users, n)
             tensor = dict(dtype=hp.dtype, device=self.device)
-            self._steer = torch.empty((*shape,128),**tensor)
-            self._fields = torch.empty((*shape,8),**tensor)
-            self._freq = torch.empty((*shape,len(self.subband_prbs)),**tensor)
-            self._doppler = torch.empty(shape,device=self.device)
+            if self.device.type == "cuda":
+                self._steer_cpu = torch.empty((*shape, 128), dtype=hp.dtype, device="cpu", pin_memory=True)
+            else:
+                self._steer_cpu = torch.empty((*shape, 128), **tensor)
+            self._fields = torch.empty((*shape, 8), **tensor)
+            self._freq_br = torch.empty((21, self.users, len(self.subband_prbs), n), **tensor)
+            self._doppler = torch.empty(shape, device=self.device)
             self._delays = torch.empty_like(self._doppler)
-            self._los_delays = torch.empty(shape[:2],device=self.device)
+            self._los_delays = torch.empty(shape[:2], device=self.device)
         # Use the strongest nonzero reference entry to recover relative
         # phases accurately in deeply attenuated and cross-polarized rays.
         ref = ref.flatten(-2)
         best = ref.abs().argmax(-1)
-        u, c, q = torch.meshgrid(*(torch.arange(n,device=self.device) for n in best.shape), indexing="ij")
-        picked = h[u,c,q,best//4,:,best%4]
-        amplitude = ref.gather(-1,best[...,None])
+        u, c, q = torch.meshgrid(*(torch.arange(n, device=self.device) for n in best.shape), indexing="ij")
+        picked = h[u, c, q, best // 4, :, best % 4]
+        amplitude = ref.gather(-1, best[..., None])
         steer = picked / torch.where(amplitude != 0, amplitude, 1.)
-        self._steer[cells,users] = steer.transpose(0,1)
-        self._fields[cells,users] = ref.transpose(0,1)
-        self._freq[cells,users] = fw.permute(1,0,3,2)
-        self._doppler[cells,users] = omega.transpose(0,1)
-        self._delays[cells,users] = delays.transpose(0,1)
-        self._los_delays[cells,users] = los_delays.T
+        if self.device.type == "cuda":
+            self._steer_cpu[cells, users].copy_(steer.transpose(0, 1).contiguous())
+        else:
+            self._steer_cpu[cells, users] = steer.transpose(0, 1)
+        self._fields[cells, users] = ref.transpose(0, 1)
+        self._freq_br[cells, users] = fw.transpose(0, 1)
+        self._doppler[cells, users] = omega.transpose(0, 1)
+        self._delays[cells, users] = delays.transpose(0, 1)
+        self._los_delays[cells, users] = los_delays.T
+
+    def _compute_home(self, slot):
+        t = slot * .0005
+        los_phase = self._unit_polar(self._home_direct_omega * t)
+        if self.device.type == "cuda":
+            out = torch.empty((self.users, len(self.subband_prbs), 256, 4), dtype=torch.complex64, device=self.device)
+            for start in range(0, self.users, 32):
+                sl = slice(start, start + 32)
+                omega = self._home_omega[sl].to(self.device, non_blocking=True)
+                freq = self._home_freq[sl].to(self.device, non_blocking=True)
+                rays = self._home_rays[sl].to(self.device, non_blocking=True)
+                direct = self._home_direct_cpu[sl].to(self.device, non_blocking=True)
+                phase = self._unit_polar(omega * t)
+                nlos = (freq * phase[:, None]) @ rays
+                los = direct * los_phase[sl, None, None]
+                out[sl] = (nlos + los).unflatten(-1, (256, 4))
+            return out
+        phase = self._unit_polar(self._home_omega * t)
+        nlos = (self._home_freq * phase[:, None]) @ self._home_rays
+        los = self._home_direct_cpu * los_phase[:, None, None]
+        return (nlos + los).unflatten(-1, (256, 4))
+
+    def _compute_home_sparse(self, us, bs, slot):
+        n_bands = len(self.subband_prbs)
+        flat_u = us.flatten()
+        flat_b = bs.flatten()
+        uniq_ub, inv_ub = torch.unique(flat_u * n_bands + flat_b, return_inverse=True)
+        if uniq_ub.numel() * 2 >= self.users * n_bands:
+            return self.home(slot)[us, bs]
+        uniq_u = uniq_ub // n_bands
+        uniq_b = uniq_ub % n_bands
+        u_vals, counts = torch.unique_consecutive(uniq_u, return_counts=True)
+        t = slot * .0005
+        is_cuda = self.device.type == "cuda"
+        if bool((counts == counts[0]).all()):
+            k = int(counts[0].item())
+            b_mat = uniq_b.reshape(len(u_vals), k)
+            out = self._fields.new_empty((len(u_vals), k, 256, 4))
+            u_vals_cpu = u_vals.cpu() if is_cuda else u_vals
+            b_mat_cpu = b_mat.cpu() if is_cuda else b_mat
+            for start in range(0, len(u_vals), 32):
+                sl = slice(start, start + 32)
+                u_blk = u_vals[sl]
+                u_c = u_vals_cpu[sl]
+                b_c = b_mat_cpu[sl]
+                omega = self._home_omega[u_c]
+                freq = self._home_freq[u_c[:, None], b_c]
+                rays = self._home_rays[u_c]
+                direct = self._home_direct_cpu[u_c[:, None], b_c]
+                if is_cuda:
+                    omega = omega.to(self.device, non_blocking=True)
+                    freq = freq.to(self.device, non_blocking=True)
+                    rays = rays.to(self.device, non_blocking=True)
+                    direct = direct.to(self.device, non_blocking=True)
+                phase = self._unit_polar(omega * t)
+                nlos = (freq * phase[:, None]) @ rays
+                los_phase = self._unit_polar(self._home_direct_omega[u_blk] * t)
+                out[sl] = (nlos + direct * los_phase[:, None, None]).unflatten(-1, (256, 4))
+            return out.flatten(0, 1)[inv_ub].reshape(*us.shape, 256, 4)
+        # Ragged band counts per UE: compute all bands only for the requested UEs.
+        unique_u, inv_u = torch.unique(flat_u, return_inverse=True)
+        out = self._fields.new_empty((len(unique_u), n_bands, 256, 4))
+        u_cpu = unique_u.cpu() if is_cuda else unique_u
+        for start in range(0, len(unique_u), 32):
+            sl = slice(start, start + 32)
+            u_blk = unique_u[sl]
+            u_c = u_cpu[sl]
+            omega = self._home_omega[u_c]
+            freq = self._home_freq[u_c]
+            rays = self._home_rays[u_c]
+            direct = self._home_direct_cpu[u_c]
+            if is_cuda:
+                omega = omega.to(self.device, non_blocking=True)
+                freq = freq.to(self.device, non_blocking=True)
+                rays = rays.to(self.device, non_blocking=True)
+                direct = direct.to(self.device, non_blocking=True)
+            phase = self._unit_polar(omega * t)
+            nlos = (freq * phase[:, None]) @ rays
+            los_phase = self._unit_polar(self._home_direct_omega[u_blk] * t)
+            out[sl] = (nlos + direct * los_phase[:, None, None]).unflatten(-1, (256, 4))
+        return out[inv_u, flat_b].reshape(*us.shape, 256, 4)
 
     def home(self, slot):
         if self._home_slot != slot:
-            phase = torch.polar(torch.ones_like(self._home_omega), self._home_omega * (slot * .0005))
-            nlos = (self._home_freq * phase[:, None]) @ self._home_rays
-            omega = self._direct_omega[self.serving, self._uids]
-            direct = self._direct[self.serving, self._uids]
-            los = direct * torch.polar(torch.ones_like(omega), omega * (slot * .0005))[:, None, None]
-            self._home_cache = (nlos + los).unflatten(-1, (256, 4))
+            self._home_cache = self._compute_home(slot)
             self._home_slot = slot
         return self._home_cache
 
@@ -74,29 +226,41 @@ class R19ExactChannel(R19Channel):
         cs, us, bs = torch.broadcast_tensors(*(torch.as_tensor(v, device=self.device).long()
                                                for v in (sectors, users, bands)))
         if self._cached_slot == slot:
-            return self._cached[cs,us,bs]
+            return self._cached[cs, us, bs]
+        if cs.numel() == 0:
+            return self._fields.new_empty((*cs.shape, 256, 4))
         if (cs == self.serving[us]).all():
-            return self.home(slot)[us,bs]
+            if self._home_slot == slot:
+                return self._home_cache[us, bs]
+            return self._compute_home_sparse(us, bs, slot)
         pairs = (len(self.subband_prbs) + 1) // 2
-        ids, inverse = torch.unique(((cs*self.users+us)*pairs+bs//2).flatten(), return_inverse=True)
+        ids, inverse = torch.unique(((cs * self.users + us) * pairs + bs // 2).flatten(), return_inverse=True)
         values = []
-        for keys in ids.split(96):
-            uc, group = keys//pairs, keys%pairs
-            c, u = uc//self.users, uc%self.users
-            b = (group[:,None]*2 + torch.arange(2, device=self.device)).clamp_max(len(self.subband_prbs)-1)
-            omega = self._doppler[c,u]
-            phase = torch.polar(torch.ones_like(omega), omega * (slot*.0005))
-            freq = self._freq[c[:,None],u[:,None],:,b]
-            evolution = (freq * phase[:,None]).transpose(1,2)
-            field = self._fields[c,u]
-            tx = (evolution[...,None] * field[:,:,None]).flatten(-2)
-            steering = self._steer[c,u].transpose(-1,-2)
-            h = (steering @ tx).unflatten(-1, (2,2,4)).permute(0,2,3,1,4).flatten(2,3)
-            w = self._direct_omega[c,u]
-            los = self._direct[c[:,None],u[:,None],b].unflatten(-1,(256,4))
-            h += torch.polar(torch.ones_like(w),w*(slot*.0005))[:,None,None,None] * los
+        t = slot * .0005
+        is_cuda = self.device.type == "cuda"
+        for keys in ids.split(256):
+            uc, group = keys // pairs, keys % pairs
+            c, u = uc // self.users, uc % self.users
+            b = (group[:, None] * 2 + self._beam_frequency).clamp_max(len(self.subband_prbs) - 1)
+            omega = self._doppler[c, u]
+            phase = self._unit_polar(omega * t)
+            freq = self._freq_br[c[:, None], u[:, None], b]
+            evolution = (freq * phase[:, None]).transpose(1, 2)
+            field = self._fields[c, u]
+            tx = (evolution[..., None] * field[:, :, None]).flatten(-2)
+            if is_cuda:
+                c_cpu, u_cpu, b_cpu = c.cpu(), u.cpu(), b.cpu()
+                steering = self._steer_cpu[c_cpu, u_cpu].to(self.device, non_blocking=True).transpose(-1, -2)
+                los = self._direct_cpu[c_cpu[:, None], u_cpu[:, None], b_cpu].to(
+                    self.device, non_blocking=True).unflatten(-1, (256, 4))
+            else:
+                steering = self._steer_cpu[c, u].transpose(-1, -2)
+                los = self._direct_cpu[c[:, None], u[:, None], b].unflatten(-1, (256, 4))
+            h = (steering @ tx).unflatten(-1, (2, 2, 4)).permute(0, 2, 3, 1, 4).flatten(2, 3)
+            w = self._direct_omega[c, u]
+            h += self._unit_polar(w * t)[:, None, None, None] * los
             values.append(h)
-        return torch.cat(values, dim=0)[inverse, bs.flatten()%2].reshape(*cs.shape,256,4)
+        return torch.cat(values, dim=0)[inverse, bs.flatten() % 2].reshape(*cs.shape, 256, 4)
 
     def _prepare_beamspace(self):
         if hasattr(self, "_beam_rows"):
@@ -104,34 +268,44 @@ class R19ExactChannel(R19Channel):
         # Each native far-field ray is separable on the rectangular panel.
         # Two small 1-D transforms provide any selected 2-D DFT bin and
         # keep the original element-domain ray bank bit-identical.
-        shape = self._steer.shape[:-1]
-        self._beam_rows = self._steer.new_empty((*shape,8))
-        self._beam_cols = self._steer.new_empty((*shape,16))
-        panel = self._steer.flatten(0,1).unflatten(-1,(8,16))
-        rows, cols = self._beam_rows.flatten(0,1), self._beam_cols.flatten(0,1)
-        for start in range(0,len(panel),64):
-            block = slice(start,start+64)
-            rows[block] = torch.fft.fft(panel[block,...,:,0].contiguous(),norm="ortho")
-            transformed = torch.fft.fft(panel[block,...,0,:].contiguous(),norm="ortho")
+        n_sectors, n_users, n_rays = self._steer_cpu.shape[:-1]
+        self._beam_rows = self._fields.new_empty((n_sectors, n_users, 8, n_rays))
+        self._beam_cols = self._fields.new_empty((n_sectors, n_users, 16, n_rays))
+        steer_flat = self._steer_cpu.flatten(0, 1)
+        rows, cols = self._beam_rows.flatten(0, 1), self._beam_cols.flatten(0, 1)
+        is_cuda = self.device.type == "cuda"
+        for start in range(0, len(steer_flat), 512):
+            block = slice(start, start + 512)
+            chunk = steer_flat[block]
+            if is_cuda:
+                chunk = chunk.to(self.device, non_blocking=True)
+            panel = chunk.unflatten(-1, (8, 16))
+            rows[block] = torch.fft.fft(panel[..., :, 0].contiguous(), norm="ortho").transpose(-1, -2)
+            transformed = torch.fft.fft(panel[..., 0, :].contiguous(), norm="ortho")
             # Steering was normalized at antenna zero. Remove the residual
             # reference factor once, guarding the all-zero padded rays.
-            origin = panel[block,...,0,0]
-            cols[block] = transformed / torch.where(origin.abs()>0.,origin,1.)[...,None]
-        los = self._direct[:, :, 0].unflatten(-1, (2, 8, 16, 4))
-        self._beam_direct = torch.fft.fft2(los, dim=(-3,-2), norm="ortho").flatten(-3,-2)
+            origin = panel[..., 0, 0]
+            cols[block] = (transformed / torch.where(origin.abs() > 0., origin, 1.)[..., None]).transpose(-1, -2)
+        los = self._direct_cpu[:, :, 0]
+        if is_cuda:
+            los = los.to(self.device, non_blocking=True)
+        los = los.unflatten(-1, (2, 8, 16, 4))
+        self._beam_direct = torch.fft.fft2(los, dim=(-3, -2), norm="ortho").flatten(-3, -2)
+        del los
         angle = -2 * torch.pi * self._los_delays[..., None] * (self.center_hz - self.center_hz[0])
-        self._los_frequency = torch.polar(torch.ones_like(angle), angle)
-        self._beam_frequency = torch.arange(2, device=self.device)
-        self._prb_step = torch.polar(torch.ones_like(self._delays), -2*torch.pi*360000.*self._delays)
-        self._los_prb_step = torch.polar(torch.ones_like(self._los_delays), -2*torch.pi*360000.*self._los_delays)
+        self._los_frequency = self._unit_polar(angle)
+        self._prb_step = self._unit_polar(-2 * torch.pi * 360000. * self._delays)
+        self._los_prb_step = self._unit_polar(-2 * torch.pi * 360000. * self._los_delays)
+        if is_cuda:
+            torch.cuda.empty_cache()
 
     @staticmethod
     def _pilot_frequencies(center, step):
         return torch.stack((center * step.conj()[:, None], center, center * step[:, None]), dim=2)
 
     def _selected_beams(self, cells, users, directions):
-        rows = self._beam_rows[cells[:, None], users[:, None], :, directions//16]
-        cols = self._beam_cols[cells[:, None], users[:, None], :, directions%16]
+        rows = self._beam_rows[cells[:, None], users[:, None], directions // 16]
+        cols = self._beam_cols[cells[:, None], users[:, None], directions % 16]
         index = directions[:, None, :, None].expand(-1, 2, -1, 4)
         direct = self._beam_direct[cells, users].gather(2, index).flatten(1, 2)
         return rows * cols, direct
@@ -145,6 +319,9 @@ class R19ExactChannel(R19Channel):
         SRS plan covers these windows at their absolute carrier PRBs. The caller
         can request the same UE at multiple receivers for pilot contamination.
         """
+        c_cpu = _as_cpu_long(cells)
+        u_cpu = _as_cpu_long(users)
+        b_cpu = _as_cpu_long(bands)
         c, u, b = (torch.as_tensor(x, device=self.device, dtype=torch.long)
                    for x in (cells, users, bands))
         widths = self.subband_prbs
@@ -152,32 +329,66 @@ class R19ExactChannel(R19Channel):
             raise ValueError("SRS needs two frequency groups per band and at least three PRBs in each")
         if c.ndim != 1 or u.shape != c.shape or b.shape != c.shape:
             raise ValueError("provide one receiver cell, sounding UE and scheduling band per link")
-        group = torch.arange(2, device=self.device)
+        group = self._beam_frequency
+        group_cpu = torch.arange(2, dtype=torch.long)
         t = slot * .0005
         out = self._fields.new_empty((len(c), 2, 3, 256, 4))
+        is_cuda = self.device.type == "cuda"
         for i in range(0, len(c), 96):
             block = slice(i, i + 96)
             cell, user = c[block], u[block]
             f = 2 * b[block, None] + group
             phase = self._doppler[cell, user] * t
-            data = self._freq[cell[:, None], user[:, None], :, f] * torch.polar(
-                torch.ones_like(phase), phase)[:, None]
-            angle = -2 * torch.pi * 360000. * self._delays[cell,user]
-            step = torch.polar(torch.ones_like(angle), angle)
-            los_angle = -2 * torch.pi * 360000. * self._los_delays[cell,user,None]
-            los_step = torch.polar(torch.ones_like(los_angle), los_angle)
-            steering = self._steer[cell,user].transpose(-1,-2)
+            data = self._freq_br[cell[:, None], user[:, None], f] * self._unit_polar(phase)[:, None]
+            angle = -2 * torch.pi * 360000. * self._delays[cell, user]
+            step = self._unit_polar(angle)
+            los_angle = -2 * torch.pi * 360000. * self._los_delays[cell, user, None]
+            los_step = self._unit_polar(los_angle)
+            if is_cuda:
+                cc, uc = c_cpu[block], u_cpu[block]
+                fc = 2 * b_cpu[block, None] + group_cpu
+                steering = self._steer_cpu[cc, uc].to(self.device, non_blocking=True).transpose(-1, -2)
+                direct = self._direct_cpu[cc[:, None], uc[:, None], fc].to(
+                    self.device, non_blocking=True).unflatten(-1, (2, 128, 4))
+            else:
+                steering = self._steer_cpu[cell, user].transpose(-1, -2)
+                direct = self._direct_cpu[cell[:, None], user[:, None], f].unflatten(-1, (2, 128, 4))
             freq = self._pilot_frequencies(data, step)
             fields = self._fields[cell, user]
             tx = (freq.flatten(1, 2).transpose(1, 2)[..., None] * fields[:, :, None]).flatten(-2)
             h = (steering @ tx).unflatten(-1, (2, 3, 2, 4)).permute(0, 2, 3, 4, 1, 5)
             los_time = self._direct_omega[cell, user] * t
-            rotation = torch.polar(torch.ones_like(los_time), los_time)[:, None, None].expand(-1, 2, 1)
+            rotation = self._unit_polar(los_time)[:, None, None].expand(-1, 2, 1)
             los_freq = self._pilot_frequencies(rotation, los_step)
-            direct = self._direct[cell[:, None], user[:, None], f].unflatten(-1, (2, 128, 4))
             h = h + los_freq[..., None, None] * direct[:, :, None]
             out[block] = h.flatten(-3, -2)
         return out
+
+    def _validate_data_symbol(self, data_symbol, n_links):
+        if torch.is_tensor(data_symbol):
+            if (data_symbol.shape not in (torch.Size([]), torch.Size([n_links]))
+                    or data_symbol.is_floating_point() or data_symbol.is_complex()
+                    or data_symbol.dtype == torch.bool):
+                raise ValueError("provide a normal-CP symbol from 0 through 13 per link")
+            if data_symbol.device.type == "cpu":
+                if ((data_symbol < 0) | (data_symbol >= 14)).any():
+                    raise ValueError("provide a normal-CP symbol from 0 through 13 per link")
+                return data_symbol.to(device=self.device)
+            symbols = data_symbol.to(device=self.device)
+            if ((symbols < 0) | (symbols >= 14)).any():
+                raise ValueError("provide a normal-CP symbol from 0 through 13 per link")
+            return symbols
+        if isinstance(data_symbol, (bool, np.bool_)):
+            raise ValueError("provide a normal-CP symbol from 0 through 13 per link")
+        if isinstance(data_symbol, (int, np.integer)):
+            val = int(data_symbol)
+            if not 0 <= val < 14:
+                raise ValueError("provide a normal-CP symbol from 0 through 13 per link")
+            return torch.as_tensor(val, device=self.device, dtype=torch.long)
+        arr = np.asarray(data_symbol)
+        if arr.shape not in ((), (n_links,)) or arr.dtype.kind not in "iu" or ((arr < 0) | (arr >= 14)).any():
+            raise ValueError("provide a normal-CP symbol from 0 through 13 per link")
+        return torch.as_tensor(arr, device=self.device, dtype=torch.long)
 
     @torch.inference_mode()
     def beamspace_links(self, cells, users, bands, directions, slot, *, data_symbol=None, data_only=False):
@@ -193,7 +404,7 @@ class R19ExactChannel(R19Channel):
         """
         c, u, b, ids = (torch.as_tensor(x, device=self.device, dtype=torch.long)
                         for x in (cells, users, bands, directions))
-        if c.ndim != 1 or u.shape != c.shape or b.shape != c.shape or ids.shape != (len(c),8):
+        if c.ndim != 1 or u.shape != c.shape or b.shape != c.shape or ids.shape != (len(c), 8):
             raise ValueError("provide one cell, user, scheduling band and eight beam directions per link")
         if len(self.subband_prbs) % 2:
             raise ValueError("each scheduling band must have two frequency groups")
@@ -202,93 +413,251 @@ class R19ExactChannel(R19Channel):
         if data_only and not physical_pilots:
             raise ValueError("data_only requires a data symbol")
         if physical_pilots:
-            symbols = torch.as_tensor(data_symbol, device=self.device)
-            if (symbols.shape not in (torch.Size([]), c.shape) or symbols.is_floating_point()
-                    or symbols.is_complex() or symbols.dtype == torch.bool or ((symbols < 0) | (symbols >= 14)).any()):
-                raise ValueError("provide a normal-CP symbol from 0 through 13 per link")
+            symbols = self._validate_data_symbol(data_symbol, len(c))
             # Relative phase from DMRS (symbol 2), avoiding subtraction at large absolute times.
             delta_time = ((symbols.expand_as(c) - 2) * (.0005 / 14))[:, None]
         tones = 1 if data_only else 4
-        out = self._fields.new_empty((len(c),2,tones,16,4))
-        pilot_time = (slot + (2.5/14 if physical_pilots else 0.)) * .0005
+        out = self._fields.new_empty((len(c), 2, tones, 16, 4))
+        pilot_time = (slot + (2.5 / 14 if physical_pilots else 0.)) * .0005
 
         def tones_for(center, omega, step, block):
             angle = omega * pilot_time
-            pilot_center = center * torch.polar(torch.ones_like(angle),angle)[:,None,:]
+            pilot_center = center * self._unit_polar(angle)[:, None, :]
             if not physical_pilots:
                 pilots = self._pilot_frequencies(pilot_center, step)
-                return torch.cat((pilot_center[:,:,None], pilots), dim=2)
+                return torch.cat((pilot_center[:, :, None], pilots), dim=2)
             delta = omega * delta_time[block]
-            data = pilot_center * torch.polar(torch.ones_like(delta),delta)[:,None,:]
+            data = pilot_center * self._unit_polar(delta)[:, None, :]
             if data_only:
-                return data[:,:,None]
+                return data[:, :, None]
             pilots = self._pilot_frequencies(pilot_center, step)
-            return torch.cat((data[:,:,None], pilots), dim=2)
+            return torch.cat((data[:, :, None], pilots), dim=2)
 
-        for i in range(0,len(c),128):
-            block = slice(i,i+128)
+        for i in range(0, len(c), 512):
+            block = slice(i, i + 512)
             cell, user, band, beams = c[block], u[block], b[block], ids[block]
-            f = band[:,None]*2 + self._beam_frequency
-            center = self._freq[cell[:,None],user[:,None],:,f]
-            freq = tones_for(center,self._doppler[cell,user],self._prb_step[cell,user],block)
-            tx = (freq.flatten(1,2).transpose(1,2)[...,None] * self._fields[cell,user][:,:,None,:]).flatten(-2)
+            f = band[:, None] * 2 + self._beam_frequency
+            center = self._freq_br[cell[:, None], user[:, None], f]
+            freq = tones_for(center, self._doppler[cell, user], self._prb_step[cell, user], block)
+            tx = (freq.flatten(1, 2).transpose(1, 2)[..., None] * self._fields[cell, user][:, :, None, :]).flatten(-2)
             steering, los = self._selected_beams(cell, user, beams)
-            h = (steering @ tx).unflatten(-1,(2,tones,2,4)).permute(0,2,3,4,1,5).flatten(3,4)
-            los_freq = tones_for(self._los_frequency[cell[:,None],user[:,None],f][...,None],
-                                 self._direct_omega[cell,user,None], self._los_prb_step[cell,user,None], block)
-            out[block] = h + los[:,None,None] * los_freq[...,None]
+            h = (steering @ tx).unflatten(-1, (2, tones, 2, 4)).permute(0, 2, 3, 4, 1, 5).flatten(3, 4)
+            los_freq = tones_for(self._los_frequency[cell[:, None], user[:, None], f][..., None],
+                                 self._direct_omega[cell, user, None], self._los_prb_step[cell, user, None], block)
+            out[block] = h + los[:, None, None] * los_freq[..., None]
         return out
 
+    @staticmethod
+    def _detect_active_comb(pilots, active_comb):
+        if active_comb is not None:
+            return np.asarray(active_comb, dtype=np.int64)
+        even_nz = (pilots[..., 0::2] != 0).any(dim=(1, 2, 3, 4))
+        odd_nz = (pilots[..., 1::2] != 0).any(dim=(1, 2, 3, 4))
+        flags = torch.stack((even_nz, odd_nz), dim=0).cpu().numpy()
+        return np.where(flags[0] & flags[1], 2, np.where(flags[0], 0, np.where(flags[1], 1, -1)))
+
     @torch.inference_mode()
-    def beamspace_dmrs(self, cells, users, bands, directions, slot, pilots, *, symbol=2):
-        """Propagate precoded pilots [link, half, PRB, TX port, RE] at a DMRS symbol.
+    def beamspace_dmrs(self, cells, users, bands, directions, slot, pilots, *, symbol=2, active_comb=None):
+        """Propagate precoded pilots [link, half, PRB, TX port, RE] at DMRS symbol(s).
 
         Return received samples [link, half, PRB, beam port, RE]. Apply each
         ray's delay, including serving-referenced timing, at every RE. Contract
         with the transmitted pilots before summing the rays in beamspace.
+        Supports symbol=2, symbol=3, or fused symbol=(2, 3) with 24 REs.
         """
         c, u, b, ids = (torch.as_tensor(x, device=self.device, dtype=torch.long)
                         for x in (cells, users, bands, directions))
+        if isinstance(symbol, (tuple, list)):
+            sym_tuple = tuple(int(s) for s in symbol)
+            if sym_tuple != (2, 3):
+                raise ValueError("Type-A DMRS is on symbol 2 or 3")
+        else:
+            if symbol not in (2, 3):
+                raise ValueError("Type-A DMRS is on symbol 2 or 3")
+            sym_tuple = (int(symbol),)
+        n_sym = len(sym_tuple)
+        re_total = 12 * n_sym
         if (c.ndim != 1 or u.shape != c.shape or b.shape != c.shape or ids.shape != (len(c), 8)
-                or pilots.shape not in ((len(c), 2, 1, 4, 12), (len(c), 2, 3, 4, 12))):
+                or pilots.shape not in ((len(c), 2, 1, 4, re_total), (len(c), 2, 3, 4, re_total))):
             raise ValueError("provide one cell, UE, band, set of eight directions and pilot grid per link")
         self._prepare_beamspace()
-        if symbol not in (2, 3):
-            raise ValueError("Type-A DMRS is on symbol 2 or 3")
-        t = (slot + (symbol + .5)/14) * .0005
         prbs = pilots.size(2)
+        out = pilots.new_zeros((len(c), 2, prbs, 16, re_total))
+        if len(c) == 0:
+            return out
         tones = 12 * prbs
-        offset_hz = (torch.arange(tones, device=self.device, dtype=self._delays.dtype) - (tones-1)/2) * 30000.
-        out = pilots.new_empty((len(c), 2, prbs, 16, 12))
-        for i in range(0, len(c), 48):
-            block = slice(i, i+48)
-            cell, user = c[block], u[block]
-            f = 2*b[block, None] + self._beam_frequency
-            tx = pilots[block].transpose(-3, -2).flatten(-2)
-            phase = (self._doppler[cell, user, :, None] * t
-                     - 2*torch.pi * self._delays[cell, user, :, None] * offset_hz)
-            center = self._freq[cell[:, None], user[:, None], :, f]
-            evolution = center[..., None] * torch.polar(torch.ones_like(phase), phase)[:, None]
-            fields = self._fields[cell, user].unflatten(-1, (2, 4)).transpose(1, 2)
-            emission = fields[:, :, None] @ tx[:, None]
-            steering, direct = self._selected_beams(cell, user, ids[block])
-            received = (steering[:, None, None] @ (emission * evolution[:, None])).transpose(1, 2).flatten(2, 3)
-
-            los_phase = (self._direct_omega[cell, user, None] * t
-                         - 2*torch.pi * self._los_delays[cell, user, None] * offset_hz)
-            los_rotation = self._los_frequency[cell[:, None], user[:, None], f, None] * torch.polar(
-                torch.ones_like(los_phase), los_phase)[:, None]
-            received += (direct[:, None] @ tx) * los_rotation[:, :, None]
-            out[block] = received.unflatten(-1, (prbs, 12)).transpose(-3, -2)
+        offset_hz = (torch.arange(tones, device=self.device, dtype=self._delays.dtype) - (tones - 1) / 2) * 30000.
+        times = tuple((slot + (s + .5) / 14) * .0005 for s in sym_tuple)
+        comb_np = self._detect_active_comb(pilots, active_comb)
+        for comb_code in (0, 1, 2):
+            grp_np = np.flatnonzero(comb_np == comb_code)
+            if grp_np.size == 0:
+                continue
+            if comb_code == 2:
+                re_slice = slice(None)
+                re_per_prb = 12
+            else:
+                re_slice = slice(comb_code, None, 2)
+                re_per_prb = 6
+            offset_sub = offset_hz[re_slice]
+            is_full_order = grp_np.size == len(c)
+            grp_t = None if is_full_order else torch.as_tensor(grp_np, device=self.device, dtype=torch.long)
+            for start in range(0, grp_np.size, 256):
+                idx = slice(start, start + 256) if is_full_order else grp_t[start:start + 256]
+                cell, user = c[idx], u[idx]
+                f = 2 * b[idx, None] + self._beam_frequency
+                doppler = self._doppler[cell, user]
+                delays = self._delays[cell, user]
+                center = self._freq_br[cell[:, None], user[:, None], f]
+                fields = self._fields[cell, user].unflatten(-1, (2, 4)).transpose(1, 2)
+                steering, direct = self._selected_beams(cell, user, ids[idx])
+                direct_omega = self._direct_omega[cell, user]
+                los_delays = self._los_delays[cell, user]
+                los_freq = self._los_frequency[cell[:, None], user[:, None], f]
+                delay_angle = 2 * torch.pi * delays[:, :, None] * offset_sub
+                los_delay_angle = 2 * torch.pi * los_delays[:, None] * offset_sub
+                pilots_blk = pilots[idx]
+                for s_idx, t_s in enumerate(times):
+                    p_sym = pilots_blk if n_sym == 1 else pilots_blk[..., 12 * s_idx:12 * (s_idx + 1)]
+                    tx = p_sym.transpose(-3, -2).flatten(-2)[..., re_slice]
+                    phase = doppler[:, :, None] * t_s - delay_angle
+                    evolution = center[..., None] * self._unit_polar(phase)[:, None]
+                    emission = fields[:, :, None] @ tx[:, None]
+                    received = (steering[:, None, None] @ (emission * evolution[:, None])).transpose(1, 2).flatten(2, 3)
+                    los_phase = direct_omega[:, None] * t_s - los_delay_angle
+                    los_rotation = los_freq[..., None] * self._unit_polar(los_phase)[:, None]
+                    received += (direct[:, None] @ tx) * los_rotation[:, :, None]
+                    res = received.unflatten(-1, (prbs, re_per_prb)).transpose(-3, -2)
+                    if comb_code == 2:
+                        out[idx, ..., 12 * s_idx:12 * (s_idx + 1)] = res
+                    else:
+                        out[idx, ..., 12 * s_idx + comb_code:12 * (s_idx + 1):2] = res
         return out
+
+    @torch.inference_mode()
+    def beamspace_slot_observations(self, cells, users, bands, directions, slot, data_symbols,
+                                    ue_pilots, tx_pos, *, dmrs_symbols=1, active_comb=None):
+        """Fuse DMRS (1 or 2 sym, single-comb pruned) + data channels into one chunked pass.
+
+        ue_pilots has shape [num_active_ue, 2, prbs, 4, 12 * dmrs_symbols] and tx_pos [link]
+        maps each cochannel link to its transmitting UE row.
+        data_symbols is either a tuple/list of scalar OFDM symbols (whole_slot=True -> returns
+        h_data [len(data_symbols), link, 2, 16, 4]) or a 1D per-link symbol array (whole_slot=False
+        -> returns h_data [1, link, 2, 16, 4]).
+        """
+        c, u, b, ids, pos = (torch.as_tensor(x, device=self.device, dtype=torch.long)
+                             for x in (cells, users, bands, directions, tx_pos))
+        if len(self.subband_prbs) % 2:
+            raise ValueError("each scheduling band must have two frequency groups")
+        self._prepare_beamspace()
+        prbs = ue_pilots.size(2)
+        re_total = 12 * dmrs_symbols
+        multi_strata = isinstance(data_symbols, (tuple, list))
+        if multi_strata:
+            n_strata = len(data_symbols)
+            for s in data_symbols:
+                if isinstance(s, (bool, np.bool_)) or not isinstance(s, (int, np.integer)) or not 0 <= int(s) < 14:
+                    raise ValueError("provide a normal-CP symbol from 0 through 13 per link")
+            delta_times = torch.tensor([(int(s) - 2) * (.0005 / 14) for s in data_symbols],
+                                       device=self.device, dtype=self._doppler.dtype)
+        else:
+            n_strata = 1
+            sym_t = self._validate_data_symbol(data_symbols, len(c))
+            delta_time_all = ((sym_t.expand_as(c) - 2) * (.0005 / 14))[:, None]
+        h_data = self._fields.new_empty((n_strata, len(c), 2, 16, 4))
+        dmrs_out = ue_pilots.new_zeros((len(c), 2, prbs, 16, re_total))
+        if len(c) == 0:
+            return h_data, dmrs_out
+        tones = 12 * prbs
+        offset_hz = (torch.arange(tones, device=self.device, dtype=self._delays.dtype) - (tones - 1) / 2) * 30000.
+        sym_tuple = (2,) if dmrs_symbols == 1 else (2, 3)
+        dmrs_times = tuple((slot + (s + .5) / 14) * .0005 for s in sym_tuple)
+        pilot_time = dmrs_times[0]
+        if active_comb is not None:
+            comb_np = np.asarray(active_comb, dtype=np.int64)
+        else:
+            ue_comb = self._detect_active_comb(ue_pilots, None)
+            comb_np = ue_comb[np.asarray(tx_pos, dtype=np.int64)]
+
+        for comb_code in (0, 1, 2, -1):
+            grp_np = np.flatnonzero(comb_np == comb_code)
+            if grp_np.size == 0:
+                continue
+            if comb_code == 2:
+                re_slice = slice(None)
+                re_per_prb = 12
+            elif comb_code in (0, 1):
+                re_slice = slice(comb_code, None, 2)
+                re_per_prb = 6
+            else:
+                re_slice = None
+                re_per_prb = 0
+            offset_sub = None if re_slice is None else offset_hz[re_slice]
+            is_full_order = grp_np.size == len(c)
+            grp_t = None if is_full_order else torch.as_tensor(grp_np, device=self.device, dtype=torch.long)
+            for start in range(0, grp_np.size, 256):
+                idx = slice(start, start + 256) if is_full_order else grp_t[start:start + 256]
+                cell, user = c[idx], u[idx]
+                f = 2 * b[idx, None] + self._beam_frequency
+                doppler = self._doppler[cell, user]
+                center = self._freq_br[cell[:, None], user[:, None], f]
+                fields_flat = self._fields[cell, user]
+                steering, direct = self._selected_beams(cell, user, ids[idx])
+                direct_omega = self._direct_omega[cell, user]
+                los_freq = self._los_frequency[cell[:, None], user[:, None], f]
+
+                # 1) Data strata using the already-loaded beamspace tensors.
+                pilot_center = center * self._unit_polar(doppler * pilot_time)[:, None, :]
+                los_pilot_center = los_freq * self._unit_polar(direct_omega * pilot_time)[:, None]
+                if multi_strata:
+                    delta_phase = self._unit_polar(doppler[:, None, :] * delta_times[None, :, None])
+                    data_freq = (pilot_center[:, :, None, :] * delta_phase[:, None, :, :]).permute(0, 3, 2, 1)
+                    tx_data = (data_freq[..., None] * fields_flat[:, :, None, None, :]).flatten(2)
+                    h_blk = (steering @ tx_data).unflatten(-1, (n_strata, 2, 2, 4)).permute(2, 0, 3, 4, 1, 5).flatten(3, 4)
+                    los_delta = self._unit_polar(direct_omega[:, None] * delta_times[None, :])
+                    los_data = (los_pilot_center[:, :, None] * los_delta[:, None, :]).permute(2, 0, 1)
+                    h_data[:, idx] = h_blk + direct[None, :, None, :, :] * los_data[:, :, :, None, None]
+                else:
+                    dt_blk = delta_time_all[idx]
+                    data_freq = pilot_center * self._unit_polar(doppler * dt_blk)[:, None, :]
+                    tx_data = (data_freq.transpose(1, 2)[..., None] * fields_flat[:, :, None, :]).flatten(-2)
+                    h_blk = (steering @ tx_data).unflatten(-1, (2, 2, 4)).permute(0, 2, 3, 1, 4).flatten(2, 3)
+                    los_data = los_pilot_center * self._unit_polar(direct_omega[:, None] * dt_blk)
+                    h_data[0, idx] = h_blk + direct[:, None] * los_data[:, :, None, None]
+
+                # 2) DMRS symbol(s) with single-comb zero-RE pruning.
+                if re_slice is None:
+                    continue
+                delays = self._delays[cell, user]
+                los_delays = self._los_delays[cell, user]
+                delay_angle = 2 * torch.pi * delays[:, :, None] * offset_sub
+                los_delay_angle = 2 * torch.pi * los_delays[:, None] * offset_sub
+                fields_dmrs = fields_flat.unflatten(-1, (2, 4)).transpose(1, 2)
+                pilots_blk = ue_pilots[pos[idx]]
+                for s_idx, t_s in enumerate(dmrs_times):
+                    p_sym = pilots_blk if dmrs_symbols == 1 else pilots_blk[..., 12 * s_idx:12 * (s_idx + 1)]
+                    tx = p_sym.transpose(-3, -2).flatten(-2)[..., re_slice]
+                    phase = doppler[:, :, None] * t_s - delay_angle
+                    evolution = center[..., None] * self._unit_polar(phase)[:, None]
+                    emission = fields_dmrs[:, :, None] @ tx[:, None]
+                    received = (steering[:, None, None] @ (emission * evolution[:, None])).transpose(1, 2).flatten(2, 3)
+                    los_phase = direct_omega[:, None] * t_s - los_delay_angle
+                    los_rotation = los_freq[..., None] * self._unit_polar(los_phase)[:, None]
+                    received += (direct[:, None] @ tx) * los_rotation[:, :, None]
+                    res = received.unflatten(-1, (prbs, re_per_prb)).transpose(-3, -2)
+                    if comb_code == 2:
+                        dmrs_out[idx, ..., 12 * s_idx:12 * (s_idx + 1)] = res
+                    else:
+                        dmrs_out[idx, ..., 12 * s_idx + comb_code:12 * (s_idx + 1):2] = res
+        return h_data, dmrs_out
 
     @torch.inference_mode()
     def cfr(self, slot, band=None):
         if self._cached_slot == slot:
-            return self._cached if band is None else self._cached[:,:,band]
+            return self._cached if band is None else self._cached[:, :, band]
         if band is not None:
-            return self.links(self._cells[:,None],self._uids[None],band,slot)
-        self._cached = self.links(self._cells[:,None,None],self._uids[None,:,None],self._bands[None,None],slot)
+            return self.links(self._cells[:, None], self._uids[None], band, slot)
+        self._cached = self.links(self._cells[:, None, None], self._uids[None, :, None], self._bands[None, None], slot)
         self._cached_slot = slot
         return self._cached
 
@@ -301,26 +670,34 @@ class R19ExactChannel(R19Channel):
         Linear contraction gives exactly H(f)X(f) projected over all tones,
         without materializing the full [link,tone,256,4] channel.
         """
+        c_cpu = _as_cpu_long(cells)
+        u_cpu = _as_cpu_long(users)
         c, u = (torch.as_tensor(v, dtype=torch.long, device=self.device) for v in (cells, users))
         freq = torch.as_tensor(frequency_hz, dtype=torch.float32, device=self.device)
         result = pilots.new_empty((len(c), 256, projection.shape[-1]))
         t = symbol_slot * .0005
+        is_cuda = self.device.type == "cuda"
         for i in range(0, len(c), 12):
             block = slice(i, i + 12)
             cell, user = c[block], u[block]
             phase = (self._doppler[cell, user, :, None] * t
                      - (2 * torch.pi * self._delays[cell, user, :, None]) * freq)
-            evolution = torch.polar(torch.ones_like(phase), phase)
+            evolution = self._unit_polar(phase)
             fields = self._fields[cell, user].unflatten(-1, (2, 4)).permute(0, 2, 1, 3)
             emitted = fields @ pilots[block, None].transpose(-2, -1)
             compressed = (emitted * evolution[:, None]) @ projection[block, None]
-            steering = self._steer[cell, user].transpose(-1, -2)
+            if is_cuda:
+                cc, uc = c_cpu[block], u_cpu[block]
+                steering = self._steer_cpu[cc, uc].to(self.device, non_blocking=True).transpose(-1, -2)
+                direct0 = self._direct_cpu[cc, uc, 0].to(self.device, non_blocking=True).unflatten(-1, (256, 4))
+            else:
+                steering = self._steer_cpu[cell, user].transpose(-1, -2)
+                direct0 = self._direct_cpu[cell, user, 0].unflatten(-1, (256, 4))
             received = (steering[:, None] @ compressed).flatten(1, 2)
             # _direct[...,0] includes the LOS phase at the first stored center.
             los_phase = (self._direct_omega[cell, user, None] * t
                          - (2 * torch.pi * self._los_delays[cell, user, None]) * (freq - self.center_hz[0]))
-            los = torch.polar(torch.ones_like(los_phase), los_phase)
+            los = self._unit_polar(los_phase)
             los_symbols = (pilots[block] * los[..., None]).transpose(-1, -2) @ projection[block]
-            result[block] = received + self._direct[cell, user, 0].unflatten(-1, (256, 4)) @ los_symbols
+            result[block] = received + direct0 @ los_symbols
         return result
-

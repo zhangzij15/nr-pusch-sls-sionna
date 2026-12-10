@@ -215,6 +215,7 @@ class ApiAndCliTest(unittest.TestCase):
         self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
         self.assertIn("--preset", help_proc.stdout)
         self.assertIn("--csi-sweep", help_proc.stdout)
+        self.assertIn("--parallel-backend", help_proc.stdout)
 
         list_proc = subprocess.run(
             [sys.executable, "-B", "run_pusch_sls.py", "--list-presets"],
@@ -321,6 +322,7 @@ class ApiAndCliTest(unittest.TestCase):
         for bad_argv in (
             ["--preset", "smoke", "--csi-sweep", "--workers", "0"],
             ["--preset", "smoke", "--csi-sweep", "--workers", "5"],
+            ["--preset", "smoke", "--parallel-backend", "invalid"],
             ["--preset", "smoke", "--torch-threads", "0"],
         ):
             with self.subTest(argv=bad_argv), self.assertRaises(SystemExit) as ctx:

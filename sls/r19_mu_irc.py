@@ -122,18 +122,16 @@ def joint_weights(channel_estimate, covariance):
     return lmmse_matrix(channel_estimate, covariance, precision="double").mH.to(channel_estimate.dtype)
 
 
-def data_sinr(weights, local, external, gain_estimate=None, modulation_order=2, *, covariance_estimate=None):
-    """Score the physical samples with the gain and disturbance assumed by the demapper."""
+def _data_sinr_terms(weights, local, external, gain_estimate=None, *, covariance_estimate=None):
     transfer = weights.mH @ local
-    own = transfer.diagonal(dim1=-2,dim2=-1)
+    own = transfer.diagonal(dim1=-2, dim2=-1)
     local_power = transfer.abs().square()
-    local_power.diagonal(dim1=-2,dim2=-1).zero_()
+    local_power.diagonal(dim1=-2, dim2=-1).zero_()
     thermal = weights.abs().square().sum(-2)
     outside = thermal + (weights.mH @ external).abs().square().sum(-1)
     interference = outside + local_power.sum(-1)
     if gain_estimate is None and covariance_estimate is None:
-        std = torch.where(interference > 0, interference, 1.).sqrt()
-        return (own.abs() / std).square()
+        return own, None, interference, None
     estimated_transfer = transfer if gain_estimate is None else weights.mH @ gain_estimate
     assumed = estimated_transfer.diagonal(dim1=-2, dim2=-1)
     estimated_leakage = estimated_transfer.abs().square()
@@ -143,8 +141,57 @@ def data_sinr(weights, local, external, gain_estimate=None, modulation_order=2, 
     measured_outside = (outside if covariance_estimate is None else
                         (weights.conj() * (covariance_estimate @ weights)).sum(-2).real.clamp_min(0.))
     metric_variance = measured_outside + estimated_leakage.sum(-1)
+    return own, assumed, interference, metric_variance
+
+
+def data_sinr(weights, local, external, gain_estimate=None, modulation_order=2, *, covariance_estimate=None):
+    """Score the physical samples with the gain and disturbance assumed by the demapper."""
+    own, assumed, interference, metric_variance = _data_sinr_terms(
+        weights, local, external, gain_estimate, covariance_estimate=covariance_estimate)
+    if assumed is None:
+        std = torch.where(interference > 0, interference, 1.).sqrt()
+        return (own.abs() / std).square()
     from .r19_soft_qam import soft_decision_sinr
     return soft_decision_sinr(own, assumed, interference, modulation_order, metric_variance=metric_variance)
+
+
+def _batched_data_sinr(strata_inputs, modulation_order):
+    """Batch multiple strata into a single soft_decision_sinr call with 0-ULP matmul parity."""
+    owns, assumeds, interferences, mvars = [], [], [], []
+    for w, loc, ext, gain_est, cov_est in strata_inputs:
+        own, assumed, interf, mvar = _data_sinr_terms(w, loc, ext, gain_est, covariance_estimate=cov_est)
+        owns.append(own)
+        assumeds.append(assumed)
+        interferences.append(interf)
+        mvars.append(mvar)
+    from .r19_soft_qam import soft_decision_sinr
+    return soft_decision_sinr(
+        torch.stack(owns, dim=0),
+        torch.stack(assumeds, dim=0),
+        torch.stack(interferences, dim=0),
+        modulation_order,
+        metric_variance=torch.stack(mvars, dim=0),
+    )
+
+
+def _validate_port_mapping(mapping, expected_shape, limit, device, message):
+    if torch.is_tensor(mapping):
+        if mapping.shape != expected_shape:
+            raise ValueError(message)
+        if mapping.device.type == "cpu":
+            if ((mapping < 0) | (mapping >= limit)).any():
+                raise ValueError(message)
+            return mapping.to(device=device, dtype=torch.long)
+        out = mapping.to(device=device, dtype=torch.long)
+        if ((out < 0) | (out >= limit)).any():
+            raise ValueError(message)
+        return out
+    arr = np.asarray(mapping, dtype=np.int64)
+    if arr.shape != expected_shape or ((arr < 0) | (arr >= limit)).any():
+        raise ValueError(message)
+    if not arr.flags.writeable:
+        arr = arr.copy()
+    return torch.as_tensor(arr, dtype=torch.long, device=device)
 
 
 @torch.inference_mode()
@@ -185,9 +232,10 @@ def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
     if port_mapping is None:
         own = own[..., :4, :]
     else:
-        port_mapping = torch.as_tensor(port_mapping, dtype=torch.long, device=device)
-        if port_mapping.shape != (len(cells), 4) or ((port_mapping < 0) | (port_mapping >= own.size(-2))).any():
-            raise ValueError("Provide one valid DMRS port for each local layer slot")
+        port_mapping = _validate_port_mapping(
+            port_mapping, (len(cells), 4), own.size(-2), device,
+            "Provide one valid DMRS port for each local layer slot",
+        )
         index = port_mapping[:, None, None, :, None].expand(-1, 2, own.size(2), -1, re_count)
         own = own.gather(-2, index)
     nullspace = complements[bands, :, :, cells].to(dtype)
@@ -195,12 +243,18 @@ def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
         if external_port_mapping is None:
             tx_pilots = grids[bands, ..., :4, :].to(dtype).flatten(-3, -2)
         else:
-            ext_ports = torch.as_tensor(external_port_mapping, dtype=torch.long, device=device)
-            if ext_ports.ndim == 2 and ext_ports.shape == (num_cells, 4):
-                ext_ports = ext_ports.unsqueeze(0).expand(len(cells), -1, -1)
-            if (ext_ports.shape != (len(cells), num_cells, 4)
-                    or ((ext_ports < 0) | (ext_ports >= grids.size(-2))).any()):
-                raise ValueError("Provide four valid DMRS ports for each external cell")
+            if torch.is_tensor(external_port_mapping):
+                ext_src = (external_port_mapping.unsqueeze(0).expand(len(cells), -1, -1)
+                           if external_port_mapping.ndim == 2 and external_port_mapping.shape == (num_cells, 4)
+                           else external_port_mapping)
+            else:
+                ext_arr = np.asarray(external_port_mapping, dtype=np.int64)
+                ext_src = (np.broadcast_to(ext_arr, (len(cells), num_cells, 4))
+                           if ext_arr.ndim == 2 and ext_arr.shape == (num_cells, 4) else ext_arr)
+            ext_ports = _validate_port_mapping(
+                ext_src, (len(cells), num_cells, 4), grids.size(-2), device,
+                "Provide four valid DMRS ports for each external cell",
+            )
             ext_index = ext_ports[:, None, None, :, :, None].expand(-1, 2, grids.size(2), -1, -1, re_count)
             tx_pilots = grids[bands].gather(-2, ext_index).to(dtype).flatten(-3, -2)
         if (pilot_local is None) != (pilot_external is None):
@@ -231,54 +285,67 @@ def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
     # Draw once by absolute DFT port so permuting or changing the selected
     # beams preserves common thermal samples on all overlapping directions.
     port_count = d if physical_ports is None else 256
-    shape = (len(widths),num_cells,2,3,port_count,12)
-    noise = torch.randn(shape, device=device, dtype=dtype, generator=generator)
+    shape = (len(widths), num_cells, 2, 3, port_count, 12)
+    ports = None if physical_ports is None else torch.as_tensor(physical_ports, device=device, dtype=torch.long)
+
+    def _draw_symbol_noise():
+        raw = torch.randn(shape, device=device, dtype=dtype, generator=generator)
+        if ports is None:
+            return raw[bands, cells]
+        return raw[bands[:, None], cells[:, None], :, :, ports].permute(0, 2, 3, 1, 4)
+
+    noise = _draw_symbol_noise()
     if dmrs_symbols == 2:
         # Preserve the first-symbol noise on matched single/double grants.
-        noise = torch.cat((noise, torch.randn(shape, device=device, dtype=dtype, generator=generator)), dim=-1)
-    if physical_ports is None:
-        noise = noise[bands,cells]
-    else:
-        ports = torch.as_tensor(physical_ports,device=device,dtype=torch.long)
-        noise = noise[bands[:,None],cells[:,None],:,:,ports].permute(0,2,3,1,4)
+        noise = torch.cat((noise, _draw_symbol_noise()), dim=-1)
     options = {} if port_mapping is None else dict(port_mapping=port_mapping)
-    estimated, cov, shrinkage, raw_cov = estimate_from_pilots(y+noise, own, nullspace, active,
+    estimated, cov, shrinkage, raw_cov = estimate_from_pilots(y + noise, own, nullspace, active,
                                                                return_sample=True, **options)
     selected = local if dmrs_csi == "ice" else estimated
     weights = joint_weights(selected, cov)
-    primary = data_sinr(weights, local, external, estimated if dmrs_csi=="rce" else None,
-                        modulation_order, covariance_estimate=cov) * active
-    sinr = primary
     secondary = (secondary_data,) if isinstance(secondary_data, tuple) else (secondary_data or ())
-    if secondary:
-        sinr = primary.clone()
-        q = torch.broadcast_to(torch.as_tensor(modulation_order, device=device), primary.shape)
-    for groups, local2, external2, ports2 in secondary:
-        # RCE retains the very same filter learned from DMRS. ICE has
-        # instantaneous local CSI on this RE, and the same measured Ruu.
-        if dmrs_csi == "rce":
-            w2, gain2 = weights[groups], estimated[groups]
+    extra_samples = list(additional_data) if additional_data is not None else None
+    gain = estimated if dmrs_csi == "rce" else None
+    if extra_samples is not None:
+        strata_inputs = [(weights, local, external, gain, cov)]
+        for local_next, external_next in extra_samples:
+            next_weights = weights if dmrs_csi == "rce" else joint_weights(local_next, cov)
+            strata_inputs.append((next_weights, local_next, external_next, gain, cov))
+        batched = _batched_data_sinr(strata_inputs, modulation_order) * active
+        primary = batched[0]
+        sinr = primary
+        if secondary:
+            sinr = primary.clone()
+            q = torch.broadcast_to(torch.as_tensor(modulation_order, device=device), primary.shape)
+            for groups, local2, external2, ports2 in secondary:
+                if dmrs_csi == "rce":
+                    w2, gain2 = weights[groups], estimated[groups]
+                else:
+                    w2, gain2 = joint_weights(local2, cov[groups]), None
+                alternate = data_sinr(w2, local2, external2, gain2, q[groups], covariance_estimate=cov[groups])
+                sinr[groups] = torch.where(ports2, alternate, sinr[groups])
+            result = torch.stack((sinr, *batched[1:].unbind(0)), dim=-1)
         else:
-            w2, gain2 = joint_weights(local2, cov[groups]), None
-        alternate = data_sinr(w2, local2, external2, gain2, q[groups], covariance_estimate=cov[groups])
-        sinr[groups] = torch.where(ports2, alternate, sinr[groups])
+            result = batched.movedim(0, -1)
+    else:
+        primary = data_sinr(weights, local, external, gain,
+                            modulation_order, covariance_estimate=cov) * active
+        sinr = primary
+        if secondary:
+            sinr = primary.clone()
+            q = torch.broadcast_to(torch.as_tensor(modulation_order, device=device), primary.shape)
+        for groups, local2, external2, ports2 in secondary:
+            # RCE retains the very same filter learned from DMRS. ICE has
+            # instantaneous local CSI on this RE, and the same measured Ruu.
+            if dmrs_csi == "rce":
+                w2, gain2 = weights[groups], estimated[groups]
+            else:
+                w2, gain2 = joint_weights(local2, cov[groups]), None
+            alternate = data_sinr(w2, local2, external2, gain2, q[groups], covariance_estimate=cov[groups])
+            sinr[groups] = torch.where(ports2, alternate, sinr[groups])
+        result = sinr
     if covariance_observer is not None:
         covariance_observer(raw_cov)
-    result = sinr
-    later_alternate = []
-    if additional_data is not None:
-        gain = estimated if dmrs_csi == "rce" else None
-        samples = [sinr]
-        for local_next, external_next in additional_data:
-            next_weights = weights if dmrs_csi == "rce" else joint_weights(local_next, cov)
-            samples.append(data_sinr(next_weights, local_next, external_next, gain, modulation_order,
-                                     covariance_estimate=cov) * active)
-            if return_diagnostics:
-                alt = estimated if dmrs_csi == "ice" else local_next
-                alt_gain = estimated if dmrs_csi == "ice" else None
-                later_alternate.append(data_sinr(joint_weights(alt, cov), local_next, external_next, alt_gain,
-                                                 modulation_order, covariance_estimate=cov) * active)
-        result = torch.stack(samples, dim=-1)
     if not return_diagnostics:
         return result
     # True covariance is constructed only after the receiver output is fixed.
@@ -289,17 +356,35 @@ def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
         return torch.where(energy > 0, error / energy.clamp_min(torch.finfo(energy.dtype).tiny), 0.)
     # Compare channel estimates at the exact same grant, CSI age, pilot
     # noise, measured covariance, transmit power, ranks and data channels.
-    alt = estimated if dmrs_csi == "ice" else local
-    alt_sinr = data_sinr(joint_weights(alt,cov), local, external, alt if dmrs_csi=="ice" else None,
-                         modulation_order, covariance_estimate=cov) * active
-    for groups, local2, external2, ports2 in secondary:
-        alternate_estimate = estimated[groups] if dmrs_csi == "ice" else local2
-        alternate_gain = alternate_estimate if dmrs_csi == "ice" else None
-        control = data_sinr(joint_weights(alternate_estimate, cov[groups]), local2, external2,
-                            alternate_gain, q[groups], covariance_estimate=cov[groups])
-        alt_sinr[groups] = torch.where(ports2, control, alt_sinr[groups])
-    if additional_data is not None:
-        alt_sinr = torch.stack([alt_sinr, *later_alternate], dim=-1)
+    alt_gain = estimated if dmrs_csi == "ice" else None
+    if extra_samples is not None:
+        alt_w0 = joint_weights(estimated if dmrs_csi == "ice" else local, cov)
+        alt_inputs = [(alt_w0, local, external, alt_gain, cov)]
+        for local_next, external_next in extra_samples:
+            alt_w = alt_w0 if dmrs_csi == "ice" else joint_weights(local_next, cov)
+            alt_inputs.append((alt_w, local_next, external_next, alt_gain, cov))
+        alt_batched = _batched_data_sinr(alt_inputs, modulation_order) * active
+        if secondary:
+            alt_sinr0 = alt_batched[0].clone()
+            for groups, local2, external2, ports2 in secondary:
+                alternate_estimate = estimated[groups] if dmrs_csi == "ice" else local2
+                alternate_gain = alternate_estimate if dmrs_csi == "ice" else None
+                control = data_sinr(joint_weights(alternate_estimate, cov[groups]), local2, external2,
+                                    alternate_gain, q[groups], covariance_estimate=cov[groups])
+                alt_sinr0[groups] = torch.where(ports2, control, alt_sinr0[groups])
+            alt_sinr = torch.stack((alt_sinr0, *alt_batched[1:].unbind(0)), dim=-1)
+        else:
+            alt_sinr = alt_batched.movedim(0, -1)
+    else:
+        alt = estimated if dmrs_csi == "ice" else local
+        alt_sinr = data_sinr(joint_weights(alt, cov), local, external, alt_gain,
+                             modulation_order, covariance_estimate=cov) * active
+        for groups, local2, external2, ports2 in secondary:
+            alternate_estimate = estimated[groups] if dmrs_csi == "ice" else local2
+            alternate_gain = alternate_estimate if dmrs_csi == "ice" else None
+            control = data_sinr(joint_weights(alternate_estimate, cov[groups]), local2, external2,
+                                alternate_gain, q[groups], covariance_estimate=cov[groups])
+            alt_sinr[groups] = torch.where(ports2, control, alt_sinr[groups])
     ice, rce = (result, alt_sinr) if dmrs_csi == "ice" else (alt_sinr, result)
     return result, dict(covariance_nmse=nmse(cov, ref), shrinkage=shrinkage,
                       ls_nmse=nmse(estimated, local),

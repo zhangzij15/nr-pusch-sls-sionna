@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/Sionna-2.2-0D9488?style=flat-square" alt="Sionna 2.2" />
   <img src="https://img.shields.io/badge/3GPP%20Rel--19-6.7%20GHz%20UMa-1D4ED8?style=flat-square" alt="3GPP Rel-19 6.7 GHz UMa" />
   <img src="https://img.shields.io/badge/Array-256R%20%C3%97%204T%20MU--IRC-0284C7?style=flat-square" alt="256R x 4T MU-IRC" />
-  <img src="https://img.shields.io/badge/Tests-203%20Passing-059669?style=flat-square" alt="203 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-223%20Passing-059669?style=flat-square" alt="223 Tests Passing" />
   <img src="https://img.shields.io/badge/Compute-CUDA%20%26%20CPU-475569?style=flat-square" alt="CUDA and CPU" />
 </p>
 
@@ -60,8 +60,8 @@
       256D 公共 DFT 坐标因果 <code>R_uu</code> 历史（80 ms 半衰期）、<i>J</i><sub>0</sub><sup>2</sup> 多普勒老化接收机匹配 MU 预测、1–2 UE / 1–4 UE FD-OCC PF 调度与 6 上下文独立 OLLA；运行期零反馈抽检 256R/16D 参考阶梯与 Weyl/Fan 优超 log-det 上界。
     </td>
     <td width="50%" valign="top">
-      <strong>友好 CLI / API + 共享信道并行续跑</strong><br />
-      内置 5 套即用预设（含 <code>high_fidelity</code>）、<code>--workers 2..4</code> 共享只读信道多模式并发（实测 <strong>1.38×</strong> 提速且逐比特一致）、三重 SHA-256 校验 <code>--resume</code>，自动输出出版级 CDF 图、CSV、JSON 与 Markdown 报告。
+      <strong>友好 CLI / API + 多进程/共享信道并行续跑</strong><br />
+      内置 5 套即用预设（含 <code>high_fidelity</code>）、<code>--workers 2..4</code> 与 <code>--parallel-backend {auto,process,thread}</code>（CUDA <code>spawn</code> 多进程混合分片 / CPU 共享只读信道多线程，0-ULP 逐比特一致）、三重 SHA-256 校验 <code>--resume</code>，自动输出出版级 CDF 图、CSV、JSON 与 Markdown 报告。
     </td>
   </tr>
 </table>
@@ -202,7 +202,7 @@ python run_pusch_sls.py --preset high_fidelity --csi-sweep --workers 2 --device 
 | [`sls/r19_*.py`](sls/) | 6.7 GHz UMa 精确多径信道、物理 SRS/DM-RS、3GPP 4T 码本、16D MU-IRC、失配软判决 QAM、1–4 UE 调度与反事实审计 |
 | [`sls/data/`](sls/data/) | 5 份链路级 AWGN 校准只读表（`156 RE` 3 份 + `144 RE` 2 份，严格隔离防混用） |
 | [`docs/`](docs/) | 架构设计、物理与数学模型说明书、CLI/API 参考手册及可视化资产（`docs/assets/`） |
-| [`tests/`](tests/) | 33 个单元测试与回归测试模块（含与原生基准及并发模式的逐比特等价性校验） |
+| [`tests/`](tests/) | 35 个单元测试与回归测试模块（含 Phase 1 0-ULP 校验、原生基准及多进程/多线程并发逐比特等价性校验） |
 
 <details>
 <summary>展开查看完整模块目录（33 个 <code>sls/*.py</code> 源码模块 + 5 份校准数据）</summary>
@@ -250,9 +250,9 @@ nr-pusch-sls-sionna/
 ├── docs/
 │   ├── architecture.md          # 系统分层架构、TDD 因果时序、共享信道并发与模块索引
 │   ├── physical_models.md       # 完整物理层、码本、色散 Ruu 与调度数学模型说明书
-│   ├── api_and_cli.md           # CLI 全部 47 参数、5 套预设、Python API 与输出格式手册
+│   ├── api_and_cli.md           # CLI 全部 48 参数、5 套预设、Python API 与输出格式手册
 │   └── assets/                  # hero_banner.svg · architecture_overview.svg · ue_thp_cdf.png · benchmark_dashboard.png · hifi_vs_baseline.png
-└── tests/                       # 33 个测试模块（203 passed）
+└── tests/                       # 35 个测试模块（223 passed）
 ```
 
 </details>
@@ -273,12 +273,12 @@ nr-pusch-sls-sionna/
     </td>
     <td width="33%" valign="top">
       <strong><a href="docs/api_and_cli.md">CLI &amp; Python API 手册</a></strong><br />
-      任务速查表、5 套内置预设、全部 47 项命令行参数、<code>SimulationConfig</code> 约束与输出 JSON/CSV 规范。
+      任务速查表、5 套内置预设、全部 48 项命令行参数、<code>SimulationConfig</code> 约束与输出 JSON/CSV 规范。
     </td>
   </tr>
 </table>
 
-运行完整测试套件（共 203 项用例，覆盖物理不变量、3GPP 码本、双符号 DM-RS、色散 `R_uu`、API/CLI、并发与逐比特等价性）：
+运行完整测试套件（共 223 项用例，覆盖物理不变量、3GPP 码本、双符号 DM-RS、色散 `R_uu`、Phase 1 0-ULP 优化、API/CLI、多进程/多线程并发与逐比特等价性）：
 
 ```bash
 pytest
