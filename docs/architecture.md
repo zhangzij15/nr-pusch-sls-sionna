@@ -1,16 +1,18 @@
-[← 返回首页](../README.md) · **系统架构** · [物理模型](physical_models.md) · [性能优化](performance_guide.md) · [CLI & API](api_and_cli.md)
+[← 返回首页](../README.md) · **系统架构** · [物理模型](physical_models.md) · [CLI & API](api_and_cli.md)
 
 # 系统架构与模块设计（5 分钟看懂全局）
 
-这份文档帮你快速弄明白 `nr-pusch-sls-sionna` 内部是怎么运转的、每半毫秒到底发生了什么、CPU 和显卡（GPU）现在是怎么分工的，以及每个代码文件分别负责哪一块。
+这份文档帮你快速弄明白 `nr-pusch-sls-sionna` 内部是怎么运转的、每半毫秒到底发生了什么、数据如何在各层模块之间流转、每个代码文件分别负责哪一块，以及如果你想定制或扩展仿真功能该从哪里下手。
 
-**目录**：[1. 一句话看懂整个系统](#1-一句话看懂整个系统) · [2. 一个上行时隙里到底发生了什么？（4 步大白话流程）](#2-一个上行时隙里到底发生了什么4-步大白话流程) · [3. 系统数据流与 CPU / GPU 分工](#3-系统数据流与-cpu--gpu-分工) · [4. 为什么 8 GB 显卡现在能稳稳双进程并行？](#4-为什么-8-gb-显卡现在能稳稳双进程并行) · [5. 严防“偷看答案”的三大因果铁律](#5-严防偷看答案的三大因果铁律) · [6. 代码模块地图（文件 → 白话职责）](#6-代码模块地图文件--白话职责) · [7. 公平复现与断点续跑机制](#7-公平复现与断点续跑机制)
+**目录**：[1. 一句话看懂整个系统](#1-一句话看懂整个系统) · [2. 一个上行时隙里到底发生了什么？（4 步大白话流程）](#2-一个上行时隙里到底发生了什么4-步大白话流程) · [3. 系统数据流与五层模块架构](#3-系统数据流与五层模块架构) · [4. 严防“偷看答案”的三大因果铁律](#4-严防偷看答案的三大因果铁律) · [5. 代码模块地图（文件 → 白话职责）](#5-代码模块地图文件--白话职责) · [6. 常见定制与二次开发指南](#6-常见定制与二次开发指南) · [7. 公平复现与断点续跑机制](#7-公平复现与断点续跑机制)
 
 ---
 
 ## 1. 一句话看懂整个系统
 
-`nr-pusch-sls-sionna` 是一个 **5G 手机上传数据（上行 PUSCH）的“虚拟城市网络”仿真器**：它在电脑里搭建出 7 座基站、21 个扇区（每扇区 256 根接收天线、覆盖 100 MHz 带宽）和最多 210 部 4 天线手机，按每半毫秒（1 个时隙）真实模拟信号在楼宇间的多径反射、手机探路、基站排班、256 根天线联合收信与出错重传，核心目标是公平测出**“假设基站完美知道信道（理想估计 ICE）”与“只能靠真实导频去猜信道（真实估计 RCE）”之间到底差多少吞吐量**。
+`nr-pusch-sls-sionna` 是一个 **5G 手机上传数据（上行 PUSCH）的“虚拟城市网络”仿真器**：它在电脑里搭建出 7 座基站、21 个扇区（每扇区 256 根接收天线、覆盖 100 MHz 带宽）和最多 210 部 4 天线手机，按每半毫秒（1 个时隙）真实模拟信号在楼宇间的多径反射、手机探路、基站排班、256 根天线联合收信与出错重传。
+
+它的核心目标是公平测出**“假设基站完美知道信道（理想估计 ICE）”与“只能靠真实导频去猜信道（真实估计 RCE）”之间到底差多少吞吐量**，同时支持从经典理论基线（宽带 SVD + 单符号 DM-RS）一键切换到贴近商用 5G 终端的高保真模式（3GPP 4T 码本 + 双符号 DM-RS + 抗色散干扰估计）。底层张量计算既支持在 NVIDIA CUDA GPU 上运行，也完整兼容纯 CPU 环境。
 
 ---
 
@@ -34,56 +36,56 @@
 
 ---
 
-## 3. 系统数据流与 CPU / GPU 分工
+## 3. 系统数据流与五层模块架构
 
-经过 Phase 1 与 Phase 2 性能优化后，系统把**“适合大批量并行算术的活”交给 GPU**，把**“分支多、逻辑细、需要高精度双精度矩阵求解的活”交给 CPU**，两头各司其职、几乎不互相干等：
+对每一个随机种子，仿真器先搭建一次三维城市网络和多径射线信道，随后在 `DDDSU` 帧日历驱动下逐时隙推进“探路 → 排班 → 收信拆包 → 记账与重传”闭环：
 
 ```mermaid
 flowchart TD
-    subgraph INIT["初始化（每个随机种子只算一次）"]
-        DROP["搭建 21 扇区 210 手机场景与多径射线（Sionna）"]
-        RAM["冷信道大表常驻系统锁页内存（RAM，按需切片传显卡）"]
-        DROP --> RAM
+    subgraph INIT["初始化（每个随机种子只建一次）"]
+        DROP["搭建 7 站 21 扇区与多径射线信道（Sionna TR 38.901）"]
+        ASSOC["完成最强参考功率小区关联、定时提前与开环功控初始化"]
+        DROP --> ASSOC
     end
 
     subgraph S1["第 1 步：探路（特殊时隙 S）"]
-        SRS_GPU["GPU：5 跳 SRS 导频观测合成与 128 维波束估计"]
-        SRS_Q["CPU：延迟发布队列（至少间隔 6 时隙才可见）"]
-        SRS_GPU --> SRS_Q
+        SRS_RX["5 跳 Comb-2 4 端口 SRS 导频观测与 128 维波束去噪估计"]
+        SRS_Q["延迟发布队列（至少间隔 6 时隙后调度器才可见）"]
+        SRS_RX --> SRS_Q
     end
 
     subgraph S2["第 2 步：排班（上行时隙 U · 调度前）"]
-        COV_CPU["CPU：冻结历史干扰账本与双精度 16x16 矩阵白化"]
-        PRED_CPU["CPU：结合多普勒老化预测单用户与多用户 SINR"]
-        SCH_CPU["CPU：比例公平排班（1-4 UE 共享）+ OLLA 选 MCS + 预留重传"]
-        COV_CPU --> PRED_CPU
-        SRS_Q --> PRED_CPU
-        PRED_CPU --> SCH_CPU
+        COV_SNAP["冻结 256 维历史干扰账本并提取候选 16x16 干扰协方差"]
+        PRED["结合多普勒老化预测单用户（1-4 层）与多用户共享 SINR"]
+        SCH["比例公平排班（1-4 UE 共享）+ 6 上下文 OLLA 选 MCS + 预留重传"]
+        COV_SNAP --> PRED
+        SRS_Q --> PRED
+        PRED --> SCH
     end
 
     subgraph S3["第 3 步：收信拆包（上行时隙 U · 物理接收）"]
-        PHY_GPU["GPU：精确逐路径射线合成与 16 维波束域投影"]
-        IRC_GPU["GPU：局部 3-PRB DMRS 信道估计 + Ruu 估计 + 联合 MMSE-IRC"]
-        SOFT_GPU["GPU：失配软判决 QAM 映射 → EESM 有效 SINR → 误块率 BLER"]
-        SCH_CPU --> PHY_GPU
-        RAM -. "按需 DMA 切片" .-> PHY_GPU
-        PHY_GPU --> IRC_GPU --> SOFT_GPU
+        PHY["精确逐路径射线合成与 16 维波束域投影"]
+        IRC["局部 3-PRB DMRS 信道估计 + 分层 Ruu 估计 + 联合 MMSE-IRC"]
+        SOFT["失配软判决 QAM 映射 → 3 分层 EESM 有效 SINR → 误块率 BLER"]
+        SCH --> PHY
+        ASSOC -. "提供物理信道与功控" .-> PHY
+        PHY --> IRC --> SOFT
     end
 
     subgraph S4["第 4 步：记账与重传（上行时隙 U · 解码后）"]
-        HARQ_CPU["CPU：判定成功计入吞吐量 / 失败进 HARQ 重传队列"]
-        OLLA_CPU["CPU：延迟 2 个上行时隙回报 ACK/NACK 更新 OLLA"]
-        UPD_CPU["CPU：将本时隙实测干扰写回历史干扰账本"]
+        HARQ["判定成功计入吞吐量 / 失败进 4 进程 Chase HARQ 重传队列"]
+        OLLA["延迟 2 个上行时隙回报 ACK/NACK 更新 OLLA 余量"]
+        UPD["将本时隙实测干扰写回历史干扰账本"]
         AUDIT["只读体检：每 160 时隙做反事实物理边界校验（绝不回流）"]
-        SOFT_GPU --> HARQ_CPU
-        HARQ_CPU --> OLLA_CPU
-        OLLA_CPU -. "影响未来排班" .-> SCH_CPU
-        IRC_GPU -. "仅解码后写入" .-> UPD_CPU
-        UPD_CPU -. "供未来时隙参考" .-> COV_CPU
-        IRC_GPU -. "零反馈抽检" .-> AUDIT
+        SOFT --> HARQ
+        HARQ --> OLLA
+        OLLA -. "影响未来排班" .-> SCH
+        IRC -. "仅解码后写入" .-> UPD
+        UPD -. "供未来时隙参考" .-> COV_SNAP
+        IRC -. "零反馈抽检" .-> AUDIT
     end
 
-    RAM -. "按需 DMA 切片" .-> SRS_GPU
+    ASSOC -. "提供物理信道与功控" .-> SRS_RX
 ```
 
 <p align="center">
@@ -129,19 +131,7 @@ sequenceDiagram
 
 ---
 
-## 4. 为什么 8 GB 显卡现在能稳稳双进程并行？
-
-以前跑 210 部手机的满配仿真，单进程就要吃掉 **4.7 GB** 显存，8 GB 笔记本显卡别说双进程并行，连单进程都很容易顶满显存掉速。经过两轮工程优化后，现在单进程显存降到了约 **1.1 GB**，而且单进程速度提升了约 **6.4 倍**，8 GB 显卡可以稳稳开 `--parallel-backend process --workers 2` 双进程并行。核心靠这三招：
-
-1. **大体积“冷数据”放进系统内存，显卡只留“热工作区”**：21 扇区 × 210 手机的全射线空间导向表（`_steer_cpu`）与直射路径表（`_direct_cpu`）体积极大，但每个时隙只用到其中一小部分。`R19ExactChannel` 通过 `_PinnedOffloadProxy` 把这些冷表常驻在系统锁页内存（pinned RAM）里，每时隙按需把切片异步传给显卡，单个进程显存直接省下 75%（降到 ~1.1 GB）。
-2. **CPU 和 GPU 分工明确，同步等待锐减 97%**：消费级游戏卡双精度算得慢，而多核桌面 CPU 的双精度很快。系统把 16×16 双精度协方差分解/白化、多用户预测缓存和排班逻辑搬回 CPU 并行执行，让 GPU 专心跑单精度大矩阵；每个上行时隙的 CPU-GPU 同步次数从 1,171 次降到 38 次，显存带宽与计算单元都不再空转。
-3. **跨模式复用 SRS 探路结果 + 初始化错峰排队**：在跑 4 模式对比时，只改 DMRS 设定（如 `ICE/ICE` 与 `ICE/RCE`）的两种模式探路过程一模一样，`sls/api.py` 会通过 `srs_report_cache` 测一次用两次；开启多进程并行时，进程池还会用初始化锁（`_WORKER_INIT_LOCK`）让两个进程错峰搭建 Sionna 信道，彻底避开初始化瞬间的显存尖峰。
-
-> 想了解这轮提速的完整原理、优化前后实测对比表以及不同显卡的推荐参数，请直接阅读 [性能优化通俗解读与提速指南](performance_guide.md)。
-
----
-
-## 5. 严防“偷看答案”的三大因果铁律
+## 4. 严防“偷看答案”的三大因果铁律
 
 系统级仿真最怕不小心用到“未来信息”或“上帝视角真实信道”，导致分数虚高。本平台在代码架构层面写死了三条不可违背的红线：
 
@@ -153,34 +143,34 @@ sequenceDiagram
 
 ---
 
-## 6. 代码模块地图（文件 → 白话职责）
+## 5. 代码模块地图（文件 → 白话职责）
 
 整个仓库的 `sls/` 核心代码共 **33 个 Python 文件**、1 个根目录启动脚本和 5 份误块率校准数据表。按职责分成 5 组，每一行用一句大白话讲清它是干什么的：
 
-### 6.1 入口、并发调度与自动出报告（6 个文件）
+### 5.1 入口、并发编排与自动出报告（6 个文件）
 
 | 文件 | 一句话白话职责 |
 | :--- | :--- |
 | [`run_pusch_sls.py`](../run_pusch_sls.py) | 根目录命令行启动脚本，把终端命令转交给统一 CLI 入口。 |
 | [`sls/__main__.py`](../sls/__main__.py) | 让你可以直接用 `python -m sls ...` 启动命令行仿真。 |
 | [`sls/__init__.py`](../sls/__init__.py) | 顶层包的“总门面”，把常用的配置类、运行函数、报告和码本工具统一导出。 |
-| [`sls/api.py`](../sls/api.py) | 管配置检查（`SimulationConfig`）、5 套内置预设、CLI 参数解析、多进程/多线程并发执行以及 SRS 探路缓存复用。 |
+| [`sls/api.py`](../sls/api.py) | 管配置检查（`SimulationConfig`）、5 套内置预设、CLI 参数解析、多任务并发执行以及同 SRS 工况的探路结果复用。 |
 | [`sls/engine.py`](../sls/engine.py) | 主仿真发动机：串联每个随机种子的信道生成、逐时隙推进、代码版本哈希计算和断点续跑校验。 |
 | [`sls/reporting.py`](../sls/reporting.py) | 跑完后自动算吞吐量分位数、做 4 模式配对置信区间检验、保存 CSV/JSON 并画出 CDF 曲线图。 |
 
-### 6.2 物理信道、无线网络与 3GPP 标准导频/码本（7 个文件）
+### 5.2 物理信道、无线网络与 3GPP 标准导频/码本（7 个文件）
 
 | 文件 | 一句话白话职责 |
 | :--- | :--- |
 | [`sls/config.py`](../sls/config.py) | 存放基站数量、带宽、功控、子带划分等全网基础物理常量与配置结构体。 |
 | [`sls/r19_channel.py`](../sls/r19_channel.py) | 用 Sionna 搭出 6.7 GHz 城市宏蜂窝 7 站 21 扇区 256 天线网络，算好接入关系、定时差和 4 组近似信道。 |
-| [`sls/r19_exact.py`](../sls/r19_exact.py) | 精确逐路径信道引擎：把庞大的射线表存在系统锁页内存省显存，并在显卡上按需合成波束域 DMRS 与 SRS 信号。 |
+| [`sls/r19_exact.py`](../sls/r19_exact.py) | 精确逐路径信道引擎：按可分离射线结构存储多径参数，按需合成逐 RE 波束域 DMRS 与全跳 SRS 信号。 |
 | [`sls/r19_dmrs.py`](../sls/r19_dmrs.py) | 按 3GPP TS 38.211 标准生成单/双符号解调参考信号（DMRS）导频序列、+3 dB 功率提升与时域分层网格。 |
 | [`sls/r19_srs_pilots.py`](../sls/r19_srs_pilots.py) | 按 3GPP TS 38.211 标准排布 Comb-2 4 端口 5 跳探路信号（SRS），并提供时延插值滤波器与重叠噪声建模。 |
 | [`sls/r19_ul_codebook.py`](../sls/r19_ul_codebook.py) | 完整实现 3GPP TS 38.211 4 端口 62 档上行码本（TPMI），以及真实手机的单功放功率限制（`mode1`）。 |
 | [`sls/r19_enhanced_mu_policy.py`](../sls/r19_enhanced_mu_policy.py) | 面向 Rel-18/19 增强型 Type-2 DMRS（最多 6 部手机 / 24 端口）的独立控制信令端口分配与校验工具。 |
 
-### 6.3 导频估计、抗干扰接收与链路译码查表（9 个文件 + 5 份校准表）
+### 5.3 导频估计、抗干扰接收与链路译码查表（9 个文件 + 5 份校准表）
 
 | 文件 | 一句话白话职责 |
 | :--- | :--- |
@@ -195,11 +185,11 @@ sequenceDiagram
 | [`sls/pusch_low_lookup.py`](../sls/pusch_low_lookup.py) | 低速率校准网格与特定 13-PRB 授权（MCS 4/14/19）拟合曲线的底层查表助手。 |
 | `sls/data/*.json`（5 份文件） | 离线跑 Sionna 真实 LDPC 译码校准好的 5 张 AWGN 误块率真值表：[`low_mcs_awgn.json`](../sls/data/low_mcs_awgn.json)、[`low_mcs_awgn_144.json`](../sls/data/low_mcs_awgn_144.json)、[`pusch_cb_awgn.json`](../sls/data/pusch_cb_awgn.json)、[`r19_grant_awgn.json`](../sls/data/r19_grant_awgn.json)、[`r19_grant_awgn_144.json`](../sls/data/r19_grant_awgn_144.json)。 |
 
-### 6.4 因果干扰记忆、排班调度、重传与业务流量（9 个文件）
+### 5.4 因果干扰记忆、排班调度、重传与业务流量（9 个文件）
 
 | 文件 | 一句话白话职责 |
 | :--- | :--- |
-| [`sls/r19_causal_covariance.py`](../sls/r19_causal_covariance.py) | 维护全扇区 256 维公共波束下的“历史干扰账本”，并在 CPU 上并行完成高精度 16×16 矩阵分解与白化。 |
+| [`sls/r19_causal_covariance.py`](../sls/r19_causal_covariance.py) | 维护全扇区 256 维公共波束下的“历史干扰账本”，按需查询并双精度求解候选 16×16 预测干扰协方差。 |
 | [`sls/r19_mu_prediction.py`](../sls/r19_mu_prediction.py) | 调度前的“算命先生”：挑出 8 个最佳接收方向，结合多普勒老化（$`J_0^2`$）和估计误差预测各种配对组合的 SINR。 |
 | [`sls/r19_pair_scheduler.py`](../sls/r19_pair_scheduler.py) | 单符号 DMRS 场景的排班调度器：先安排到期重传，再按比例公平贪心选出单发或双手机配对方案。 |
 | [`sls/r19_fd_occ_scheduler.py`](../sls/r19_fd_occ_scheduler.py) | 双符号 DMRS 场景的排班调度器：利用正交导频支持单频段最多 4 部手机同时发（及单手机 3/4 层传输）。 |
@@ -209,7 +199,7 @@ sequenceDiagram
 | [`sls/traffic.py`](../sls/traffic.py) | 模拟手机待发数据缓存：支持一直有数可发的 Full-Buffer，以及一阵一阵上传文件的 3GPP FTP3 突发业务。 |
 | [`sls/tdd_traffic.py`](../sls/tdd_traffic.py) | 管 `DDDSU` 上下行日历和业务到达时钟，确保全网 21 个扇区步调一致。 |
 
-### 6.5 零反馈物理体检与运行期诊断（3 个文件）
+### 5.5 零反馈物理体检与运行期诊断（3 个文件）
 
 | 文件 | 一句话白话职责 |
 | :--- | :--- |
@@ -231,7 +221,7 @@ flowchart TD
 
     subgraph L3["3. 因果状态、预测与 MAC 闭环层"]
         TDD["tdd_traffic.py / traffic.py / config.py (DDDSU / 业务缓存)"]
-        COV["r19_causal_covariance.py (256D 因果干扰账本与 CPU 白化)"]
+        COV["r19_causal_covariance.py (256D 因果干扰账本与白化)"]
         PRED["r19_mu_prediction.py (多用户 SINR 预测与多普勒老化)"]
         SCHED["r19_pair_scheduler.py / r19_fd_occ_scheduler.py / r19_pf_admission.py"]
         OLLA["link_adapt.py / harq.py (6 上下文 OLLA + Chase HARQ)"]
@@ -246,7 +236,7 @@ flowchart TD
     end
 
     subgraph L1["1. 物理信道与标准导频/码本层"]
-        CH["r19_channel.py / r19_exact.py (6.7 GHz UMa 256Rx4T 信道 + RAM 冷表)"]
+        CH["r19_channel.py / r19_exact.py (6.7 GHz UMa 256Rx4T 精确信道)"]
         DMRS["r19_dmrs.py / r19_enhanced_mu_policy.py (TS 38.211/212 DMRS)"]
         SRSP["r19_srs_pilots.py / r19_ul_codebook.py (SRS 导频与 4 端口 TPMI 码本)"]
     end
@@ -285,12 +275,29 @@ flowchart TD
 
 ---
 
+## 6. 常见定制与二次开发指南
+
+如果你想基于本仿真器做自己的算法实验或参数扫描，可以按需求直接定位入口，不必通读全部代码：
+
+| 你想做什么定制？ | 优先查看的文件 / 入口 | 改法与注意事项 |
+| :--- | :--- | :--- |
+| **调网络规模、功控、导频、码本或业务配置** | [`sls/api.py`](../sls/api.py)（`SimulationConfig` / `PRESETS`）· [CLI & API 手册](api_and_cli.md) | 无需改源码，直接通过命令行参数或 `preset_config(...)` 覆盖配置即可。 |
+| **替换或改进调度器、配对与准入策略** | [`sls/r19_pair_scheduler.py`](../sls/r19_pair_scheduler.py) · [`sls/r19_fd_occ_scheduler.py`](../sls/r19_fd_occ_scheduler.py) · [`sls/r19_pf_admission.py`](../sls/r19_pf_admission.py) | 调度器只能读取 `MatchedPrediction` 与冻结后的 `CausalMuCovariance`，严禁直接访问真实信道。 |
+| **修改信道估计、干扰协方差或接收机算法** | [`sls/r19_srs.py`](../sls/r19_srs.py) · [`sls/r19_mu_irc.py`](../sls/r19_mu_irc.py) · [`sls/r19_mu_radio.py`](../sls/r19_mu_radio.py) | 若调整 `R_uu` 或联合均衡形式，建议同步核对 `r19_mu_prediction.py` 的预测一致性，并观察运行期容量上界审计是否仍全通过。 |
+| **接入自定义上行码本或预编码算法** | [`sls/r19_ul_codebook.py`](../sls/r19_ul_codebook.py) · [`sls/r19_receiver.py`](../sls/r19_receiver.py) | 新的预编码矩阵需满足端口功率与半酉（或合法功率缩放）约束，确保通过 `check_mu_oracle` 校验。 |
+| **更换链路级 BLER 校准表或扩展业务模型** | [`sls/r19_link.py`](../sls/r19_link.py) · `sls/data/*.json` · [`sls/traffic.py`](../sls/traffic.py) | 单符号（156 RE/PRB）与双符号（144 RE/PRB）查找表严格分开维护；新增业务源需与 `HarqManager` 保持载荷预留与确认交付的比特守恒。 |
+
+> [!TIP]
+> 改动核心模块后，建议在仓库根目录运行 `pytest` 核验物理不变量与端到端回归测试。由于 `simulation_hash` 会自动对核心源码与校准表计算指纹，改动代码后旧实验目录的 `--resume` 缓存会自动失效重算，无需担心混入旧版本数据。
+
+---
+
 ## 7. 公平复现与断点续跑机制
 
-- **4 种模式严格共用同一批手机位置与信道**：在 `--csi-sweep` 四模式对照（`ICE/ICE`、`ICE/RCE`、`RCE/ICE`、`RCE/RCE`）中，同一个随机种子会生成唯一的 64 位物理撒点指纹 `drop_fingerprint_sha256`（记录每部手机的坐标、归属扇区、路损和速度），确保 4 组数据的对比完全公平。
-- **串行与并行逐比特一致、缓存 100% 互通**：无论你用 `--workers 1` 串行、多线程还是 `--parallel-backend process --workers 2` 双进程并行，生成的每个种子结果都完全一致；中途调整并发数接着跑，之前跑完的种子也能直接复用。
+- **4 种模式严格共用同一批手机位置与信道**：在 `--csi-sweep` 四模式对照（`ICE/ICE`、`ICE/RCE`、`RCE/ICE`、`RCE/RCE`）中，同一个随机种子会生成唯一的 64 位十六进制物理撒点指纹 `drop_fingerprint_sha256`（记录每部手机的坐标、归属扇区、路损和速度），确保 4 组数据的对比完全公平。
+- **串行与并发结果一致、缓存互通**：无论单进程串行还是通过 `--workers` 启用并发运行，生成的每个种子结果都保持一致；中途调整并发数接着跑，之前跑完的种子也能直接复用。
 - **原子落盘 + 双重防脏缓存**：每跑完 1 个种子，程序会先写入临时文件再一次性替换成 `seeds/seed_<N>.json`（绝不留下半截坏文件）。启用 `--resume` 时会自动比对**代码与依赖指纹**（`simulation_sha256`，涵盖核心源码、校准表与 `torch`/`sionna`/`numpy`/`scipy` 版本）和**文件内容指纹**（`payload_sha256`），一旦改过代码、换过参数或文件受损，系统会自动拒用旧缓存并重算该种子。
 
 ---
 
-[← 返回首页](../README.md) · [物理模型 →](physical_models.md) · [性能优化 →](performance_guide.md) · [CLI & API →](api_and_cli.md)
+[← 返回首页](../README.md) · [物理模型 →](physical_models.md) · [CLI & API →](api_and_cli.md)
