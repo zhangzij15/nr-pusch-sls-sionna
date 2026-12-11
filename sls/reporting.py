@@ -8,7 +8,8 @@ from pathlib import Path
 import numpy as np
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
-from matplotlib.ticker import PercentFormatter
+from matplotlib.patches import ConnectionPatch, Rectangle
+from matplotlib.ticker import FixedFormatter, FixedLocator, PercentFormatter
 
 from sls.engine import save_json
 
@@ -476,12 +477,162 @@ def srs_quantile_changes(curves: dict, seeds=None, *, draws: int = 4000, rng_see
     return result
 
 
+def _add_p5_zoom_inset(
+    ax,
+    curve_records: list[tuple[str, str, np.ndarray, np.ndarray, float, str, str, str]],
+    *,
+    xmax: float,
+) -> None:
+    """Add a 0-10% cell-edge zoom inset highlighting the 5% (P5) UE region when clear."""
+    if not curve_records or xmax <= 0.0:
+        return
+    p10_vals = [float(np.quantile(rates, 0.10, method="inverted_cdf")) for _, _, rates, _, _, _, _, _ in curve_records]
+    max_p10 = max(p10_vals, default=0.0)
+    if max_p10 <= 0.0:
+        return
+    zx_max = min(0.42 * xmax, max(1.0, 1.12 * max_p10))
+    zy_max = 0.10
+    if zx_max <= 0.0 or zx_max >= 0.42 * xmax:
+        return
+
+    # Verify the lower-right inset area is clear of curves before adding the zoom box.
+    inset_bounds = (0.50, 0.105, 0.485, 0.445)
+    x_left_data = (-0.007 + 1.007 * inset_bounds[0]) * xmax
+    y_top_data = -0.008 + 1.020 * (inset_bounds[1] + inset_bounds[3])
+    for _, _, rates, _, _, _, _, _ in curve_records:
+        if float(np.mean(rates <= x_left_data)) < y_top_data + 0.03:
+            return
+
+    # Highlight the zoomed region on the main axes.
+    ax.add_patch(
+        Rectangle(
+            (0.0, 0.0),
+            zx_max,
+            zy_max,
+            facecolor="#F1F5F9",
+            edgecolor="none",
+            alpha=0.70,
+            zorder=1,
+        )
+    )
+    ax.add_patch(
+        Rectangle(
+            (0.0, 0.0),
+            zx_max,
+            zy_max,
+            facecolor="none",
+            edgecolor="#475569",
+            lw=0.95,
+            ls="--",
+            zorder=5,
+        )
+    )
+
+    axins = ax.inset_axes(list(inset_bounds))
+    axins.set_facecolor("white")
+    axins.axhline(0.05, color="#334155", ls="--", lw=0.95, alpha=0.75, zorder=2)
+
+    p5_entries = []
+    for srs, dmrs, rates, step_xy, p5_val, color, ls, marker in curve_records:
+        x_step, p_step = step_xy
+        axins.step(
+            np.r_[0.0, x_step, xmax],
+            np.r_[0.0, p_step, 1.0],
+            where="post",
+            color=color,
+            ls=ls,
+            lw=1.75,
+            zorder=4,
+        )
+        axins.plot(
+            [p5_val, p5_val],
+            [0.0, 0.05],
+            color=color,
+            ls=":",
+            lw=0.9,
+            alpha=0.7,
+            zorder=3,
+        )
+        (handle,) = axins.plot(
+            [p5_val],
+            [0.05],
+            color=color,
+            ls=ls,
+            lw=1.5,
+            marker=marker,
+            ms=5.2,
+            markerfacecolor="white",
+            markeredgewidth=1.35,
+            zorder=6,
+        )
+        p5_entries.append((p5_val, handle, f"{srs.upper()}/{dmrs.upper()}: {p5_val:.2f}"))
+
+    axins.text(
+        0.985 * zx_max,
+        0.0525,
+        "5% (P5)",
+        ha="right",
+        va="bottom",
+        fontsize=7.5,
+        fontweight="bold",
+        color="#334155",
+        zorder=7,
+    )
+    axins.set_xlim(-0.02 * zx_max, zx_max)
+    axins.set_ylim(-0.002, zy_max + 0.004)
+    axins.yaxis.set_major_locator(FixedLocator([0.0, 0.025, 0.05, 0.075, 0.10]))
+    axins.yaxis.set_major_formatter(FixedFormatter(["0%", "2.5%", "5%", "7.5%", "10%"]))
+    axins.tick_params(labelsize=7.5, length=3, pad=2, colors="#334155")
+    axins.set_xlabel("Goodput (Mbit/s)", fontsize=7.5, labelpad=2, color="#334155")
+    axins.set_title("Cell-edge zoom (0–10% CDF)", fontsize=8.5, fontweight="bold", color="#1E293B", pad=4)
+    axins.grid(alpha=0.22, lw=0.65)
+    for spine in axins.spines.values():
+        spine.set_edgecolor("#475569")
+        spine.set_linewidth(0.9)
+
+    p5_entries.sort(key=lambda item: item[0], reverse=True)
+    leg = axins.legend(
+        [item[1] for item in p5_entries],
+        [item[2] for item in p5_entries],
+        title="P5 (Mbit/s)",
+        title_fontsize=7.2,
+        fontsize=7.0,
+        loc="upper left",
+        frameon=True,
+        facecolor="white",
+        edgecolor="#CBD5E1",
+        framealpha=0.92,
+        handlelength=1.8,
+        handletextpad=0.5,
+        borderpad=0.35,
+        labelspacing=0.25,
+    )
+    leg.get_title().set_fontweight("bold")
+    leg.get_title().set_color("#1E293B")
+    leg.get_frame().set_linewidth(0.75)
+
+    for (xy_main, xy_ins) in (((zx_max, zy_max), (0.0, 1.0)), ((zx_max, 0.0), (0.0, 0.0))):
+        con = ConnectionPatch(
+            xyA=xy_main,
+            coordsA=ax.transData,
+            xyB=xy_ins,
+            coordsB=axins.transAxes,
+            color="#64748B",
+            lw=0.85,
+            ls="--",
+            alpha=0.65,
+            zorder=2,
+        )
+        ax.add_artist(con)
+
+
 def _write_ecdf_and_plot(out: Path, ordered_items: list[tuple[str, str, np.ndarray]], *, title: str, pilot_srs: bool):
-    fig = Figure(figsize=(8.0, 5.0), layout="constrained")
+    fig = Figure(figsize=(8.2, 5.1), layout="constrained")
     FigureCanvasAgg(fig)
     ax = fig.subplots()
     max_rate = max((float(arr.max()) if arr.size else 0.0 for _, _, arr in ordered_items), default=0.0)
     xmax = max(1.0, 1.02 * max_rate)
+    curve_records = []
     with (out / "ue_thp_ecdf.csv").open("w", newline="", encoding="utf8") as stream:
         writer = csv.writer(stream)
         writer.writerow(("srs_csi", "dmrs_csi", "ue_goodput_mbps", "ues_at_or_below", "ues_total", "cdf"))
@@ -507,6 +658,8 @@ def _write_ecdf_and_plot(out: Path, ordered_items: list[tuple[str, str, np.ndarr
                 markeredgewidth=1.2,
                 label=f"SRS {srs_lbl}  /  DMRS {dmrs.upper()}",
             )
+            p5_val = float(np.quantile(rates, 0.05, method="inverted_cdf")) if rates.size else 0.0
+            curve_records.append((srs, dmrs, rates, (x, p), p5_val, color, ls, marker))
     ax.set(
         xlim=(-0.007 * xmax, xmax),
         ylim=(-0.008, 1.012),
@@ -518,6 +671,7 @@ def _write_ecdf_and_plot(out: Path, ordered_items: list[tuple[str, str, np.ndarr
     ax.yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
     ax.grid(alpha=0.20, lw=0.75)
     ax.spines[["top", "right"]].set_visible(False)
+    _add_p5_zoom_inset(ax, curve_records, xmax=xmax)
     ax.legend(
         loc="upper center",
         bbox_to_anchor=(0.5, -0.13),
@@ -527,7 +681,7 @@ def _write_ecdf_and_plot(out: Path, ordered_items: list[tuple[str, str, np.ndarr
         columnspacing=2.2,
         fontsize=9,
     )
-    fig.savefig(out / "ue_thp_cdf.png", dpi=200)
+    fig.savefig(out / "ue_thp_cdf.png", dpi=220)
 
 
 def verify_saved_ecdf(output_dir: str | Path, curves: dict) -> int:

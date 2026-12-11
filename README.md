@@ -167,8 +167,8 @@ if __name__ == "__main__":
 > **经典基线配置（`outdoor_4mode`）**：10 颗独立随机种子（`42..51`） · 每种子 210 部纯室外手机（80% 步行 `3 km/h` + 20% 车载 `30 km/h`，每条曲线共 2,100 个手机样本） · `4 s` 预热 + `4 s` 测量（`8000 + 8000` 时隙） · 开环功控 `P0 = -96 dBm`、`α = 0.8`、最大发射功率 `17 dBm` · 16 维波束域联合 MMSE-IRC · 物理跳频 SRS（`pilot_ls`） · 单符号 Type-1 DM-RS（`nr_ls`） · MCS 0–28。同一随机种子在 4 种 CSI 组合下严格共享完全相同的物理信道撒点。
 
 <p align="center">
-  <img src="docs/assets/ue_thp_cdf.png" alt="SRS 与 DM-RS 四种组合的 UE 上行有效吞吐率 CDF" width="88%" /><br />
-  <em>图 1：纯室外 210 UE × 10 种子（每曲线 2,100 部手机观测）在四种 SRS / DM-RS 信道估计组合下的上行有效吞吐率经验 CDF。</em>
+  <img src="docs/assets/ue_thp_cdf.png" alt="SRS 与 DM-RS 四种组合的 UE 上行有效吞吐率 CDF（含 5% 边缘放大视图）" width="88%" /><br />
+  <em>图 1：纯室外 210 UE × 10 种子（每曲线 2,100 部手机观测）在四种 SRS / DM-RS 信道估计组合下的上行有效吞吐率经验 CDF，右下角附 0–10% 边缘 UE 放大视图与 P5 数值标注。</em>
 </p>
 
 <p align="center">
