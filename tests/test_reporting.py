@@ -392,6 +392,77 @@ class ReportingTest(unittest.TestCase):
             fb_report = save_csi_report(fb_dir)
             self.assertNotIn("ftp3", fb_report)
 
+    def test_summarize_single_run_surfaces_power_basis_and_target_capped_backward_compat(self):
+        # Legacy records without power_statistics_basis or power_target_capped_attempts omit those keys.
+        legacy = _make_seed_record(42, [1_000_000, 2_000_000, 3_000_000, 4_000_000], with_diagnostics=True)
+        legacy_sum = summarize_single_run([legacy])
+        self.assertNotIn("power_statistics_basis", legacy_sum)
+        self.assertNotIn("power_capped_attempts", legacy_sum)
+        self.assertNotIn("power_target_capped_attempts", legacy_sum)
+        self.assertNotIn("power_target_capped_fraction", legacy_sum)
+
+        # Modern records surface power_statistics_basis, power_capped_*, and power_target_capped_*.
+        r42 = _make_seed_record(42, [1_000_000, 2_000_000, 3_000_000, 4_000_000], with_diagnostics=True)
+        r43 = _make_seed_record(43, [1_000_000, 2_000_000, 3_000_000, 4_000_000], with_diagnostics=True)
+        for row, rad_cap, tgt_cap in ((r42, 1, 3), (r43, 2, 4)):
+            fb = row["cases"]["full_buffer"]
+            fb["power_statistics_basis"] = "radiated_after_precoding"
+            fb["measurement_counts"]["power_capped_attempts"] = rad_cap
+            fb["measurement_counts"]["power_target_capped_attempts"] = tgt_cap
+            row["payload_sha256"] = seed_payload_sha256(row)
+
+        summary = summarize_single_run([r42, r43])
+        # Each seed has 4 initial + 1 retry = 5 all_attempts -> 10 total across 2 seeds.
+        self.assertEqual(summary["power_statistics_basis"], "radiated_after_precoding")
+        self.assertEqual(summary["power_capped_attempts"], 3)
+        self.assertAlmostEqual(summary["power_capped_fraction"], 0.3)
+        self.assertEqual(summary["power_target_capped_attempts"], 7)
+        self.assertAlmostEqual(summary["power_target_capped_fraction"], 0.7)
+        json.dumps(summary, allow_nan=False)
+
+        # Zero-attempt record produces None fractions and finite JSON.
+        zero_row = _make_seed_record(42, [0, 0, 0, 0])
+        zero_fb = zero_row["cases"]["full_buffer"]
+        zero_fb["power_statistics_basis"] = "radiated_after_precoding"
+        zero_fb["measurement_counts"] = {"power_capped_attempts": 0, "power_target_capped_attempts": 0}
+        zero_row["payload_sha256"] = seed_payload_sha256(zero_row)
+        zero_sum = summarize_single_run([zero_row])
+        self.assertEqual(zero_sum["power_statistics_basis"], "radiated_after_precoding")
+        self.assertEqual(zero_sum["power_target_capped_attempts"], 0)
+        self.assertIsNone(zero_sum["power_target_capped_fraction"])
+        json.dumps(zero_sum, allow_nan=False)
+
+        # Conflicting power_statistics_basis across seeds raises ValueError.
+        r43_bad = copy.deepcopy(r43)
+        r43_bad["cases"]["full_buffer"]["power_statistics_basis"] = "open_loop_target"
+        with self.assertRaisesRegex(ValueError, "power_statistics_basis"):
+            summarize_single_run([r42, r43_bad])
+
+    def test_api_codebook_validation_alignment_and_candidate_tpmis_prewarm(self):
+        import torch
+        from sls.api import SimulationConfig, _prewarm_device_caches, preset_config
+        from sls.r19_ul_codebook import _cached_candidate_tpmis, candidate_tpmis
+
+        # Validation aligns with validate_codebook_config (rejects mode1 + fullyAndPartialAndNonCoherent first).
+        with self.assertRaisesRegex(ValueError, "3GPP TS 38.212"):
+            SimulationConfig(
+                device="cpu",
+                precoding="codebook",
+                codebook_subset="fullyAndPartialAndNonCoherent",
+                full_power_mode="mode1",
+            )
+        with self.assertRaisesRegex(ValueError, "3GPP TS 38.212"):
+            SimulationConfig(device="cpu", precoding="svd", full_power_mode="mode1")
+
+        # _prewarm_device_caches warms _cached_candidate_tpmis for all ranks 1..4 when precoding == "codebook".
+        _cached_candidate_tpmis.cache_clear()
+        cfg = preset_config("high_fidelity", device="cpu")
+        _prewarm_device_caches(object(), cfg, 21)
+        for rank in (1, 2, 3, 4):
+            before_hits = _cached_candidate_tpmis.cache_info().hits
+            candidate_tpmis(rank, subset=cfg.codebook_subset, full_power_mode=cfg.full_power_mode, device=torch.device("cpu"))
+            self.assertEqual(_cached_candidate_tpmis.cache_info().hits, before_hits + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

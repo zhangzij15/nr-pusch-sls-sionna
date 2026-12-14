@@ -57,7 +57,7 @@ flowchart TD
     subgraph S2["第 2 步：排班（上行时隙 U · 调度前）"]
         COV_SNAP["冻结 256 维历史干扰账本并提取候选 16x16 干扰协方差"]
         PRED["结合多普勒老化预测单用户（1-4 层）与多用户共享 SINR"]
-        SCH["比例公平排班（1-4 UE 共享）+ 6 上下文 OLLA 选 MCS + 预留重传"]
+        SCH["比例公平排班（1-4 UE 共享）+ 6/7 上下文 OLLA 选 MCS + 预留重传"]
         COV_SNAP --> PRED
         SRS_Q --> PRED
         PRED --> SCH
@@ -116,7 +116,7 @@ sequenceDiagram
     SRS->>PRED: publish() 发布已到期的探路报告
     CLK->>PRED: advance(slot) 按 J0^2 量化表计算信道多普勒老化
     PRED->>SCH: 评估单用户 (Rank 1..4) 与多用户共享 (1..4 UE) 预测 SINR
-    SCH->>SCH: 先预留到期 HARQ 重传，再贪心 PF 排班并结合 6 上下文 OLLA 选 MCS
+    SCH->>SCH: 先预留到期 HARQ 重传，再贪心 PF 排班并结合 6/7 上下文 OLLA 选 MCS
     SCH->>PHY: 下发本时隙排班授权（频段、层数、MCS、DMRS 端口）
     PHY->>PHY: 16 维波束域 + 逐 RE DMRS 合成 + 分层 Ledoit-Wolf Ruu + 联合 MMSE-IRC
     PHY->>PHY: 3 时域分层数据接收 -> 软判决等效 SINR -> EESM -> BLER 与 Chase 合并
@@ -145,7 +145,7 @@ sequenceDiagram
 
 ## 5. 代码模块地图（文件 → 白话职责）
 
-整个仓库的 `sls/` 核心代码共 **33 个 Python 文件**、1 个根目录启动脚本和 5 份误块率校准数据表。按职责分成 5 组，每一行用一句大白话讲清它是干什么的：
+整个仓库的 `sls/` 核心代码共 **33 个 Python 文件**、1 个根目录启动脚本、1 个标定脚本（[`tools/calibrate_r19_edge_bler.py`](../tools/calibrate_r19_edge_bler.py)）和 **4 份**误块率校准数据表。按职责分成 5 组，每一行用一句大白话讲清它是干什么的：
 
 ### 5.1 入口、并发编排与自动出报告（6 个文件）
 
@@ -155,7 +155,7 @@ sequenceDiagram
 | [`sls/__main__.py`](../sls/__main__.py) | 让你可以直接用 `python -m sls ...` 启动命令行仿真。 |
 | [`sls/__init__.py`](../sls/__init__.py) | 顶层包的“总门面”，把常用的配置类、运行函数、报告和码本工具统一导出。 |
 | [`sls/api.py`](../sls/api.py) | 管配置检查（`SimulationConfig`）、5 套内置预设、CLI 参数解析、多任务并发执行以及同 SRS 工况的探路结果复用。 |
-| [`sls/engine.py`](../sls/engine.py) | 主仿真发动机：串联每个随机种子的信道生成、逐时隙推进、代码版本哈希计算和断点续跑校验。 |
+| [`sls/engine.py`](../sls/engine.py) | 主仿真发动机：串联每个随机种子的信道生成、逐时隙推进、6/7 上下文外环速率控制（OLLA，单符号 `solo1..4`/`mu1`/`mu2`，双符号增加 `mu3`）、代码版本哈希计算和断点续跑校验。 |
 | [`sls/reporting.py`](../sls/reporting.py) | 跑完后自动算吞吐量分位数、做 4 模式配对置信区间检验、保存 CSV/JSON 并画出 CDF 曲线图。 |
 
 ### 5.2 物理信道、无线网络与 3GPP 标准导频/码本（7 个文件）
@@ -170,7 +170,7 @@ sequenceDiagram
 | [`sls/r19_ul_codebook.py`](../sls/r19_ul_codebook.py) | 完整实现 3GPP TS 38.211 4 端口 62 档上行码本（TPMI），以及真实手机的单功放功率限制（`mode1`）。 |
 | [`sls/r19_enhanced_mu_policy.py`](../sls/r19_enhanced_mu_policy.py) | 面向 Rel-18/19 增强型 Type-2 DMRS（最多 6 部手机 / 24 端口）的独立控制信令端口分配与校验工具。 |
 
-### 5.3 导频估计、抗干扰接收与链路译码查表（9 个文件 + 5 份校准表）
+### 5.3 导频估计、抗干扰接收与链路译码查表（9 个文件 + 4 份校准表）
 
 | 文件 | 一句话白话职责 |
 | :--- | :--- |
@@ -182,8 +182,8 @@ sequenceDiagram
 | [`sls/r19_link.py`](../sls/r19_link.py) | 链路层抽象（`BandLink`）：算传输块大小（支持 156/144 RE/PRB）、用 EESM 汇总整段带宽信噪比并查出误块率与推荐 MCS。 |
 | [`sls/r19_low_mcs.py`](../sls/r19_low_mcs.py) | 专门加载极低速率档位（MCS 0–2）在 156 和 144 RE/PRB 下的实测校准表，避免弱信号区误块率算偏。 |
 | [`sls/pusch_bler_table.py`](../sls/pusch_bler_table.py) | 统一整合 Sionna 5G 码表和大码块校准锚点，区分短码（BG2）与长码（BG1）并处理高信噪比尾部外推。 |
-| [`sls/pusch_low_lookup.py`](../sls/pusch_low_lookup.py) | 低速率校准网格与特定 13-PRB 授权（MCS 4/14/19）拟合曲线的底层查表助手。 |
-| `sls/data/*.json`（5 份文件） | 离线跑 Sionna 真实 LDPC 译码校准好的 5 张 AWGN 误块率真值表：[`low_mcs_awgn.json`](../sls/data/low_mcs_awgn.json)、[`low_mcs_awgn_144.json`](../sls/data/low_mcs_awgn_144.json)、[`pusch_cb_awgn.json`](../sls/data/pusch_cb_awgn.json)、[`r19_grant_awgn.json`](../sls/data/r19_grant_awgn.json)、[`r19_grant_awgn_144.json`](../sls/data/r19_grant_awgn_144.json)。 |
+| [`sls/pusch_low_lookup.py`](../sls/pusch_low_lookup.py) | 按有效资源数和层数选取码块或传输块的实测误块率。 |
+| `sls/data/*.json` | 共 4 份实测校准表：[13-PRB 单/双符号多秩上行授权曲线与留出 CRC 计数](../sls/data/r19_edge_awgn.json)、单/双符号低阶 MCS 表（[`low_mcs_awgn.json`](../sls/data/low_mcs_awgn.json) · [`low_mcs_awgn_144.json`](../sls/data/low_mcs_awgn_144.json)）及通用大码块锚点表（[`pusch_cb_awgn.json`](../sls/data/pusch_cb_awgn.json)）。 |
 
 ### 5.4 因果干扰记忆、排班调度、重传与业务流量（9 个文件）
 
@@ -192,9 +192,9 @@ sequenceDiagram
 | [`sls/r19_causal_covariance.py`](../sls/r19_causal_covariance.py) | 维护全扇区 256 维公共波束下的“历史干扰账本”，按需查询并双精度求解候选 16×16 预测干扰协方差。 |
 | [`sls/r19_mu_prediction.py`](../sls/r19_mu_prediction.py) | 调度前的“算命先生”：挑出 8 个最佳接收方向，结合多普勒老化（$`J_0^2`$）和估计误差预测各种配对组合的 SINR。 |
 | [`sls/r19_pair_scheduler.py`](../sls/r19_pair_scheduler.py) | 单符号 DMRS 场景的排班调度器：先安排到期重传，再按比例公平贪心选出单发或双手机配对方案。 |
-| [`sls/r19_fd_occ_scheduler.py`](../sls/r19_fd_occ_scheduler.py) | 双符号 DMRS 场景的排班调度器：利用正交导频支持单频段最多 4 部手机同时发（及单手机 3/4 层传输）。 |
+| [`sls/r19_fd_occ_scheduler.py`](../sls/r19_fd_occ_scheduler.py) | 双符号 DMRS 场景的排班调度器：利用正交导频支持单频段最多 4 部手机同时发（含 3+1 层共享、末 5 人 `3+2` 防孤立拆批与 `(1,1)` 互补梳齿分配）。 |
 | [`sls/r19_pf_admission.py`](../sls/r19_pf_admission.py) | 调度“安检门”：筛掉信号太差的候选档位，同时靠周期兜底探针防止边缘手机饿死，必要时降到单流抢救（`rank1_rescue`）。 |
-| [`sls/link_adapt.py`](../sls/link_adapt.py) | 6 套独立场景的外环速率调节器（OLLA：`solo1..4`、`mu1`、`mu2`），根据历史成功/失败自动微调速率余量。 |
+| [`sls/link_adapt.py`](../sls/link_adapt.py) | 基础单上下文 `OuterLoop`、上行链路自适应（`LinkAdapter`）与误块率查表封装（实际 6/7 上下文 OLLA 状态机位于 [`sls/engine.py`](../sls/engine.py)，双符号增加 `mu3`）。 |
 | [`sls/harq.py`](../sls/harq.py) | 4 进程异步重传管理员：记录每个没收对的数据包，重传时按频段/层/时域分层叠加能量（Chase 合并）。 |
 | [`sls/traffic.py`](../sls/traffic.py) | 模拟手机待发数据缓存：支持一直有数可发的 Full-Buffer，以及一阵一阵上传文件的 3GPP FTP3 突发业务。 |
 | [`sls/tdd_traffic.py`](../sls/tdd_traffic.py) | 管 `DDDSU` 上下行日历和业务到达时钟，确保全网 21 个扇区步调一致。 |
@@ -215,7 +215,7 @@ flowchart TD
     subgraph L5["5. 入口、并发引擎与报告层"]
         CLI["run_pusch_sls.py / sls.__main__"]
         API["sls/api.py (SimulationConfig / PRESETS / 并发编排)"]
-        ENG["sls/engine.py (simulate / draw_channel / 断点续跑)"]
+        ENG["sls/engine.py (simulate / 6/7 上下文 OLLA / 断点续跑)"]
         RPT["sls/reporting.py (ECDF / 配对自助法 / JSON / CSV / PNG)"]
     end
 
@@ -224,7 +224,7 @@ flowchart TD
         COV["r19_causal_covariance.py (256D 因果干扰账本与白化)"]
         PRED["r19_mu_prediction.py (多用户 SINR 预测与多普勒老化)"]
         SCHED["r19_pair_scheduler.py / r19_fd_occ_scheduler.py / r19_pf_admission.py"]
-        OLLA["link_adapt.py / harq.py (6 上下文 OLLA + Chase HARQ)"]
+        OLLA["engine.py (6/7 上下文 OLLA) / link_adapt.py / harq.py (Chase HARQ)"]
     end
 
     subgraph L2["2. 导频估计、接收机与链路抽象层"]
@@ -232,7 +232,7 @@ flowchart TD
         RX["r19_mu_radio.py / r19_mu_irc.py / r19_receiver.py (16D 联合 MMSE-IRC)"]
         SOFT["r19_soft_qam.py (失配 BICM APP 软判决 QAM)"]
         LINK["r19_link.py / r19_low_mcs.py / pusch_bler_table.py / pusch_low_lookup.py"]
-        DATA["sls/data/*.json (5 份 MCS 0-28 校准真值表)"]
+        DATA["sls/data/*.json (4 份 MCS 0-28 校准真值表)"]
     end
 
     subgraph L1["1. 物理信道与标准导频/码本层"]

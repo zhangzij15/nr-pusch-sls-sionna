@@ -108,7 +108,7 @@ pusch-sls [OPTIONS]          # 执行 `pip install -e .` 安装后可用
 | `--dmrs-symbols` | `{1, 2}` | 前置 Type-1 DMRS 符号数：`1`（默认，156 RE/PRB，最多 2 UE 配对）或 `2`（144 RE/PRB，FD-OCC 最多 4 UE 共享） |
 | `--precoding` | `{svd, codebook}` | 手机发射预编码：宽带连续 SVD 特征基（默认 `svd`）或 3GPP TS 38.211 4 端口 TPMI 离散码本（`codebook`） |
 | `--codebook-subset` | `{fullyAndPartialAndNonCoherent, partialAndNonCoherent, nonCoherent}` | TS 38.331 手机天线相干能力子集（默认全集；设为非默认值须配合 `--precoding codebook`） |
-| `--full-power-mode` | `{full, mode1}` | TS 38.213 §7.1.1 功放限幅模式：`full`（默认，理想总功率）或 `mode1`（$`\rho/4`$ 单功放限幅，须配合 `--precoding codebook`） |
+| `--full-power-mode` | `{full, mode1}` | TS 38.213 §7.1.1 功放限幅模式：`full`（默认，理想总功率）或 `mode1`（$`\rho/4`$ 单功放限幅，须同时配合 `--precoding codebook` 与非全相干子集 `nonCoherent` 或 `partialAndNonCoherent`） |
 | `--ruu-mode` | `{flat, linear}` | 干扰协方差估计零空间：`flat`（默认，平坦模型，`24×sym` 自由度）或 `linear`（消除频域线性斜坡，`12×sym` 自由度，抑制宽带色散泄漏） |
 | `--mu-irc` / `--no-mu-irc` | 布尔开关（默认开启） | 开启或关闭 16 维波束域联合 MMSE-IRC 接收机与同扇区多用户复用 |
 | `--mu-prediction` | `{receiver, single_user}` | 调度前 SINR 预测方式：接收机匹配多用户联合预测含因果 `R_uu` 与多普勒老化（默认 `receiver`），或旧版单用户预测（`single_user`） |
@@ -187,7 +187,7 @@ pusch-sls [OPTIONS]          # 执行 `pip install -e .` 安装后可用
 > - `mu_irc=True` 要求 `channel_model="exact"`、`dmrs_model="nr_ls"`、`rank_policy="capacity"`、`pf_admission=True`、`rank1_rescue=True`；
 > - `mu_prediction="receiver"` 要求 `mu_irc=True` 且 `srs_model="pilot_ls"`；
 > - `dmrs_symbols=2` 要求 `mu_prediction="receiver"`；
-> - 非默认的 `codebook_subset` 或 `full_power_mode` 要求 `precoding="codebook"`；
+> - 非默认的 `codebook_subset` 或 `full_power_mode` 要求 `precoding="codebook"`；其中 `mode1` 仅支持 `partialAndNonCoherent` 或 `nonCoherent` 两种非全相干子集（拒绝默认的 `fullyAndPartialAndNonCoherent`）。
 > - `ruu_mode="linear"` 要求 `mu_irc=True`；
 > - `trace_slots > 0` 时，`trace_slots` 和 `warmup_slots` 均须为 TDD 周期 `5` 的整数倍。
 
@@ -344,7 +344,7 @@ srs_csi,dmrs_csi,ue_goodput_mbps,ues_at_or_below,ues_total,cdf
   - **基础与吞吐分布**：`traffic`、`seeds`、`num_seeds`、`ues`、`ues_per_seed`、`zero_rate_ues`、`zero_rate_fraction`、`quantiles_mbps`（`p5`/`p25`/`p50`/`p75`/`p95`）、`mean_ue_mbps`、`system_mbps`、`system_mbps_per_seed`
   - **链路与重传统计**：`initial_attempts`、`initial_nacks`、`initial_bler`、`retry_attempts`、`retry_nacks`、`retry_bler`、`all_attempts`、`all_nacks`、`all_attempt_bler`、`mean_initial_mcs`、`mean_all_mcs`、`initial_rank_shares`、`all_rank_shares`
   - **分组与核验**：`speed_groups`、`per_seed`、`ecdf_steps_verified`（启用 `--no-only-full` 双业务时同时附带 `ftp3` 子摘要）
-  - **可选诊断块**：`mu_scheduling`（包含双用户口径 `simultaneous_pair_fraction`/`paired_ue_attempts`/`paired_ue_attempt_fraction`、全体多用户共享口径 `simultaneous_mu_fraction`/`shared_ue_attempts`/`shared_ue_attempt_fraction` 以及双符号 DMRS 下的 `shared_grants_by_ue_count`）、`same_grant_forecast_error`、`same_grant_oracle`、`srs_estimation`
+  - **可选诊断块**：`power_statistics_basis`、`power_capped_attempts`/`power_capped_fraction`、`power_target_capped_attempts`/`power_target_capped_fraction`（新版种子记录包含功率触顶统计时自动透出）；`mu_scheduling`（包含双用户口径 `simultaneous_pair_fraction`/`paired_ue_attempts`/`paired_ue_attempt_fraction`、全体多用户共享口径 `simultaneous_mu_fraction`/`shared_ue_attempts`/`shared_ue_attempt_fraction` 以及双符号 DMRS 下的 `shared_grants_by_ue_count`）、`same_grant_forecast_error`、`same_grant_oracle`、`srs_estimation`
 - **4 条件扫频顶层字段**：
   - `traffic`、`seeds`、`configurations`、`cases`（映射 4 个 `srs_<mode>_dmrs_<mode>` 单模式摘要）、`paired_system_goodput_changes`、`srs_quantile_changes`、`drop_fingerprint_sha256`、`ecdf_steps_verified`（若 4 种模式均含 FTP3 且主口径为 `full_buffer`，同时内嵌 `ftp3` 对照子摘要）
 

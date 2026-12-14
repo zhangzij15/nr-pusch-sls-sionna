@@ -91,7 +91,7 @@ class LinkAdaptationTests(unittest.TestCase):
         from sls.r19_link import BandLink
 
         adapter144 = LinkAdapter(SimConfig(num_prbs=13, re_per_prb=144, min_mcs=0))
-        self.assertEqual(int((adapter144.measured_grants.fit_ids != 0).sum()), 3)
+        self.assertEqual(int((adapter144.measured_grants.fit_ids != 0).sum()), 26)
         band2 = BandLink((13,), min_mcs=0, dmrs_symbols=2)
         alloc = torch.ones((1, 13), dtype=torch.bool)
         for mcs, snr_db in ((0, -6.5), (1, -5.0), (2, -4.0), (4, -2.0), (14, 6.8), (19, 10.5)):

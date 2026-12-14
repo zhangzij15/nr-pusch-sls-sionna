@@ -95,18 +95,20 @@ class SameGrantOracleTest(unittest.TestCase):
 
         for mode in FULL_POWER_MODES:
             for subset in CODEBOOK_SUBSETS:
+                if mode == "mode1" and subset == "fullyAndPartialAndNonCoherent":
+                    continue
                 cb = codebook_matrices(3, subset=subset, full_power_mode=mode, dtype=torch.complex64)
                 for idx in range(cb.shape[0]):
                     rows = run(cb[idx], mode)
                     self.assertTrue(all(row["semiunitarity_error"] <= 1e-5 for row in rows))
             zero = torch.zeros((4, 3), dtype=torch.complex64)
-            half = 0.5 * codebook_matrices(3, full_power_mode=mode, dtype=torch.complex64)[0]
+            half = 0.5 * codebook_matrices(3, subset="partialAndNonCoherent", full_power_mode=mode, dtype=torch.complex64)[0]
             rank_def = torch.zeros((4, 3), dtype=torch.complex64)
             rank_def[0, 0] = rank_def[1, 1] = np.sqrt(1.5)
             for bad in (zero, half, rank_def):
                 with self.assertRaisesRegex(ValueError, "non-semiunitary"):
                     run(bad, mode)
         # Mode-1 TPMI 0 (trace=2.25) is underpowered for full_power_mode="full".
-        mode1_tpmi0 = codebook_matrices(3, full_power_mode="mode1", dtype=torch.complex64)[0]
+        mode1_tpmi0 = codebook_matrices(3, subset="partialAndNonCoherent", full_power_mode="mode1", dtype=torch.complex64)[0]
         with self.assertRaisesRegex(ValueError, "non-semiunitary"):
             run(mode1_tpmi0, "full")

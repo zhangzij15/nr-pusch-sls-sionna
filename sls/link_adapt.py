@@ -67,7 +67,7 @@ class LinkAdapter:
         self.eesm = EESM(sinr_eff_max_db=60., precision="double", device="cpu")
         # CP-OFDM PUSCH uses TS 38.214 Table 5.1.3.1-1. Sionna stores
         # the matching category-1 AWGN curves under the PDSCH filename.
-        self.phy = PuschTable1(self.eesm, "cpu")
+        self.phy = PuschTable1(self.eesm, "cpu", cfg.re_per_prb)
         # Grant sizes and MCS determine all NR payload/segmentation quantities.
         # Precompute once on [PRB count, MCS candidate] for the entire run.
         prbs = torch.arange(cfg.num_prbs + 1, dtype=torch.int32)[:, None]
@@ -82,7 +82,7 @@ class LinkAdapter:
         )
         self.encodable = encodable_code_rate(self.cb_size, cw_lengths)
         self.measured_grants = MeasuredGrantLookup(self.min_mcs, self.mcs, self.cb_size, self.num_cb,
-                                                   self.tbs, coded_bits, re_per_prb=cfg.re_per_prb)
+                                                   self.tbs, coded_bits, re_per_prb=cfg.re_per_prb, max_layers=1)
         self.low = (LowMCSLookup(self.cb_size, self.num_cb, 2 * cfg.re_per_prb, re_per_prb=cfg.re_per_prb)
                     if self.min_mcs == 0 else None)
 

@@ -162,7 +162,7 @@ def allocate(rates, available, history, eligible, retry, members):
 
 
 def allocate_mu(solo, paired, history, eligible, retry, members, retry_rank, retry_port):
-    """Fill each band once, pairing two eligible UEs where possible.
+    """Choose the largest feasible solo or paired PF score for each band.
 
     Each puts at most two layers on a distinct two-port group. A solo new
     grant can use all four ports. Retransmissions retain their port group.
@@ -185,21 +185,17 @@ def allocate_mu(solo, paired, history, eligible, retry, members, retry_rank, ret
     cells, n_users, n_bands = pp.shape
     cs = np.arange(cells)
     for _ in range(n_bands):
-        # Evaluate each remaining band at its current best feasible pair, or
-        # at the unrestricted solo rank if no second eligible UE is available.
         order = np.argsort(-pp, axis=1, kind="stable")[:, :2]
         pair_scores = np.take_along_axis(pp, order, axis=1)
         first = order[:, 0]
         second = order[:, -1]
-        double = empty & (n_users >= 2) & np.isfinite(pair_scores[:, -1])
+        pair_total = pair_scores.sum(axis=1)
+        solo_best = sp.max(axis=1)
+        double = empty & (n_users >= 2) & np.isfinite(pair_total) & (pair_total >= solo_best)
         use_pair_rank = double | ~empty
         best_solo = sp.argmax(axis=1)
         best = np.where(use_pair_rank, first, best_solo)
-        score = np.where(
-            double,
-            pair_scores.sum(axis=1),
-            np.where(empty, sp.max(axis=1), pair_scores[:, 0]),
-        )
+        score = np.where(double, pair_total, np.where(empty, solo_best, pair_scores[:, 0]))
         score = np.where(open_band, score, -np.inf)
         proposed = score.argmax(axis=1)
         c = cs[np.isfinite(score[cs, proposed])]
@@ -271,7 +267,8 @@ class TrafficCase:
         self.mu_irc = mu_irc
         self.matched_mu = matched_mu
         # Independent loops for solo ranks 1/2/3/4 and paired ranks 1/2.
-        self.rank_offsets = np.zeros((cfg.num_users, 6)) if matched_mu else None
+        contexts = 7 if dmrs_symbols == 2 else 6
+        self.rank_offsets = np.zeros((cfg.num_users, contexts)) if matched_mu else None
         self.last_context = np.zeros(cfg.num_users, dtype=int)
         self.repeat_probe = np.zeros(cfg.num_users, dtype=bool)
         self.pair_scheduler = None
@@ -308,6 +305,8 @@ class TrafficCase:
         self.nack_grid = np.zeros_like(self.attempt_grid)
         self.ue_initial_rank_counts = np.zeros((cfg.num_users, 4), dtype=np.int64)
         self.ue_initial_capped_count = np.zeros(cfg.num_users, dtype=np.int64)
+        self.ue_initial_target_capped_count = np.zeros(cfg.num_users, dtype=np.int64)
+        self.ue_initial_target_dbm_sum = np.zeros(cfg.num_users)
         self.ue_initial_mcs_sum = np.zeros(cfg.num_users, dtype=np.int64)
         self.ue_initial_power_dbm_sum = np.zeros(cfg.num_users)
         self.ue_attempt_rank_counts = np.zeros_like(self.ue_initial_rank_counts)
@@ -557,8 +556,16 @@ class TrafficCase:
         self.all_delivered += delivered
         if slot >= self.start:
             self.measured += delivered
-            initial = self.ids[on_air & ~is_retry]
-            dbm = receiver.power_dbm[initial, bands[initial]]
+            active = self.ids[on_air]
+            target = receiver.power_dbm[active, bands[active]]
+            emitted = target
+            if getattr(receiver, "precoding", "svd") == "codebook":
+                emitted = receiver.emitted_power_dbm(active, bands[active], ranks[active])
+            first = ~is_retry[active]
+            initial = active[first]
+            dbm = emitted[first]
+            self.ue_initial_target_capped_count[initial] += target[first] >= self.cfg.max_power_dbm
+            self.ue_initial_target_dbm_sum[initial] += target[first]
             self.ue_initial_rank_counts[initial, ranks[initial] - 1] += 1
             self.ue_initial_capped_count[initial] += dbm >= self.cfg.max_power_dbm
             self.ue_initial_power_dbm_sum[initial] += dbm
@@ -588,7 +595,7 @@ class TrafficCase:
                     self.counts[f"mu_pair_layers_{count}"] += int((joint_layers == count).sum())
             else:
                 self.counts["used_prb_slots"] += int(np.asarray(BANDS)[bands[on_air]].sum())
-            emitted = receiver.power_dbm[self.ids[on_air], bands[on_air]]
+            self.counts["power_target_capped_attempts"] += int(np.count_nonzero(target >= self.cfg.max_power_dbm))
             if emitted.size:
                 self.tx_dbm_sum += float(emitted.sum())
                 peak = float(emitted.max())
@@ -691,6 +698,9 @@ class TrafficCase:
             ],
             radio_counts=radio_counts,
             ue_initial_rank_counts=self.ue_initial_rank_counts.tolist(),
+            power_statistics_basis="radiated_after_precoding",
+            ue_initial_target_capped_count=self.ue_initial_target_capped_count.tolist(),
+            ue_initial_target_dbm_sum=self.ue_initial_target_dbm_sum.tolist(),
             ue_initial_capped_count=self.ue_initial_capped_count.tolist(),
             ue_initial_power_dbm_sum=self.ue_initial_power_dbm_sum.tolist(),
             ue_initial_mcs_sum=self.ue_initial_mcs_sum.tolist(),
@@ -768,16 +778,13 @@ def simulate(
 ):
     from sls.r19_dmrs import slot_data_layout
     from sls.r19_receiver import Receiver
-    from sls.r19_ul_codebook import CODEBOOK_SUBSETS, FULL_POWER_MODES
+    from sls.r19_ul_codebook import validate_codebook_config
 
     started = time.perf_counter()
     slot_data_layout(dmrs_symbols)
     if precoding not in ("svd", "codebook"):
         raise ValueError("precoding must be 'svd' or 'codebook'")
-    if codebook_subset not in CODEBOOK_SUBSETS:
-        raise ValueError(f"codebook_subset must be one of {CODEBOOK_SUBSETS}")
-    if full_power_mode not in FULL_POWER_MODES:
-        raise ValueError(f"full_power_mode must be one of {FULL_POWER_MODES}")
+    validate_codebook_config(codebook_subset, full_power_mode)
     if precoding != "codebook" and (
         codebook_subset != "fullyAndPartialAndNonCoherent" or full_power_mode != "full"
     ):
@@ -966,14 +973,14 @@ def simulation_hash(
     for name in [
         *(pkg_dir / f for f in core_files),
         cb_calibration,
-        cb_calibration.with_name("r19_grant_awgn.json"),
+        cb_calibration.with_name("r19_edge_awgn.json"),
         *source_files(),
     ]:
         source.update(Path(name).read_bytes())
     for dependency in ("sionna", "torch", "numpy", "scipy"):
         source.update(f"{dependency}={version(dependency)}\n".encode())
     source.update(files("sionna.sys").joinpath("bler_tables", "PDSCH_table1.json").read_bytes())
-    if pf_admission:
+    if pf_admission or mu_irc:
         source.update((pkg_dir / "r19_pf_admission.py").read_bytes())
     if mu_irc:
         for name in ("r19_mu_reference.py", "r19_mu_oracle.py"):
@@ -987,7 +994,6 @@ def simulation_hash(
     if dmrs_symbols == 2:
         source.update(b"dmrs.symbols=2\n")
         source.update((pkg_dir / "r19_fd_occ_scheduler.py").read_bytes())
-        source.update(cb_calibration.with_name("r19_grant_awgn_144.json").read_bytes())
         source.update(cb_calibration.with_name("low_mcs_awgn_144.json").read_bytes())
     if precoding == "codebook":
         source.update(f"precoding=codebook;subset={codebook_subset};power={full_power_mode}\n".encode())

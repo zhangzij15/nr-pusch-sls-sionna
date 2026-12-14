@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from sls.r19_causal_covariance import CausalMuCovariance, _matrix_indices, _port_indices
-from sls.r19_fd_occ_scheduler import FDOCCScheduler, _MAX_USERS, _SHARED_RANKS, _allocate_ports
+from sls.r19_fd_occ_scheduler import FDOCCScheduler, _MAX_USERS, _SHARED_RANKS, _allocate_ports, _rank_batches
 from sls.r19_link import BandLink, _fitted_bler
 from sls.r19_mu_prediction import MatchedPrediction, _select_group_directions, select_directions
 from sls.r19_mu_radio import sounding_beam_energy
@@ -77,17 +77,17 @@ def _ref_link_prob(link, effective, bands, ranks, col):
         probability[ue, j] = link.tbler[bands[ue], ranks[ue] - 1, mcs[ue, j] - 3, cells[ue, j]]
         ue, j = np.nonzero(low)
         probability[ue, j] = link._low_probability_interior(effective[ue, j], bands[ue], ranks[ue] - 1, mcs[ue, j])
-    if link.measured_thresholds:
-        rows = np.flatnonzero(link.measured_band[bands] & (ranks == 1))
+    if link.grant_thresholds:
+        rows = np.flatnonzero(link.measured_band[bands])
         if rows.size:
             candidates = np.broadcast_to(col, effective.shape)[rows] + link.min_mcs
-            i, j = np.nonzero(link._grant_slope[candidates])
+            i, j = np.nonzero(link._grant_slope[ranks[rows, None] - 1, candidates])
             if i.size:
                 mcs_h = candidates[i, j]
                 ue = rows[i]
                 probability = probability.astype(float, copy=False)
                 probability[ue, j] = _fitted_bler(
-                    effective[ue, j], link._grant_midpoint[mcs_h], link._grant_slope[mcs_h])
+                    effective[ue, j], link._grant_midpoint[ranks[ue]-1, mcs_h], link._grant_slope[ranks[ue]-1, mcs_h])
     return probability
 
 
@@ -212,22 +212,22 @@ def _ref_fdocc_shared_candidates(sched, ready, solo_value, retry, ranks, ports):
                 fallback.append(len(groups))
                 groups.append((band, tuple(committed), tuple(ranks[committed]), tuple(ports[committed])))
             capacity = 4 - ranks[committed].sum()
-            if not capacity or np.any(ranks[committed] > 2):
+            if not capacity:
                 continue
             fresh = members[ready[members, band]]
             order = np.lexsort((fresh, -solo_value[fresh, band]))
-            shortlist = np.sort(fresh[order[:_MAX_USERS]])
-            free[shortlist if len(committed) else fresh] = True
-            low = 1 if len(committed) else 2
-            for count in range(low, min(capacity, len(shortlist)) + 1):
-                for new in combinations(shortlist, count):
-                    users = tuple(sorted((*committed, *new)))
-                    for choice in _SHARED_RANKS[len(users)]:
-                        if any(rank != ranks[u] for u, rank in zip(users, choice) if u in locked):
-                            continue
-                        assignment = _allocate_ports(users, choice, locked)
-                        if assignment is not None:
-                            groups.append((band, users, choice, assignment))
+            free[fresh] = True
+            for shortlist in _rank_batches(fresh[order]):
+                low = 1 if len(committed) else 2
+                for count in range(low, min(capacity, len(shortlist)) + 1):
+                    for new in combinations(shortlist, count):
+                        users = tuple(sorted((*committed, *new)))
+                        for choice in _SHARED_RANKS[len(users)]:
+                            if any(rank != ranks[u] for u, rank in zip(users, choice) if u in locked):
+                                continue
+                            assignment = _allocate_ports(users, choice, locked)
+                            if assignment is not None:
+                                groups.append((band, users, choice, assignment))
     return groups, np.asarray(fallback, dtype=int), free
 
 
@@ -853,7 +853,7 @@ class Phase1FDOCCSchedulerTest(unittest.TestCase):
 
         # Multi-slot parity: same epoch (unchanged coherence -> cache hit -> aged coherence -> OLLA/probe/HARQ/FTP)
         # followed by publish() epoch bump!
-        offsets = rng.uniform(-8., 8., size=(n_ue, 6))
+        offsets = rng.uniform(-8., 8., size=(n_ue, 7))
         for step_idx, slot in enumerate((35, 35, 50, 75, 110)):
             if step_idx == 4:
                 publish_all(105)
@@ -897,7 +897,7 @@ class Phase1FDOCCSchedulerTest(unittest.TestCase):
                 ref = _ref_fdocc_allocate(ref_sched, rx, history * 1.3, eligible_4, retry_s, r_rank, r_port,
                                           offsets, probe, scheduled_retries=scheduled, available_bits=ab)
             else:
-                offsets = offsets + rng.uniform(-1.5, 1.5, size=(n_ue, 6))
+                offsets = offsets + rng.uniform(-1.5, 1.5, size=(n_ue, 7))
                 if step_idx == 2:
                     offsets[0] = -25.  # trigger floor probe & rescue
                 probe = rng.random(n_ue) < .5
@@ -952,9 +952,9 @@ class Phase1FDOCCSchedulerTest(unittest.TestCase):
         zero_r = np.zeros((n_ue, n_bands), dtype=bool)
         zero_v = np.zeros(n_ue, dtype=int)
         got2 = sched.allocate(rx2, np.ones(n_ue), np.ones(n_ue, dtype=bool), zero_r, zero_v, zero_v,
-                              np.zeros((n_ue, 6)), None)
+                              np.zeros((n_ue, 7)), None)
         ref2 = _ref_fdocc_allocate(ref_sched, rx2, np.ones(n_ue), np.ones(n_ue, dtype=bool), zero_r, zero_v, zero_v,
-                                   np.zeros((n_ue, 6)), None)
+                                   np.zeros((n_ue, 7)), None)
         for f in fields(PairGrant):
             if f.name == "pred":
                 np.testing.assert_allclose(getattr(got2, f.name), getattr(ref2, f.name), atol=1e-6, rtol=1e-6)
@@ -1021,7 +1021,7 @@ class Phase1PairSchedulerTest(unittest.TestCase):
             pred.coherence[0, 0] = 0.5
             pred.age_epoch = 1
             sched._refresh(rx)
-            for offsets in (rng.uniform(-15., 15., size=6), rng.uniform(-15., 15., size=(6, 6))):
+            for offsets in (rng.uniform(-15., 15., size=6), rng.uniform(-15., 15., size=(6, 7))):
                 for probe in (None, rng.random(6) < .5):
                     col, fl, exp_bits = sched._select(offsets, probe)
                     c, b, g, mode, side = np.nonzero(sched.row >= 0)

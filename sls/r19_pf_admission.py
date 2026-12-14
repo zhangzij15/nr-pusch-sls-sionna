@@ -22,7 +22,7 @@ class AdmissionCache:
         self.has_admissible_cell = acceptable.any(axis=-1)
         boundaries = np.r_[np.float32(0.0), link.snr_boundaries]
         self.thresholds = boundaries[acceptable.argmax(axis=-1)]
-        measured = getattr(link, "measured_thresholds", {})
+        measured = getattr(link, "grant_thresholds", {})
         if link.min_mcs == 0 or measured:
             # Native select rounds linear SINR to float32 before lookup.
             # Express its transitions in float64 alongside the continuous
@@ -36,9 +36,9 @@ class AdmissionCache:
             self.thresholds = np.concatenate((link.low_threshold, self.thresholds), axis=-1)
             self.has_admissible_cell = np.concatenate((link.low_has_cell, self.has_admissible_cell), axis=-1)
             self.upper_intervals &= link.low_upper_intervals
-        for mcs, edge in measured.items():
-            self.thresholds[link.measured_band, 0, mcs-link.min_mcs] = edge
-            self.has_admissible_cell[link.measured_band, 0, mcs-link.min_mcs] = True
+        for (rank, mcs), edge in measured.items():
+            self.thresholds[link.measured_band, rank-1, mcs-link.min_mcs] = edge
+            self.has_admissible_cell[link.measured_band, rank-1, mcs-link.min_mcs] = True
         self._rank1_cache = AdmissionCache(link) if rank1_rescue else None
         self._paired_caches = None
         self.rank1_mask = self.rank1_pf_rates = None
@@ -72,9 +72,10 @@ class AdmissionCache:
                 per_frequency = np.log2(1. + prediction[..., :fixed_rank]).sum(axis=-1)
                 rates = (self.link.weights[bands] * per_frequency).sum(axis=1)
             else:
+                re_per_prb = float(getattr(self.link, "re_per_prb", 156))
                 mcs = self.link.select(prediction, bands, ranks)
                 p, bits = self.link.probability(prediction, bands, ranks, mcs)
-                rates = bits * (1. - p) / (156. * self.link.widths[bands])
+                rates = bits * (1. - p) / (re_per_prb * self.link.widths[bands])
             self.fixed_pf_rates[users, bands] = rates
         self.reports[users, bands] = receiver.last_report[users, bands]
 
@@ -135,7 +136,10 @@ class AdmissionCache:
             probe.append(cache.can_probe & due)
         one, two = self._paired_caches
         if receiver.rank_policy == "headroom":
-            has_power = receiver.headroom_db >= 10 * np.log10(2.)
+            if hasattr(receiver, "has_rank_headroom"):
+                has_power = receiver.has_rank_headroom(2)
+            else:
+                has_power = receiver.headroom_db >= 10 * np.log10(2.)
             normal[1] &= has_power
             probe[1] &= has_power
         use_two = normal[1] & (~normal[0] | (two.fixed_pf_rates > one.fixed_pf_rates))

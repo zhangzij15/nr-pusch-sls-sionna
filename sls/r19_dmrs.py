@@ -21,7 +21,46 @@ SLOT_DATA_SYMBOLS = (3, 7, 11)
 SLOT_DATA_WEIGHTS = np.array([5., 4., 4.]) / 13.
 DOUBLE_SLOT_DATA_SYMBOLS = (4, 7, 11)
 DOUBLE_SLOT_DATA_WEIGHTS = np.full(3, 1. / 3.)
-DOUBLE_DMRS_WIDE_PORTS = (0, 1, 4, 5)
+
+
+# Two front-loaded symbols and two CDM groups without data, TS 38.212
+# tables 7.3.1.1.2-12..15. Tags 8 and 9 distinguish layouts with the same first port.
+DOUBLE_GRANT_PORTS = {
+    1: {p: (p,) for p in range(8)},
+    2: {0: (0, 1), 2: (2, 3), 4: (4, 5), 6: (6, 7), 8: (0, 4), 9: (2, 6)},
+    3: {0: (0, 1, 4), 2: (2, 3, 6)},
+    4: {0: (0, 1, 4, 5), 2: (2, 3, 6, 7), 8: (0, 2, 4, 6)},
+}
+DOUBLE_GRANT_MASK = {r: {k: sum(1 << p for p in ports) for k, ports in layouts.items()}
+                     for r, layouts in DOUBLE_GRANT_PORTS.items()}
+_DOUBLE_PORT_ROWS = np.full((5, 10, 4), -1, dtype=int)
+for _rank, _layouts in DOUBLE_GRANT_PORTS.items():
+    for _tag, _ports in _layouts.items():
+        _DOUBLE_PORT_ROWS[_rank, _tag, :_rank] = _ports
+
+
+def _has_bool_item(value):
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, (list, tuple)):
+        return any(_has_bool_item(item) for item in value)
+    return False
+
+
+def double_grant_ports(ranks, tags):
+    """Physical pilot row per layer, with padding after the last active layer."""
+    if _has_bool_item(ranks) or _has_bool_item(tags):
+        raise ValueError("invalid double-symbol Type 1 DMRS grant")
+    ranks_arr = np.asarray(ranks)
+    tags_arr = np.asarray(tags)
+    if (ranks_arr.ndim == 0 or tags_arr.ndim == 0
+            or ranks_arr.dtype.kind not in "iu" or tags_arr.dtype.kind not in "iu"
+            or np.any((tags_arr < 0) | (tags_arr >= 10)) or np.any((ranks_arr < 1) | (ranks_arr > 4))):
+        raise ValueError("invalid double-symbol Type 1 DMRS grant")
+    rows = _DOUBLE_PORT_ROWS[ranks_arr, tags_arr]
+    if np.any(rows[..., 0] < 0):
+        raise ValueError("invalid double-symbol Type 1 DMRS port set")
+    return rows.clip(min=0)
 
 
 def slot_data_layout(dmrs_symbols):

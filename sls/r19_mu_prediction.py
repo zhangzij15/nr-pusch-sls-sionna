@@ -8,18 +8,10 @@ from .r19_srs import SRS_SYMBOL_CENTER
 
 _OLDER_4 = np.array([[(state >> j) & 1 != 0 for j in range(4)] for state in range(16)], dtype=bool)
 
-# Collision-free per-group stream slot IDs in 0..9 across all valid (owner, rank, layer):
-# solo (owner=0, r=1..4) -> 0..9; multi-user (owners 0..3, r<=2) -> 0..2, 3..5, 6..8, 9.
-_SLOT_TABLE = np.full((4, 4, 4), -1, dtype=np.int64)
-_SLOT_TABLE[0, 0, 0] = 0
-_SLOT_TABLE[0, 1, 0], _SLOT_TABLE[0, 1, 1] = 1, 2
-_SLOT_TABLE[0, 2, 0], _SLOT_TABLE[0, 2, 1], _SLOT_TABLE[0, 2, 2] = 3, 4, 5
-_SLOT_TABLE[0, 3, 0], _SLOT_TABLE[0, 3, 1], _SLOT_TABLE[0, 3, 2], _SLOT_TABLE[0, 3, 3] = 6, 7, 8, 9
-_SLOT_TABLE[1, 0, 0] = 3
-_SLOT_TABLE[1, 1, 0], _SLOT_TABLE[1, 1, 1] = 4, 5
-_SLOT_TABLE[2, 0, 0] = 6
-_SLOT_TABLE[2, 1, 0], _SLOT_TABLE[2, 1, 1] = 7, 8
-_SLOT_TABLE[3, 0, 0] = 9
+# A group's alternative rank choices can reuse its SRS samples. Each distinct
+# (owner, rank, layer) must retain its own response, also for rank 3 + rank 1.
+_SLOT_TABLE = (10 * np.arange(4)[:, None, None] + np.array([0, 1, 3, 6])[None, :, None]
+               + np.arange(4)[None, None, :])
 
 # Precomputed index & scale tables for evaluate() SVD / codebook pair modes
 _PAIR_STATE_IDX_8 = torch.tensor(
@@ -264,6 +256,7 @@ class MatchedPrediction:
         # twice data EPRE). Use that conservative variance before seeing this grant. The
         # independent-pilot approximation uses historical data Ruu; coherent
         # pilot reuse and age are not forecast from current-slot observations.
+        self.dmrs_symbols = dmrs_symbols
         self.dmrs_variance = DMRS_NOISE_VARIANCE / dmrs_symbols if dmrs_csi == "rce" else 0.
         solo_ranks = np.arange(1, 5)[:, None]
         solo_scales = (np.arange(4)[None, :] < solo_ranks) / np.sqrt(solo_ranks)
@@ -487,7 +480,7 @@ class MatchedPrediction:
         n, b = self.last_report.shape
         if (np.any((users < -1) | (users >= n)) or np.any((bands < 0) | (bands >= b))
                 or np.any((ranks > 0) != present) or np.any(ranks < 0)
-                or np.any((counts < 1) | (layers > 4)) or np.any((counts > 1) & (ranks.max(1) > 2))
+                or np.any((counts < 1) | (layers > 4)) or (self.dmrs_symbols == 1 and np.any((counts > 1) & (ranks.max(1) > 2)))
                 or np.any(~present[:, :1]) or np.any(np.diff(present.astype(int), axis=1) > 0)):
             raise ValueError("a group needs one to four distinct users and at most four layers")
         safe = users.clip(min=0)
@@ -524,7 +517,7 @@ class MatchedPrediction:
         used_slots = np.unique(raw_slot)
         k = len(used_slots)
         if k > 0 and (u_count * k) < (m * 4):
-            remap = np.empty(10, dtype=np.int64)
+            remap = np.empty(40, dtype=np.int64)
             remap[used_slots] = np.arange(k, dtype=np.int64)
             compact = remap[raw_slot]
             g_stream = inv[rows]

@@ -116,7 +116,7 @@ class SimulationConfig:
     ruu_mode: str = "flat"
 
     def __post_init__(self):
-        from sls.r19_ul_codebook import CODEBOOK_SUBSETS, FULL_POWER_MODES
+        from sls.r19_ul_codebook import validate_codebook_config
 
         object.__setattr__(self, "first_seed", _require_int(self.first_seed, "first_seed"))
         object.__setattr__(self, "seeds", _require_int(self.seeds, "seeds"))
@@ -201,10 +201,7 @@ class SimulationConfig:
             raise ValueError("dmrs_symbols=2 requires mu_prediction='receiver' (with mu_irc and pilot_ls)")
         if self.precoding not in ("svd", "codebook"):
             raise ValueError("precoding must be 'svd' or 'codebook'")
-        if self.codebook_subset not in CODEBOOK_SUBSETS:
-            raise ValueError(f"codebook_subset must be one of {CODEBOOK_SUBSETS}")
-        if self.full_power_mode not in FULL_POWER_MODES:
-            raise ValueError(f"full_power_mode must be one of {FULL_POWER_MODES}")
+        validate_codebook_config(self.codebook_subset, self.full_power_mode)
         if self.precoding != "codebook" and (
             self.codebook_subset != "fullyAndPartialAndNonCoherent" or self.full_power_mode != "full"
         ):
@@ -510,7 +507,7 @@ def _configuration_record(
             dmrs_re_model=NATIVE_DMRS_RE_MODEL,
             dmrs_data_timing=STRATIFIED_DATA_TIMING,
             olla_contexts=(
-                ["solo1", "solo2", "solo3", "solo4", "mu1", "mu2"]
+                ["solo1", "solo2", "solo3", "solo4", "mu1", "mu2"] + (["mu3"] if config.dmrs_symbols == 2 else [])
                 if config.mu_prediction == "receiver"
                 else ["per_ue"]
             ),
@@ -815,9 +812,15 @@ def _prewarm_device_caches(channel, config: SimulationConfig, num_cells: int) ->
                 for comb in (0, 1):
                     overlapping_noise_roots(widths, b - 1, b, comb, num_cells, dev)
     if config.precoding == "codebook":
-        from sls.r19_ul_codebook import codebook_matrices
+        from sls.r19_ul_codebook import candidate_tpmis, codebook_matrices
 
         for rank in (1, 2, 3, 4):
+            candidate_tpmis(
+                rank,
+                subset=config.codebook_subset,
+                full_power_mode=config.full_power_mode,
+                device=dev,
+            )
             for dtype in (torch.complex64, torch.complex128):
                 codebook_matrices(
                     rank,

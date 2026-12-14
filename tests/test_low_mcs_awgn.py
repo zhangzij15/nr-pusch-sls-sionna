@@ -62,7 +62,7 @@ class LowRateCurvesTest(unittest.TestCase):
         self.assertEqual(source_files(1)[-1], DATA)
         self.assertEqual(source_files(2)[-2:], (DATA, DATA_144))
         profiles = measured_grant_profiles(144)
-        self.assertEqual([p["mcs"] for p in profiles], [4, 14, 19])
+        self.assertEqual([p["mcs"] for p in profiles], list(range(3, 29)))
         for row in profiles:
             self.assertEqual(row["coded_bits"], 13 * 144 * row["qm"])
 

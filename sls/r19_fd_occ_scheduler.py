@@ -5,11 +5,13 @@ from itertools import combinations, product
 
 import numpy as np
 
+from .r19_dmrs import DOUBLE_GRANT_MASK
 from .r19_pair_scheduler import PairGrant, PairScheduler
 
 
 _MAX_USERS = 4
-_SHARED_RANKS = {n: [r for r in product((1, 2), repeat=n) if sum(r) <= 4] for n in (2, 3, 4)}
+_RANK1_PORT_ORDER = (0, 2, 1, 3, 4, 6, 5, 7)
+_SHARED_RANKS = {n: [r for r in product((1, 2, 3), repeat=n) if sum(r) <= 4] for n in (2, 3, 4)}
 _SOLO_RANKS = np.array([1, 2, 3, 4], dtype=int)
 _SOLO_LAYER_MASK = (np.arange(4)[None, None, :] < _SOLO_RANKS[:, None, None]).astype(np.float32)
 _OLDER_4 = np.array([[(state >> j) & 1 != 0 for j in range(4)] for state in range(16)], dtype=bool)
@@ -28,23 +30,38 @@ class _Options:
 
 
 def _allocate_ports(users, ranks, locked):
-    """Preserve retry ports, placing two-port allocations within one CDM group."""
-    if len(users) == 1:
-        return (locked.get(users[0], 0),)
-
+    """Preserve retry pilot sets and give fresh grants disjoint physical ports."""
     ports = [locked.get(ue, -1) for ue in users]
-    mask = sum(((1 << rank) - 1) << port for rank, port in zip(ranks, ports) if port >= 0)
+    mask = 0
+    for tag, rank in zip(ports, ranks):
+        if tag < 0:
+            continue
+        fixed = DOUBLE_GRANT_MASK[rank].get(tag)
+        if fixed is None or mask & fixed:
+            return None
+        mask |= fixed
     for i in sorted(range(len(users)), key=lambda j: -ranks[j]):
         if ports[i] >= 0:
             continue
-        width = (1 << ranks[i]) - 1
-        starts = (0, 2) if ranks[i] == 2 else (0, 1, 2, 3)
-        port = next((s for s in starts if not (mask & (width << s))), None)
-        if port is None:
+        options = DOUBLE_GRANT_MASK[ranks[i]]
+        candidates = _RANK1_PORT_ORDER if ranks[i] == 1 else options
+        tag = next((p for p in candidates if not mask & options[p]), None)
+        if tag is None:
             return None
-        ports[i] = port
-        mask |= width << port
+        ports[i] = tag
+        mask |= options[tag]
     return tuple(ports)
+
+
+def _rank_batches(ranked):
+    """Partition solo-PF-ordered fresh UEs into <=4-UE batches without a singleton tail."""
+    n = len(ranked)
+    if n > _MAX_USERS and n % _MAX_USERS == 1:
+        batches = [np.sort(ranked[j:j + _MAX_USERS]) for j in range(0, n - 5, _MAX_USERS)]
+        batches.append(np.sort(ranked[-5:-2]))
+        batches.append(np.sort(ranked[-2:]))
+        return batches
+    return [np.sort(ranked[j:j + _MAX_USERS]) for j in range(0, n, _MAX_USERS)]
 
 
 def _build_unlocked_template(size):
@@ -88,7 +105,7 @@ def _empty_options():
 class FDOCCScheduler(PairScheduler):
     """Evaluate all solos and all shared ranks for a short per-band user list.
 
-    The shortlist uses the four largest solo PF values on each cell/band.
+    Each band evaluates groups of up to four fresh users in solo-PF order.
     Committed HARQ retransmissions enter every candidate for that cell/band,
     even if their solo PF values are smaller than those of other users.
     """
@@ -143,11 +160,51 @@ class FDOCCScheduler(PairScheduler):
         self._init_chase()
 
     def _clear_shared_caches(self):
+        sz = self._shared_size
+        if sz > 0:
+            self._shared_slot_alive[:sz] = False
+            self._shared_sinr_valid[:sz] = False
+            self._shared_st_ns[:sz] = 0
+            self._shared_st_pos[:sz] = 0
         self._shared_slot.clear()
         self._shared_keys_list.clear()
         self._shared_size = 0
         for ns in (2, 4, 8, 16):
             self._shared_st_size[ns] = 0
+
+    def _compact_shared_caches(self):
+        sz = self._shared_size
+        keep = np.flatnonzero(self._shared_slot_alive[:sz])
+        n_keep = len(keep)
+        if n_keep == 0:
+            self._clear_shared_caches()
+            return
+        self._shared_sinr_buf[:n_keep] = self._shared_sinr_buf[keep]
+        self._shared_sinr_valid[:n_keep] = self._shared_sinr_valid[keep]
+        self._shared_slot_alive[:n_keep] = True
+        self._shared_slot_alive[n_keep:sz] = False
+        self._shared_sinr_valid[n_keep:sz] = False
+        self._shared_coh_buf[:n_keep] = self._shared_coh_buf[keep]
+        self._shared_meta_band[:n_keep] = self._shared_meta_band[keep]
+        self._shared_meta_users[:n_keep] = self._shared_meta_users[keep]
+        old_ns = self._shared_st_ns[keep]
+        old_pos = self._shared_st_pos[keep]
+        self._shared_st_ns[:n_keep] = old_ns
+        self._shared_st_ns[n_keep:sz] = 0
+        self._shared_st_pos[:sz] = 0
+        for ns in (2, 4, 8, 16):
+            loc = np.flatnonzero(old_ns == ns)
+            k_ns = len(loc)
+            if k_ns:
+                buf = self._shared_st_buf[ns]
+                buf[:k_ns] = buf[old_pos[loc]]
+                self._shared_st_pos[loc] = np.arange(k_ns, dtype=np.int32)
+            self._shared_st_size[ns] = k_ns
+        old_keys = self._shared_keys_list
+        new_keys = [old_keys[sid] for sid in keep.tolist()]
+        self._shared_keys_list = new_keys
+        self._shared_slot = {k: sid for sid, k in enumerate(new_keys)}
+        self._shared_size = n_keep
 
     def _clear_all_caches(self):
         self._solo_states_valid.fill(False)
@@ -175,6 +232,8 @@ class FDOCCScheduler(PairScheduler):
                         slot_map.pop(keys_list[sid], None)
                     self._shared_slot_alive[:sz][hit] = False
                     self._shared_sinr_valid[:sz][hit] = False
+                    if len(slot_map) == 0 or sz > 2 * max(len(slot_map), 1024):
+                        self._compact_shared_caches()
 
     def _ensure_cache(self, receiver):
         predictor = receiver.mu_prediction
@@ -417,6 +476,8 @@ class FDOCCScheduler(PairScheduler):
                     self._shared_meta_band[sid] = bands[i]
                     self._shared_meta_users[sid] = users[i]
                     self._shared_slot_alive[sid] = True
+                    self._shared_st_ns[sid] = 0
+                    self._shared_st_pos[sid] = 0
                 self._shared_sinr_buf[sid] = computed[j]
                 if cur_coh is not None:
                     self._shared_coh_buf[sid] = cur_coh[i]
@@ -620,31 +681,27 @@ class FDOCCScheduler(PairScheduler):
             for band in range(self.nbands):
                 committed = np.sort(members[cell_retry[:, band]])
                 n_comm = len(committed)
+                fresh = members[cell_ready[:, band]]
+                order = np.lexsort((fresh, -solo_value[fresh, band]))
+                ranked = fresh[order]
+                # Keep lower-priority groups available when a higher-priority UE
+                # has already taken a different band. Bound each search to four UEs.
+                batches = _rank_batches(ranked)
                 if n_comm == 0:
-                    fresh = members[cell_ready[:, band]]
-                    n_fresh = fresh.size
-                    if not n_fresh:
-                        continue
                     free[fresh] = True
-                    if n_fresh < 2:
-                        continue
-                    if n_fresh > _MAX_USERS:
-                        order = np.lexsort((fresh, -solo_value[fresh, band]))
-                        shortlist = np.sort(fresh[order[:_MAX_USERS]])
-                    else:
-                        shortlist = np.sort(fresh)
-                    size = len(shortlist)
-                    idx_t, rank_t, port_t = _UNLOCKED_TEMPLATES[size]
-                    sl = np.empty(size + 1, dtype=int)
-                    sl[:size] = shortlist
-                    sl[size] = -1
-                    m_blk = len(idx_t)
-                    band_vals.append(band)
-                    band_counts.append(m_blk)
-                    user_blocks.append(sl[idx_t])
-                    rank_blocks.append(rank_t)
-                    port_blocks.append(port_t)
-                    total += m_blk
+                    for shortlist in batches:
+                        size = len(shortlist)
+                        if size < 2:
+                            continue
+                        idx_t, rank_t, port_t = _UNLOCKED_TEMPLATES[size]
+                        sl = np.r_[shortlist, -1]
+                        m_blk = len(idx_t)
+                        band_vals.append(band)
+                        band_counts.append(m_blk)
+                        user_blocks.append(sl[idx_t])
+                        rank_blocks.append(rank_t)
+                        port_blocks.append(port_t)
+                        total += m_blk
                     continue
 
                 locked = {u: ports[u] for u in committed}
@@ -661,10 +718,7 @@ class FDOCCScheduler(PairScheduler):
                 loc_p.append(p0)
 
                 capacity = 4 - int(ranks[committed].sum())
-                if capacity and not np.any(ranks[committed] > 2):
-                    fresh = members[cell_ready[:, band]]
-                    order = np.lexsort((fresh, -solo_value[fresh, band]))
-                    shortlist = np.sort(fresh[order[:_MAX_USERS]])
+                for shortlist in batches if capacity > 0 else ():
                     free[shortlist] = True
                     for count in range(1, min(capacity, len(shortlist)) + 1):
                         for new in combinations(shortlist, count):
@@ -709,6 +763,10 @@ class FDOCCScheduler(PairScheduler):
 
     def allocate(self, receiver, history, eligible, retry, retry_rank, retry_port, offset_db, probe,
                  *, scheduled_retries=(), available_bits=None):
+        offset_db = np.asarray(offset_db)
+        if offset_db.shape == (self.users, 6):
+            # Older callers have no past ACK/NACK history for the new shared rank-3 context.
+            offset_db = np.pad(offset_db, ((0, 0), (0, 1)))
         use_cache = self._ensure_cache(receiver)
         retry = np.asarray(retry, dtype=bool)
         has_retry = retry.any(1)

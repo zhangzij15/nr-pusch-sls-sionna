@@ -60,22 +60,22 @@
       <rect x="28" y="165" width="742" height="72" rx="10" fill="#F0FDFA" stroke="#99F6E4" stroke-width="1.3" />
       <rect x="28" y="165" width="7" height="72" rx="3" fill="#0D9488" />
       <text x="48" y="188" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#134E4A">Tier 4 · Causal State, Prediction &amp; MAC Loop</text>
-      <text x="756" y="187" text-anchor="end" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="11" fill="#0F766E">Zero-Leakage Grants · Solo/Pair PF</text>
+      <text x="756" y="187" text-anchor="end" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="11" fill="#0F766E">Zero-Leakage Grants · 1–4 UE PF</text>
       <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#115E59">
-        <rect x="48" y="201" width="176" height="24" rx="6" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1" />
-        <text x="136" y="217" text-anchor="middle">CausalMuCovariance (256D)</text>
+        <rect x="48" y="201" width="170" height="24" rx="6" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1" />
+        <text x="133" y="217" text-anchor="middle">CausalMuCovariance (256D)</text>
 
-        <rect x="232" y="201" width="164" height="24" rx="6" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1" />
-        <text x="314" y="217" text-anchor="middle">MatchedPrediction (J0²)</text>
+        <rect x="226" y="201" width="156" height="24" rx="6" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1" />
+        <text x="304" y="217" text-anchor="middle">MatchedPrediction (J0²)</text>
 
-        <rect x="404" y="201" width="108" height="24" rx="6" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1" />
-        <text x="458" y="217" text-anchor="middle">PairScheduler</text>
+        <rect x="390" y="201" width="114" height="24" rx="6" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1" />
+        <text x="447" y="217" text-anchor="middle">Pair / FD-OCC PF</text>
 
-        <rect x="520" y="201" width="106" height="24" rx="6" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1" />
-        <text x="573" y="217" text-anchor="middle">6-Context OLLA</text>
+        <rect x="512" y="201" width="116" height="24" rx="6" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1" />
+        <text x="570" y="217" text-anchor="middle">6/7-Context OLLA</text>
 
-        <rect x="634" y="201" width="122" height="24" rx="6" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1" />
-        <text x="695" y="217" text-anchor="middle">4-Proc Chase HARQ</text>
+        <rect x="636" y="201" width="120" height="24" rx="6" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1" />
+        <text x="696" y="217" text-anchor="middle">4-Proc Chase HARQ</text>
       </g>
     </g>
 
@@ -180,8 +180,8 @@
       <rect x="812" y="278" width="332" height="62" rx="8" fill="#EEF2FF" stroke="#A5B4FC" stroke-width="1.2" />
       <rect x="822" y="291" width="30" height="36" rx="6" fill="#4F46E5" />
       <text x="837" y="313" text-anchor="middle" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">U2</text>
-      <text x="862" y="300" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#312E81">U-Slot Step 2 · PairScheduler &amp; OLLA</text>
-      <text x="862" y="318" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10.5" fill="#3730A3">Solo (R1–4) vs Pair (1,1..2,2) + OLLA MCS</text>
+      <text x="862" y="300" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#312E81">U-Slot Step 2 · PF Scheduler &amp; OLLA</text>
+      <text x="862" y="318" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10.5" fill="#3730A3">Solo (R1–4) vs MU (1–4 UE) + 6/7-Ctx OLLA</text>
       <text x="862" y="332" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="10" fill="#4F46E5">J0² Doppler aging · incremental Chase gain</text>
 
       <line x1="978" y1="340" x2="978" y2="354" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow-slate)" />

@@ -2,7 +2,7 @@
 import numpy as np
 import torch
 
-from .r19_dmrs import DOUBLE_DMRS_WIDE_PORTS, slot_data_layout
+from .r19_dmrs import double_grant_ports, slot_data_layout
 from .r19_mu_irc import _training_pilots, mu_pusch_sinr
 from .r19_mu_prediction import group_directions
 
@@ -71,8 +71,7 @@ def _active_ue_transmission(rx, slot, bands, ranks, starts, active, *, center_on
     layers = np.arange(4) < act_ranks[:, None]
     port = np.minimum(act_starts[:, None] + np.arange(4), 3)
     if dmrs_symbols == 2:
-        wide = act_ranks >= 3
-        port[wide] = DOUBLE_DMRS_WIDE_PORTS
+        port = double_grant_ports(act_ranks, act_starts)
     comb0 = (layers & (((port % 4) // 2) == 0)).any(axis=1)
     comb1 = (layers & (((port % 4) // 2) == 1)).any(axis=1)
     ue_comb = np.where(comb0 & comb1, 2, np.where(comb0, 0, np.where(comb1, 1, -1)))
@@ -167,19 +166,32 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
     cells, gb = np.divmod(groups, rx.band_count)
     n = len(groups)
     users, layer = np.nonzero(np.arange(4) < ranks[active, None])
-    local_ports = starts[active[users]] + layer
-    if (max(multiplicity) > 2 * dmrs_symbols or min(local_ports) < 0 or max(local_ports) >= 4 or
-            np.unique(inverse[users] * 4 + local_ports).size != users.size):
-        raise ValueError("overlapping or out-of-range same-sector MU DMRS ports")
-    wide = ranks[active] >= 3
-    if np.any(starts[active[ranks[active] == 2]] % 2) or np.any(starts[active[wide]] != 0):
-        raise ValueError("Type 1 DMRS requires one CDM pair for rank 2 and port start 0 for rank 3 or 4")
+    stream_starts = starts
     port_mapping = None
     if dmrs_symbols == 2:
-        if np.any(multiplicity[inverse[wide]] != 1):
-            raise ValueError("two-symbol DMRS requires a solo time-OCC set for rank 3 or 4")
-        port_mapping = np.tile(np.arange(4), (n, 1))
-        port_mapping[inverse[wide]] = DOUBLE_DMRS_WIDE_PORTS
+        physical = double_grant_ports(ranks[active], starts[active])[users, layer]
+        if (np.bincount(inverse[users]).max() > 4 or
+                np.unique(8 * inverse[users] + physical).size != users.size):
+            raise ValueError("overlapping or out-of-range same-sector MU DMRS ports or layers")
+        # Pack each UE's data columns contiguously into a four-layer receiver.
+        # The pilot correlator uses the actual 0..7 port carried by each column.
+        order = np.argsort(inverse, kind="stable")
+        ends = np.cumsum(ranks[active[order]])
+        _, first = np.unique(inverse[order], return_index=True)
+        offsets = ends - ranks[active[order]]
+        stream_starts = starts.copy()
+        stream_starts[active[order]] = offsets - np.repeat(offsets[first], multiplicity)
+        local_ports = stream_starts[active[users]] + layer
+        port_mapping = np.zeros((n, 4), dtype=int)
+        port_mapping[inverse[users], local_ports] = physical
+    else:
+        local_ports = starts[active[users]] + layer
+        if (max(multiplicity) > 2 or min(local_ports) < 0 or max(local_ports) >= 4 or
+                np.unique(inverse[users] * 4 + local_ports).size != users.size):
+            raise ValueError("overlapping or out-of-range same-sector MU DMRS ports")
+        wide = ranks[active] >= 3
+        if np.any(starts[active[ranks[active] == 2]] % 2) or np.any(starts[active[wide]] != 0):
+            raise ValueError("Type 1 DMRS requires one CDM pair for rank 2 and port start 0 for rank 3 or 4")
     port_mask = np.zeros((n, 4), dtype=bool)
     port_mask[inverse[users], local_ports] = True
 
@@ -219,7 +231,7 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
         tx = active[tx_pos]
         dest = selected[group]
         p, stream = np.nonzero(np.arange(4) < ranks[tx, None])
-        port = starts[tx[p]] + stream
+        port = stream_starts[tx[p]] + stream
         rows = (group[p] * rx.cells + rx.serving[tx[p]]) * 4 + port
         link_idx = torch.as_tensor(
             np.stack((cells[dest], tx, gb[dest], dest, tx_pos), axis=0),
@@ -334,12 +346,12 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
                 matched = {k: v[..., sample] for k, v in matched.items()}
                 measured = measured[..., sample]
             rx.mu_reference.extend(check_mu_reference(
-                rx, slot, gb[i], cells[i], active[bands[active] == gb[i]], ranks, starts,
+                rx, slot, gb[i], cells[i], active[bands[active] == gb[i]], ranks, stream_starts,
                 home_data, external_data, matched, 0, data_time=slot + (symbol + .5) / 14, scored_users=scored))
             if history is not None:
                 own = np.flatnonzero((group_ids == row) & np.isin(transmitters, scored))
                 rows = check_mu_oracle(rx, slot, cells[i], gb[i], transmitters[own], ranks,
-                                       starts, channels[tensor(own)], home_data[0], external_data[0], measured)
+                                       stream_starts, channels[tensor(own)], home_data[0], external_data[0], measured)
                 if sample is not None:
                     for row in rows:
                         row["data_symbol"] = int(symbol)

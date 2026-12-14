@@ -7,10 +7,17 @@ from 3GPP TS 38.211 V19.2.0 §6.3.1.5:
 - Table 6.3.1.5-6: 3 layers, 7 TPMIs (0..6)
 - Table 6.3.1.5-7: 4 layers, 5 TPMIs (0..4)
 
-Codebook subsets follow 3GPP TS 38.214 §6.1.1.1 / TS 38.331 ``codebookSubset``:
-- ``"nonCoherent"``: 4 / 6 / 1 / 1 TPMIs (12 total)
-- ``"partialAndNonCoherent"``: 12 / 14 / 3 / 3 TPMIs (32 total)
-- ``"fullyAndPartialAndNonCoherent"``: 28 / 22 / 7 / 5 TPMIs (62 total)
+Codebook candidate membership follows 3GPP TS 38.214 §6.1.1.1 / TS 38.212
+Table 7.3.1.1.2-2 & Table 7.3.1.1.2-2B (``codebookSubset`` x power mode):
+- ``full_power_mode="full"``:
+  - ``"nonCoherent"``: 0..3 / 0..5 / {0} / {0} (4 / 6 / 1 / 1 = 12 total)
+  - ``"partialAndNonCoherent"``: 0..11 / 0..13 / 0..2 / 0..2 (12 / 14 / 3 / 3 = 32 total)
+  - ``"fullyAndPartialAndNonCoherent"``: 0..27 / 0..21 / 0..6 / 0..4 (28 / 22 / 7 / 5 = 62 total)
+- ``full_power_mode="mode1"`` (TS 38.212 Table 7.3.1.1.2-2B ``fullpowerMode1``):
+  - ``"nonCoherent"``: {0, 1, 2, 3, 13} / 0..6 / {0, 1} / {0} (5 / 7 / 2 / 1 = 15 total)
+  - ``"partialAndNonCoherent"``: 0..15 / 0..13 / 0..2 / 0..2 (16 / 14 / 3 / 3 = 36 total)
+  - ``"fullyAndPartialAndNonCoherent"``: not configured with ``fullpowerMode1`` per
+    TS 38.214 §6.1.1.1 (rejected with ``ValueError``).
 
 Power scaling convention (3GPP TS 38.213 §7.1.1):
 In TS 38.211 §6.3.1.5, every active antenna port row of a raw precoding matrix
@@ -44,6 +51,7 @@ from functools import lru_cache
 import math
 import numbers
 
+import numpy as np
 import torch
 
 
@@ -55,11 +63,39 @@ CODEBOOK_SUBSETS = (
 
 FULL_POWER_MODES = ("full", "mode1")
 
-# Prefix counts per (subset, rank) from TS 38.211 §6.3.1.5 / TS 38.214 §6.1.1.1.
-_SUBSET_COUNTS = {
-    "nonCoherent": {1: 4, 2: 6, 3: 1, 4: 1},
-    "partialAndNonCoherent": {1: 12, 2: 14, 3: 3, 4: 3},
-    "fullyAndPartialAndNonCoherent": {1: 28, 2: 22, 3: 7, 4: 5},
+# Physical 3GPP TPMI IDs per (full_power_mode, subset) and rank (TS 38.212
+# Tables 7.3.1.1.2-2 & 7.3.1.1.2-2B; TS 38.214 §6.1.1.1).
+_CANDIDATE_TPMIS = {
+    ("full", "nonCoherent"): {
+        1: (0, 1, 2, 3),
+        2: (0, 1, 2, 3, 4, 5),
+        3: (0,),
+        4: (0,),
+    },
+    ("full", "partialAndNonCoherent"): {
+        1: tuple(range(12)),
+        2: tuple(range(14)),
+        3: (0, 1, 2),
+        4: (0, 1, 2),
+    },
+    ("full", "fullyAndPartialAndNonCoherent"): {
+        1: tuple(range(28)),
+        2: tuple(range(22)),
+        3: tuple(range(7)),
+        4: tuple(range(5)),
+    },
+    ("mode1", "nonCoherent"): {
+        1: (0, 1, 2, 3, 13),
+        2: tuple(range(7)),
+        3: (0, 1),
+        4: (0,),
+    },
+    ("mode1", "partialAndNonCoherent"): {
+        1: tuple(range(16)),
+        2: tuple(range(14)),
+        3: (0, 1, 2),
+        4: (0, 1, 2),
+    },
 }
 
 
@@ -197,6 +233,30 @@ _ACTIVE_PORTS = {
     rank: (table.abs().square().sum(dim=-1) > 0.0).sum(dim=-1).to(torch.int64)
     for rank, table in _RAW_TABLES.items()
 }
+_CANDIDATE_IDX_CPU = {
+    key: {
+        rank: torch.tensor(ids, dtype=torch.int64)
+        for rank, ids in by_rank.items()
+    }
+    for key, by_rank in _CANDIDATE_TPMIS.items()
+}
+
+# Read-only CPU lookup tables indexed by (rank - 1, physical_tpmi) for zero-sync
+# emitted power & headroom accounting in Receiver.
+_MAX_TPMI_COUNT = max(table.shape[0] for table in _RAW_TABLES.values())
+_PHYSICAL_RHO_TABLE = np.zeros((4, _MAX_TPMI_COUNT), dtype=np.int64)
+_MODE1_DELTA_DB_TABLE = np.full((4, _MAX_TPMI_COUNT), np.nan, dtype=np.float64)
+for _rank, _ports in _ACTIVE_PORTS.items():
+    _ports_np = _ports.numpy()
+    _n_tpmi = len(_ports_np)
+    _PHYSICAL_RHO_TABLE[_rank - 1, :_n_tpmi] = _ports_np
+    _MODE1_DELTA_DB_TABLE[_rank - 1, :_n_tpmi] = np.where(
+        _ports_np == 4,
+        0.0,
+        10.0 * np.log10(_ports_np.astype(np.float64) / 4.0),
+    )
+_PHYSICAL_RHO_TABLE.setflags(write=False)
+_MODE1_DELTA_DB_TABLE.setflags(write=False)
 
 
 def _validate_rank(rank):
@@ -209,7 +269,7 @@ def _validate_rank(rank):
 
 
 def _validate_subset(subset):
-    if subset not in _SUBSET_COUNTS:
+    if subset not in CODEBOOK_SUBSETS:
         raise ValueError(f"subset must be one of {CODEBOOK_SUBSETS}, got {subset!r}")
 
 
@@ -218,33 +278,59 @@ def _validate_power_mode(full_power_mode):
         raise ValueError(f"full_power_mode must be one of {FULL_POWER_MODES}, got {full_power_mode!r}")
 
 
-def active_ports(rank, subset="fullyAndPartialAndNonCoherent", *, device="cpu"):
+def validate_codebook_config(subset, full_power_mode):
+    """Validate ``(codebookSubset, full_power_mode)`` per 3GPP TS 38.214 §6.1.1.1."""
+    _validate_subset(subset)
+    _validate_power_mode(full_power_mode)
+    if (full_power_mode, subset) not in _CANDIDATE_TPMIS:
+        raise ValueError(
+            "full_power_mode='mode1' is not defined in 3GPP TS 38.212 / TS 38.214 for "
+            "codebook_subset='fullyAndPartialAndNonCoherent'; use 'partialAndNonCoherent' or 'nonCoherent'"
+        )
+
+
+@lru_cache(maxsize=None)
+def _cached_candidate_tpmis(rank, subset, full_power_mode, device_str):
+    return _CANDIDATE_IDX_CPU[(full_power_mode, subset)][rank].to(device=torch.device(device_str))
+
+
+def candidate_tpmis(rank, subset="fullyAndPartialAndNonCoherent", *,
+                    full_power_mode="full", device="cpu"):
+    """Return physical 3GPP TPMI IDs (shape ``[N_tpmi]``, ``int64``) for ``(rank, subset, full_power_mode)``."""
+    rank = _validate_rank(rank)
+    validate_codebook_config(subset, full_power_mode)
+    dev = torch.device(device)
+    return _cached_candidate_tpmis(rank, subset, full_power_mode, str(dev)).clone()
+
+
+def active_ports(rank, subset="fullyAndPartialAndNonCoherent", *,
+                 full_power_mode="full", device="cpu"):
     """Return number of non-zero antenna ports ``rho`` (shape ``[N_tpmi]``, int64)."""
     rank = _validate_rank(rank)
-    _validate_subset(subset)
-    count = _SUBSET_COUNTS[subset][rank]
-    return _ACTIVE_PORTS[rank][:count].to(device=device, copy=True)
+    validate_codebook_config(subset, full_power_mode)
+    cand_idx = _CANDIDATE_IDX_CPU[(full_power_mode, subset)][rank]
+    return _ACTIVE_PORTS[rank][cand_idx].to(device=device, copy=True)
 
 
 def raw_codebook_matrices(rank, *, subset="fullyAndPartialAndNonCoherent",
-                          device="cpu", dtype=torch.complex128):
+                          full_power_mode="full", device="cpu", dtype=torch.complex128):
     """Return verbatim 3GPP TS 38.211 §6.3.1.5 precoders ``W_raw`` (``[N_tpmi, 4, rank]``)."""
     rank = _validate_rank(rank)
-    _validate_subset(subset)
-    count = _SUBSET_COUNTS[subset][rank]
-    return _RAW_TABLES[rank][:count].to(device=device, dtype=dtype, copy=True)
+    validate_codebook_config(subset, full_power_mode)
+    cand_idx = _CANDIDATE_IDX_CPU[(full_power_mode, subset)][rank]
+    return _RAW_TABLES[rank][cand_idx].to(device=device, dtype=dtype, copy=True)
 
 
 @lru_cache(maxsize=None)
 def _cached_scaled_codebook(rank, subset, full_power_mode, device_str, dtype):
     """Cached internal read-only codebook tensor in the pipeline's ``W`` convention."""
-    count = _SUBSET_COUNTS[subset][rank]
-    raw = _RAW_TABLES[rank][:count]
+    cand_idx = _CANDIDATE_IDX_CPU[(full_power_mode, subset)][rank]
+    raw = _RAW_TABLES[rank][cand_idx]
     scale = math.sqrt(float(rank))
     if full_power_mode == "mode1":
         scaled = raw * scale
     else:
-        rho = _ACTIVE_PORTS[rank][:count].to(torch.float64)
+        rho = _ACTIVE_PORTS[rank][cand_idx].to(torch.float64)
         scaled = raw * (scale * torch.sqrt(4.0 / rho))[:, None, None]
     return scaled.to(device=torch.device(device_str), dtype=dtype)
 
@@ -262,8 +348,7 @@ def codebook_matrices(rank, *, subset="fullyAndPartialAndNonCoherent",
       full total radiated power ``P_PUSCH`` across the ``rho`` active ports.
     """
     rank = _validate_rank(rank)
-    _validate_subset(subset)
-    _validate_power_mode(full_power_mode)
+    validate_codebook_config(subset, full_power_mode)
     dev = torch.device(device)
     return _cached_scaled_codebook(rank, subset, full_power_mode, str(dev), dtype).clone()
 
@@ -291,15 +376,14 @@ def select_tpmi(gram, weights, prb_w_over_noise, *,
     rank_beams : torch.Tensor, shape ``[N, 4, 4, 4]``, ``torch.complex64``
         Selected TPMI precoder per ``(ue, rank - 1)``, zero-padded in columns ``>= rank``.
     tpmi_indices : torch.Tensor, shape ``[N, 4]``, ``torch.int64``
-        Selected TPMI index per ``(ue, rank - 1)``.
+        Selected physical 3GPP TPMI ID per ``(ue, rank - 1)``.
     scores : torch.Tensor, shape ``[N, 4]``, ``torch.float64``
         Maximized wideband weighted post-MMSE capacity (bits/s/Hz) per ``(ue, rank - 1)``.
     pred : torch.Tensor, shape ``[N, 4, 2, 4]``, ``torch.float32``
         Predicted post-MMSE layer SINR per ``(ue, rank - 1, subband, layer)``,
         zero-padded in layers ``>= rank`` to match ``Receiver.pred``.
     """
-    _validate_subset(subset)
-    _validate_power_mode(full_power_mode)
+    validate_codebook_config(subset, full_power_mode)
     if not torch.is_tensor(gram):
         gram = torch.as_tensor(gram)
     if gram.ndim != 4 or gram.shape[1:] != (2, 4, 4):
@@ -333,6 +417,7 @@ def select_tpmi(gram, weights, prb_w_over_noise, *,
 
     for r in (1, 2, 3, 4):
         cb = _cached_scaled_codebook(r, subset, full_power_mode, device_str, torch.complex128)
+        cand_ids = _cached_candidate_tpmis(r, subset, full_power_mode, device_str)
         scaled_gram = gram_c * (snr_prb / float(r))[:, None, None, None]
         # [N, M, 2, r, r] effective post-precoder Gram matrix scaled by P_PRB / (r * N_0).
         gram_r = cb.mH[None, :, None] @ scaled_gram[:, None] @ cb[None, :, None]
@@ -344,11 +429,11 @@ def select_tpmi(gram, weights, prb_w_over_noise, *,
         sinr = response / inverse.diagonal(dim1=-2, dim2=-1).real
         cap = ((torch.log1p(sinr) * inv_ln2).sum(dim=-1) * w_sub[:, None, :]).sum(dim=-1)
 
-        best_score, best_idx = cap.max(dim=1)
-        rank_beams[:, r - 1, :, :r] = cb[best_idx].to(torch.complex64)
-        tpmi_indices[:, r - 1] = best_idx
+        best_score, best_pos = cap.max(dim=1)
+        rank_beams[:, r - 1, :, :r] = cb[best_pos].to(torch.complex64)
+        tpmi_indices[:, r - 1] = cand_ids[best_pos]
         scores[:, r - 1] = best_score
-        pred[:, r - 1, :, :r] = sinr[ue_idx, best_idx].to(torch.float32)
+        pred[:, r - 1, :, :r] = sinr[ue_idx, best_pos].to(torch.float32)
 
     return rank_beams, tpmi_indices, scores, pred
 
@@ -356,6 +441,8 @@ def select_tpmi(gram, weights, prb_w_over_noise, *,
 __all__ = [
     "CODEBOOK_SUBSETS",
     "FULL_POWER_MODES",
+    "validate_codebook_config",
+    "candidate_tpmis",
     "active_ports",
     "raw_codebook_matrices",
     "codebook_matrices",

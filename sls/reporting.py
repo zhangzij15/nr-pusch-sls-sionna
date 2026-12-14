@@ -353,6 +353,21 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
                 "p95_mbps": q["p95"],
             }
 
+    power_extra = {}
+    if all("power_statistics_basis" in c for c in cases):
+        bases = {c["power_statistics_basis"] for c in cases}
+        if len(bases) != 1:
+            raise ValueError(f"Inconsistent power_statistics_basis across seeds: {sorted(bases)}")
+        power_extra["power_statistics_basis"] = next(iter(bases))
+    if all("power_capped_attempts" in c.get("measurement_counts", {}) for c in cases):
+        power_capped = sum(int(c["measurement_counts"]["power_capped_attempts"]) for c in cases)
+        power_extra["power_capped_attempts"] = power_capped
+        power_extra["power_capped_fraction"] = _ratio(power_capped, radio["all_attempts"])
+    if all("power_target_capped_attempts" in c.get("measurement_counts", {}) for c in cases):
+        target_capped = sum(int(c["measurement_counts"]["power_target_capped_attempts"]) for c in cases)
+        power_extra["power_target_capped_attempts"] = target_capped
+        power_extra["power_target_capped_fraction"] = _ratio(target_capped, radio["all_attempts"])
+
     zero_ues = int((rates == 0).sum())
     summary = {
         "traffic": traffic,
@@ -367,6 +382,7 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
         "system_mbps": float(rates.sum(axis=1).mean()),
         "system_mbps_per_seed": [float(v) for v in rates.sum(axis=1)],
         **radio,
+        **power_extra,
         "speed_groups": speed_groups,
         "per_seed": per_seed,
         **_optional_diagnostics(ordered, traffic),

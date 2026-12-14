@@ -11,6 +11,17 @@ from sls.r19_pf_admission import AdmissionCache
 
 
 class MuSchedulingTest(unittest.TestCase):
+    def test_high_rate_solo_competes_with_feasible_pair(self):
+        available = np.zeros((2, 5), dtype=bool)
+        available[:, 0] = True
+        solo = (available, np.full((2, 5), 4), np.broadcast_to([[16.], [.2]], (2, 5)))
+        paired = (available, np.ones((2, 5), int), np.broadcast_to([[8.5], [.2]], (2, 5)))
+        bands, ranks, _ = allocate_mu(solo, paired, np.ones(2), np.ones(2, bool),
+                                      np.zeros_like(available), np.array([[0, 1]]),
+                                      np.zeros(2, int), np.zeros(2, int))
+        np.testing.assert_array_equal(bands, [0, -1])
+        self.assertEqual(ranks[0], 4)
+
     def test_port_budget_and_solo_rank(self):
         n = 10
         ok = np.ones((n, 5), dtype=bool)

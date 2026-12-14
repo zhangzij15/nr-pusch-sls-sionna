@@ -12,38 +12,62 @@ from sionna.sys import PHYAbstraction
 
 DATA = Path(__file__).parent / "data" / "pusch_cb_awgn.json"
 MAX_BG2_CB_BITS = 3840
+_EXPECTED_GRANT_MCS = {
+    1: frozenset(range(3, 29)),
+    2: frozenset((3, 4, 5, 6, 7, 9, 28)),
+    3: frozenset((3, 4, 28)),
+    4: frozenset((3, 28)),
+}
 
 
-@lru_cache(maxsize=4)
-def measured_grant_profiles(re_per_prb=156):
-    """Independent AWGN fits for the three calibrated single-code-block grants."""
-    if (isinstance(re_per_prb, bool) or not isinstance(re_per_prb, (int, np.integer))
-            or int(re_per_prb) not in (156, 144)):
-        raise ValueError("Measured exact-grant PUSCH calibration exists only for 156 or 144 data RE/PRB")
-    re_per_prb = int(re_per_prb)
-    name = "r19_grant_awgn.json" if re_per_prb == 156 else "r19_grant_awgn_144.json"
-    data = json.loads((DATA.parent / name).read_text(encoding="utf8"))
-    profiles = tuple(data["curves"])
-    if sorted(row["mcs"] for row in profiles) != [4, 14, 19]:
-        raise ValueError("Incomplete exact-grant PUSCH calibration")
+@lru_cache(maxsize=1)
+def _edge_grant_curves():
+    return tuple(json.loads((DATA.parent / "r19_edge_awgn.json").read_text(encoding="utf8"))["curves"])
+
+
+@lru_cache(maxsize=8)
+def _measured_grant_profiles(re_per_prb, rank):
+    profiles = sorted((r for r in _edge_grant_curves() if r["re_per_prb"] == re_per_prb and r["rank"] == rank),
+                      key=lambda r: r["mcs"])
+    seen = set()
     for row in profiles:
-        if (row["coded_bits"] != 13 * re_per_prb * row["qm"] or row["cb_bits"] <= 0 or row["tbs_bits"] <= 0
+        if (row["mcs"] in seen or row["coded_bits"] != 13 * re_per_prb * rank * row["qm"]
+                or row["cb_bits"] <= 0 or row["tbs_bits"] <= 0 or row.get("num_cb", 1) <= 0
                 or not np.isfinite([row["midpoint_db"], row["logit_slope_per_db"]]).all()
                 or row["logit_slope_per_db"] <= 0):
-            raise ValueError(f"Invalid exact-grant PUSCH calibration for MCS {row['mcs']}")
-    return profiles
+            raise ValueError(f"Invalid exact-grant PUSCH calibration for rank {rank}, MCS {row['mcs']}")
+        seen.add(row["mcs"])
+    if seen != _EXPECTED_GRANT_MCS[rank]:
+        raise ValueError("Incomplete exact-grant PUSCH calibration")
+    return tuple(profiles)
+
+
+def measured_grant_profiles(re_per_prb=156, rank=1):
+    """Exact 13-PRB transport-block BLER fits for the requested data layout and rank."""
+    if isinstance(re_per_prb, (bool, np.bool_)) or not isinstance(re_per_prb, (int, np.integer)):
+        raise ValueError("Measured exact-grant PUSCH calibration exists only for 156 or 144 data RE/PRB")
+    re_val = int(re_per_prb)
+    if re_val not in (156, 144):
+        raise ValueError("Measured exact-grant PUSCH calibration exists only for 156 or 144 data RE/PRB")
+    if isinstance(rank, (bool, np.bool_)) or not isinstance(rank, (int, np.integer)):
+        raise ValueError("rank must be an integer in 1..4")
+    rank_val = int(rank)
+    if rank_val not in _EXPECTED_GRANT_MCS:
+        raise ValueError("rank must be an integer in 1..4")
+    return _measured_grant_profiles(re_val, rank_val)
 
 
 def measured_grant_mask(profile, mcs, cb_size, num_cb, tbs, coded_bits, layers=1):
     """Match a measured codeword exactly, using NumPy arrays or on-device tensors."""
-    return ((mcs == profile["mcs"]) & (layers == 1) & (num_cb == 1)
+    return ((mcs == profile["mcs"]) & (layers == profile.get("rank", 1)) & (num_cb == profile.get("num_cb", 1))
             & (cb_size == profile["cb_bits"]) & (tbs == profile["tbs_bits"])
             & (coded_bits == profile["coded_bits"]))
 
 
-@lru_cache(maxsize=1)
-def _anchors():
-    from .r19_low_mcs import DATA as qpsk_data
+@lru_cache(maxsize=2)
+def _load_anchors(re_per_prb):
+    from .r19_low_mcs import DATA as single, DATA_144 as double
+    qpsk_data = double if re_per_prb == 144 else single
     large = json.loads(DATA.read_text(encoding="utf8"))["curves"]
     seam = [row for row in json.loads(qpsk_data.read_text(encoding="utf8"))["curves"] if row["mcs"] == 3]
     result = {}
@@ -51,15 +75,22 @@ def _anchors():
         result.setdefault(row["mcs"], []).append(row)
     for mcs in range(3, 29):
         sizes = {row["cb_bits"] for row in result.get(mcs, ())}
-        expected = {1048, 2536, 3840} if mcs == 3 else ({3840, 4096, 8448} if mcs <= 22 else {3840, 8448})
+        seam_sizes = {944, 2344, 3840} if re_per_prb == 144 else {1048, 2536, 3840}
+        expected = seam_sizes if mcs == 3 else ({3840, 4096, 8448} if mcs <= 22 else {3840, 8448})
         if sizes != expected:
             raise ValueError(f"Incomplete measured PUSCH code-block calibration for MCS {mcs}")
     return result
 
 
-def source_support(mcs, native):
+def _anchors(re_per_prb=156):
+    if isinstance(re_per_prb, (bool, np.bool_)) or not isinstance(re_per_prb, (int, np.integer)):
+        raise ValueError("re_per_prb must be an integer")
+    return _load_anchors(144 if int(re_per_prb) == 144 else 156)
+
+
+def source_support(mcs, native, re_per_prb=156):
     """Measured sizes and SNRs. Values beyond these intervals are model extrapolations."""
-    rows = _anchors()[mcs]
+    rows = _anchors(re_per_prb)[mcs]
     original = [k for k in native["CBS"] if mcs != 3 or k <= 500]
     return (sorted(set(original) | {row["cb_bits"] for row in rows}),
             sorted(set(native["SNR_db"]) | {p[0] for row in rows for p in row["observations"]}))
@@ -88,7 +119,8 @@ def _extend_native_tail(curves, db, knots):
 class PuschTable1(PHYAbstraction):
     """Use one forward grid for selection, decoding, inverse lookup and cached admission."""
 
-    def __init__(self, eesm, device):
+    def __init__(self, eesm, device, re_per_prb=156):
+        self.re_per_prb = re_per_prb
         table = files("sionna.sys").joinpath("bler_tables", "PDSCH_table1.json")
         super().__init__(sinr_effective_fun=eesm, load_bler_tables_from=str(table),
                          snr_db_interp_min_max_delta=(-5., 60.01, .1), precision="single", device=device)
@@ -105,7 +137,7 @@ class PuschTable1(PHYAbstraction):
             edge = 500 if mcs == 3 else 2000
             edge_curve = np.array([np.interp(edge, sizes, col) for col in curve.T])
             anchors = {edge: edge_curve}
-            for row in _anchors()[mcs]:
+            for row in _anchors(self.re_per_prb)[mcs]:
                 if "cbler" in row:
                     x = [p[0] for p in row["observations"]]
                     anchors[row["cb_bits"]] = np.interp(db, x, row["cbler"], left=1., right=0.)
@@ -140,7 +172,7 @@ class PuschTable1(PHYAbstraction):
         # SNR cell even for the few nonmonotone small-CBS Monte Carlo rows.
         database = self._bler_table_interp_np
         inverse = np.full((*database.shape[:-1], len(self._blers_interp)), np.inf)
-        for mcs in _anchors():
+        for mcs in _anchors(self.re_per_prb):
             for size, row in enumerate(database[1, 0, mcs]):
                 first = np.searchsorted(-np.minimum.accumulate(row), -self._blers_interp)
                 valid = first < len(row)

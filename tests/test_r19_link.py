@@ -19,6 +19,35 @@ class R19BandLinkTest(unittest.TestCase):
         cls.band = BandLink(min_mcs=3)
         cls.phy = PuschTable1(EESM(sinr_eff_max_db=60., precision="double", device="cpu"), "cpu")
 
+    def test_13prb_calibration_matches_the_grant_and_uses_disjoint_crc_checks(self):
+        import hashlib
+        from sls.pusch_bler_table import DATA, measured_grant_profiles
+
+        raw = json.loads((DATA.parent / "r19_edge_awgn.json").read_text(encoding="utf8"))
+        script = Path(__file__).resolve().parents[1] / "tools" / "calibrate_r19_edge_bler.py"
+        self.assertEqual(raw["settings"]["source_sha256"], hashlib.sha256(script.read_bytes()).hexdigest())
+        self.assertEqual(len(raw["curves"]), 76)
+        for re in (144, 156):
+            for rank in (1, 2, 3, 4):
+                rows = {r["mcs"]: r for r in measured_grant_profiles(re, rank)}
+                for row in rows.values():
+                    self.assertEqual(row["coded_bits"], 13 * re * rank * row["qm"])
+                    self.assertEqual(row["rank"], rank)
+                    self.assertEqual(len(row["boundary_observations"]), 5)
+                    self.assertTrue(all(pt[2] >= 1024 for pt in row["boundary_observations"]))
+                    db, errors, n = row["holdout"]
+                    self.assertGreaterEqual(n, 1024)
+                    self.assertAlmostEqual(db, row["midpoint_db"] + np.log(9) / row["logit_slope_per_db"])
+                    # A broad statistical guard catches a return to near-certain failure.
+                    self.assertTrue(.04 < errors / n < .18)
+            rows1 = {r["mcs"]: r for r in measured_grant_profiles(re, 1)}
+            self.assertEqual(rows1[9]["bg"], "bg2")
+            self.assertEqual(rows1[28]["num_cb"], 2)
+        errs = sum(c["holdout"][1] for c in raw["curves"])
+        tot = sum(c["holdout"][2] for c in raw["curves"])
+        z = (errs / tot - 0.1) / np.sqrt(0.1 * 0.9 / tot)
+        self.assertLess(abs(z), 2.0)
+
     def test_bg1_grant_near_seam_uses_its_own_bler_curve(self):
         # A 24-PRB rank-one MCS 7 grant encodes a 3840-bit TB with a
         # 24-bit CRC, so its single 3864-bit block cannot use BG2.
@@ -37,11 +66,20 @@ class R19BandLinkTest(unittest.TestCase):
         from sls.r19_pf_admission import AdmissionCache
 
         phy = self.phy
-        path = Path(__file__).resolve().parents[1]/"sls/data/r19_grant_awgn.json"
-        profiles = json.loads(path.read_text(encoding="utf8"))["curves"]
-        self.assertEqual({p["mcs"] for p in profiles}, {4, 14, 19})
+        from sls.pusch_bler_table import measured_grant_profiles
+        expected_by_rank = {
+            1: set(range(3, 29)),
+            2: {3, 4, 5, 6, 7, 9, 28},
+            3: {3, 4, 28},
+            4: {3, 28},
+        }
+        profiles = sum((measured_grant_profiles(156, r) for r in (1, 2, 3, 4)), ())
+        for r, mcs_set in expected_by_rank.items():
+            self.assertEqual({p["mcs"] for p in profiles if p.get("rank", 1) == r}, mcs_set)
         for minimum in (0, 3):
             link = BandLink((13, 65, 13), min_mcs=minimum)
+            self.assertTrue(link._can_bsearch)
+            self.assertTrue(link._upper_intervals)
             sizes = torch.tensor(link.cb_size[..., 3-minimum:])
             size_idx = phy.get_idx_from_grid(sizes, "cbs").long()
             original = phy.bler_table_interp[1, 0, torch.arange(3, 29), size_idx, :]
@@ -51,20 +89,21 @@ class R19BandLinkTest(unittest.TestCase):
             admission = AdmissionCache(link)
             for profile in profiles:
                 mcs = profile["mcs"]
+                rank = profile.get("rank", 1)
                 slope = profile["logit_slope_per_db"]
                 midpoint = profile["midpoint_db"]
                 for band in (0, 2):
-                    expected[band, 0, mcs-3] = True
-                    edge = float(admission.thresholds[band, 0, mcs-minimum])
+                    expected[band, rank - 1, mcs-3] = True
+                    edge = float(admission.thresholds[band, rank - 1, mcs-minimum])
                     db = np.rint(10*np.log10(edge)/link.snr_step)*link.snr_step
                     levels = np.arange(-2, 3)*link.snr_step+db
                     gamma = np.broadcast_to(10**(levels[:, None, None]/10), (5, 2, 4))
-                    actual, _ = link.probability(gamma, np.full(5, band), np.ones(5, int), np.full(5, mcs))
+                    actual, _ = link.probability(gamma, np.full(5, band), np.full(5, rank), np.full(5, mcs))
                     measured = 1/(1+np.exp((levels-midpoint)*slope))
                     np.testing.assert_allclose(actual, measured, rtol=1e-6)
                     np.testing.assert_array_equal(actual <= link.target, 10**(levels/10) >= edge)
                     neighbors = np.array([np.nextafter(edge, 0.), edge, np.nextafter(edge, np.inf)])[:, None]
-                    probs = link._prob(neighbors, np.full(3, band), np.ones(3, int), np.array([[mcs-minimum]]))
+                    probs = link._prob(neighbors, np.full(3, band), np.full(3, rank), np.array([[mcs-minimum]]))
                     np.testing.assert_array_equal(probs[:, 0] <= link.target, [False, True, True])
             np.testing.assert_array_equal(changed, expected)
 
@@ -272,3 +311,101 @@ class R19FullTableTest(unittest.TestCase):
             x, y = low_mcs_curve(m, int(cb), int(e))
             success *= (1. - np.interp(db, x, y, left=1., right=0.)) ** n
         np.testing.assert_allclose(p, 1. - success, atol=1.e-12)
+
+    def test_double_dmrs_multirank_measured_grants_and_3d_lookup(self):
+        from sls.link_adapt import LinkAdapter
+        from sls.pusch_bler_table import _anchors, _load_anchors, measured_grant_profiles, source_support, tbler_from_cbler
+        from sls.pusch_low_lookup import MeasuredGrantLookup
+        from sls.r19_pf_admission import AdmissionCache
+
+        expected_by_rank = {
+            1: set(range(3, 29)),
+            2: {3, 4, 5, 6, 7, 9, 28},
+            3: {3, 4, 28},
+            4: {3, 28},
+        }
+        profiles = sum((measured_grant_profiles(144, r) for r in (1, 2, 3, 4)), ())
+        for r, mcs_set in expected_by_rank.items():
+            self.assertEqual({p["mcs"] for p in profiles if p.get("rank", 1) == r}, mcs_set)
+        # Warm cache for (156, 1) first to ensure bool rank=True cannot hit cache via True == 1.
+        self.assertEqual(len(measured_grant_profiles(156, 1)), 26)
+        self.assertEqual(len(measured_grant_profiles(np.uint8(144), np.uint8(1))), 26)
+        self.assertEqual(len(measured_grant_profiles(np.uint8(156), np.uint8(2))), 7)
+        for bad_re in (True, False, 144.0, "144", 0, 120):
+            with self.assertRaises(ValueError):
+                measured_grant_profiles(bad_re, 1)
+        for bad_rank in (True, False, 0, 5, -1, 1.0, "1"):
+            with self.assertRaises(ValueError):
+                measured_grant_profiles(156, bad_rank)
+
+        eesm = EESM(sinr_eff_max_db=60., precision="double", device="cpu")
+        phy144 = PuschTable1(eesm, "cpu", 144)
+        for minimum in (0, 3):
+            link = BandLink((13, 65, 13), min_mcs=minimum, dmrs_symbols=2)
+            self.assertTrue(link._can_bsearch)
+            self.assertTrue(link._upper_intervals)
+            sizes = torch.tensor(link.cb_size[..., 3 - minimum:])
+            size_idx = phy144.get_idx_from_grid(sizes, "cbs").long()
+            original = phy144.bler_table_interp[1, 0, torch.arange(3, 29), size_idx, :]
+            original = tbler_from_cbler(original, torch.tensor(link.num_cb[..., 3 - minimum:, None])).numpy()
+            changed = (link.tbler != original).any(-1)
+            expected = np.zeros_like(changed)
+            admission = AdmissionCache(link)
+            for profile in profiles:
+                mcs = profile["mcs"]
+                rank = profile.get("rank", 1)
+                slope = profile["logit_slope_per_db"]
+                midpoint = profile["midpoint_db"]
+                for band in (0, 2):
+                    expected[band, rank - 1, mcs - 3] = True
+                    edge = float(admission.thresholds[band, rank - 1, mcs - minimum])
+                    db = np.rint(10 * np.log10(edge) / link.snr_step) * link.snr_step
+                    levels = np.arange(-2, 3) * link.snr_step + db
+                    gamma = np.broadcast_to(10**(levels[:, None, None] / 10), (5, 2, 4))
+                    actual, _ = link.probability(gamma, np.full(5, band), np.full(5, rank), np.full(5, mcs))
+                    measured = 1 / (1 + np.exp((levels - midpoint) * slope))
+                    np.testing.assert_allclose(actual, measured, rtol=1e-6)
+                    neighbors = np.array([np.nextafter(edge, 0.), edge, np.nextafter(edge, np.inf)])[:, None]
+                    probs = link._prob(neighbors, np.full(3, band), np.full(3, rank), np.array([[mcs - minimum]]))
+                    np.testing.assert_array_equal(probs[:, 0] <= link.target, [False, True, True])
+            np.testing.assert_array_equal(changed, expected)
+
+        # source_support respects re_per_prb and _anchors normalizes non-144 inputs before caching.
+        native_mcs3 = phy144.bler_table["category"][1]["index"][1]["MCS"][3]
+        sizes_156, _ = source_support(3, native_mcs3, re_per_prb=156)
+        sizes_144, _ = source_support(3, native_mcs3, re_per_prb=144)
+        self.assertTrue({1048, 2536, 3840}.issubset(sizes_156))
+        self.assertTrue({944, 2344, 3840}.issubset(sizes_144))
+        self.assertNotIn(944, sizes_156)
+        self.assertNotIn(1048, sizes_144)
+        _load_anchors.cache_clear()
+        _anchors(156)
+        _anchors(144)
+        before = _load_anchors.cache_info()
+        self.assertIs(_anchors(132), _anchors(156))
+        after = _load_anchors.cache_info()
+        self.assertEqual(after.misses, before.misses)
+        self.assertEqual(after.currsize, 2)
+
+        # 3D MeasuredGrantLookup prevents cross-rank collision at equal prbs * layers (26/39/52 PRBs).
+        adapter52 = LinkAdapter(SimConfig(num_prbs=52, re_per_prb=156, min_mcs=0))
+        self.assertEqual(adapter52.measured_grants.fit_ids.ndim, 3)
+        self.assertEqual(adapter52.measured_grants.fit_ids.shape[0], 1)
+        self.assertEqual(int((adapter52.measured_grants.fit_ids != 0).sum()), 26)
+        order, _ = decode_mcs_index(adapter52.mcs, table_index=1, is_pusch=True,
+                                    transform_precoding=False, device="cpu")
+        coded = order[None, :] * torch.arange(53, dtype=torch.int32)[:, None] * 156
+        lookup4 = MeasuredGrantLookup(0, adapter52.mcs, adapter52.cb_size, adapter52.num_cb,
+                                      adapter52.tbs, coded, re_per_prb=156)
+        self.assertEqual(lookup4.fit_ids.shape, (4, 53, 29))
+        self.assertEqual(int((lookup4.fit_ids[0] != 0).sum()), 26)
+        self.assertEqual(int((lookup4.fit_ids[1] != 0).sum()), 7)
+        self.assertEqual(int((lookup4.fit_ids[2] != 0).sum()), 3)
+        self.assertEqual(int((lookup4.fit_ids[3] != 0).sum()), 2)
+        for rank, unit, mcs in ((2, 26, 4), (2, 26, 6), (2, 26, 28), (3, 39, 4), (4, 52, 3), (4, 52, 28)):
+            self.assertEqual(int(lookup4.fit_ids[0, unit, mcs]), 0)
+            self.assertGreater(int(lookup4.fit_ids[rank - 1, unit, mcs]), 0)
+        for bad_layers in (True, False, 0, 5, 2.0):
+            with self.assertRaises(ValueError):
+                MeasuredGrantLookup(0, adapter52.mcs, adapter52.cb_size, adapter52.num_cb,
+                                    adapter52.tbs, coded, re_per_prb=156, max_layers=bad_layers)

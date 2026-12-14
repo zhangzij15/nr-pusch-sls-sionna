@@ -7,32 +7,43 @@ from .pusch_bler_table import measured_grant_mask, measured_grant_profiles, tble
 
 
 class MeasuredGrantLookup:
-    """Index exact (MCS, K, E) fits once for each supported resource allocation."""
+    """Index exact (rank, MCS, K, E) fits once for each supported resource allocation."""
 
-    def __init__(self, min_mcs, candidates, cb_sizes, num_cb, tbs, coded_bits, re_per_prb=156):
-        if (isinstance(re_per_prb, bool) or not isinstance(re_per_prb, (int, np.integer))
+    def __init__(self, min_mcs, candidates, cb_sizes, num_cb, tbs, coded_bits, re_per_prb=156, max_layers=4):
+        if (isinstance(re_per_prb, (bool, np.bool_)) or not isinstance(re_per_prb, (int, np.integer))
                 or int(re_per_prb) <= 0):
             raise ValueError("re_per_prb must be a positive integer")
+        if (isinstance(max_layers, (bool, np.bool_)) or not isinstance(max_layers, (int, np.integer))
+                or not 1 <= int(max_layers) <= 4):
+            raise ValueError("max_layers must be an integer in 1..4")
         self.min_mcs = min_mcs
         self.re_per_prb = int(re_per_prb)
-        self.fit_ids = torch.zeros_like(cb_sizes, dtype=torch.long)
+        self.max_layers = int(max_layers)
+        self.fit_ids = torch.zeros((self.max_layers, *cb_sizes.shape), dtype=torch.long, device=cb_sizes.device)
         # ID zero denotes an uncalibrated grant. Finite dummy parameters keep
         # the batched lookup on-device without synchronizing to test a mask.
         midpoints, slopes = [0.], [1.]
-        profiles = measured_grant_profiles(self.re_per_prb) if self.re_per_prb in (156, 144) else ()
+        profiles = (tuple(row for rank in range(1, self.max_layers + 1)
+                          for row in measured_grant_profiles(self.re_per_prb, rank))
+                    if self.re_per_prb in (156, 144) else ())
+        self.profile_ranks = torch.tensor([0] + [r.get("rank", 1) for r in profiles], device=cb_sizes.device)
         for i, row in enumerate(profiles, start=1):
-            mask = measured_grant_mask(row, candidates, cb_sizes, num_cb, tbs, coded_bits)
-            self.fit_ids = torch.where(mask, i, self.fit_ids)
+            rank = row.get("rank", 1)
+            mask = measured_grant_mask(row, candidates, cb_sizes, num_cb, tbs, coded_bits, rank)
+            self.fit_ids[rank - 1] = torch.where(mask, i, self.fit_ids[rank - 1])
             midpoints.append(row["midpoint_db"])
             slopes.append(row["logit_slope_per_db"])
         self.midpoints = torch.tensor(midpoints, dtype=torch.float64, device=cb_sizes.device)
         self.slopes = torch.tensor(slopes, dtype=torch.float64, device=cb_sizes.device)
 
     def apply(self, base, mcs, units, effective, layers):
-        fit = self.fit_ids[units.long(), (mcs - self.min_mcs).long()]
+        layer_idx = layers.long() - 1
+        in_range = (layer_idx >= 0) & (layer_idx < self.max_layers)
+        safe_layer = layer_idx.clamp(0, self.max_layers - 1)
+        fit = torch.where(in_range, self.fit_ids[safe_layer, units.long(), (mcs - self.min_mcs).long()], 0)
         db = 10 * torch.log10(effective.double())
         measured = torch.sigmoid((self.midpoints[fit] - db) * self.slopes[fit])
-        return torch.where((fit != 0) & (layers == 1), measured.to(base.dtype), base)
+        return torch.where((fit != 0) & (layers == self.profile_ranks[fit]), measured.to(base.dtype), base)
 
 
 class LowMCSLookup:

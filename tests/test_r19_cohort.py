@@ -33,6 +33,27 @@ class FixedLink:
 
 
 class MeasurementCohortTest(unittest.TestCase):
+    def test_radiated_power_is_distinct_from_capped_target(self):
+        class CodebookRadio(Radio):
+            precoding = "codebook"
+
+            def emitted_power_dbm(self, users, bands, ranks):
+                active_ports = np.array([1, 2, 4])[users]
+                return self.power_dbm[users, bands] + 10 * np.log10(active_ports / 4)
+
+        cfg = replace(NETWORK, num_rings=0, users_per_sector=1)
+        case = TrafficCase("full_buffer", 42, np.arange(3), 0, 5, network=cfg)
+        link = FixedLink()
+        link.failure = 0.
+        case.transmit(4, 0, CodebookRadio(), link)
+        result = case.result()
+        self.assertEqual(result["measurement_counts"]["power_capped_attempts"], 1)
+        self.assertEqual(result["measurement_counts"]["power_target_capped_attempts"], 3)
+        np.testing.assert_array_equal(result["ue_initial_capped_count"], [0, 0, 1])
+        np.testing.assert_array_equal(result["ue_initial_target_capped_count"], [1, 1, 1])
+        np.testing.assert_allclose(result["ue_initial_power_dbm_sum"], 17 + 10 * np.log10([.25, .5, 1]))
+        np.testing.assert_allclose(result["ue_initial_target_dbm_sum"], [17.] * 3)
+
     def test_simulation_rejects_configurations_conflicting_with_fixed_calendar_and_link(self):
         for change in (dict(tdd_pattern="DDU"), dict(scs_hz=15000), dict(num_prbs=256),
                        dict(re_per_prb=144), dict(scheduler="rr"), dict(link_adaptation="illa"),
@@ -195,3 +216,19 @@ class MeasurementCohortTest(unittest.TestCase):
         self.assertEqual(sum(r["nacks"] for r in row["harq_rounds"]), 24)
         self.assertEqual(row["ue_attempt_rank_counts"], [[9,0,0,0]]*3)
         self.assertEqual(row["ue_initial_rank_counts"], [[3,0,0,0]]*3)
+
+    def test_simulation_hash_tracks_pf_admission_when_mu_irc_enabled(self):
+        from pathlib import Path
+        from sls.engine import simulation_hash
+
+        orig_read = Path.read_bytes
+
+        def mutate_pf_admission(path_self):
+            data = orig_read(path_self)
+            return data + b"\n# probe" if path_self.name == "r19_pf_admission.py" else data
+
+        h_mu = simulation_hash(False, True, "fixed_nmse", "single_user", 0)
+        h_su = simulation_hash(False, False, "fixed_nmse", "single_user", 0)
+        with patch.object(Path, "read_bytes", mutate_pf_admission):
+            self.assertNotEqual(simulation_hash(False, True, "fixed_nmse", "single_user", 0), h_mu)
+            self.assertEqual(simulation_hash(False, False, "fixed_nmse", "single_user", 0), h_su)

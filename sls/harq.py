@@ -105,14 +105,20 @@ class HarqManager:
                 continue
             eligible[ue] = False
             group = 15
-            if spatial_retries and fd_occ and (
-                    tb.rank == 1 and tb.dmrs_port_start not in (0, 1, 2, 3)
-                    or tb.rank == 2 and tb.dmrs_port_start not in (0, 2)
-                    or tb.rank in (3, 4) and tb.dmrs_port_start != 0):
-                raise ValueError("invalid FD-OCC port reservation")
-            if spatial_retries and tb.rank in (1, 2):
-                width = (1 << tb.rank) - 1 if fd_occ else 3
-                group = width << tb.dmrs_port_start
+            if fd_occ and spatial_retries:
+                from .r19_dmrs import DOUBLE_GRANT_MASK
+                group = DOUBLE_GRANT_MASK.get(tb.rank, {}).get(tb.dmrs_port_start)
+                if group is None:
+                    raise ValueError("invalid FD-OCC port reservation")
+                # Eight pilot sequences are available, but the receiver supports four layers.
+                if any(int(mask | group).bit_count() > 4 for mask in busy[sector, tb.prbs]):
+                    continue
+            elif spatial_retries and tb.rank in (1, 2):
+                if (isinstance(tb.dmrs_port_start, bool)
+                        or not isinstance(tb.dmrs_port_start, (int, np.integer))
+                        or tb.dmrs_port_start not in (0, 2)):
+                    raise ValueError("invalid single-symbol spatial retry port reservation")
+                group = 3 << tb.dmrs_port_start
             if ue in self._retries or (busy[sector, tb.prbs] & group).any():
                 continue
             self._retries[ue] = tb

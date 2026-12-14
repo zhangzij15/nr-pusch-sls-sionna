@@ -10,6 +10,7 @@ from sls.r19_ul_codebook import (
     CODEBOOK_SUBSETS,
     FULL_POWER_MODES,
     active_ports,
+    candidate_tpmis,
     codebook_matrices,
     raw_codebook_matrices,
     select_tpmi,
@@ -65,39 +66,127 @@ def test_counts_subset_nesting_and_immutability():
     assert sum(EXPECTED_COUNTS["partialAndNonCoherent"].values()) == 32
     assert sum(EXPECTED_COUNTS["nonCoherent"].values()) == 12
 
-    for mode in FULL_POWER_MODES:
-        for rank in (1, 2, 3, 4):
-            full_cb = codebook_matrices(
-                rank, subset="fullyAndPartialAndNonCoherent",
-                full_power_mode=mode, dtype=torch.complex128,
-            )
-            part_cb = codebook_matrices(
-                rank, subset="partialAndNonCoherent",
-                full_power_mode=mode, dtype=torch.complex128,
-            )
-            non_cb = codebook_matrices(
-                rank, subset="nonCoherent",
-                full_power_mode=mode, dtype=torch.complex128,
-            )
-            assert full_cb.shape == (EXPECTED_COUNTS["fullyAndPartialAndNonCoherent"][rank], 4, rank)
-            assert part_cb.shape == (EXPECTED_COUNTS["partialAndNonCoherent"][rank], 4, rank)
-            assert non_cb.shape == (EXPECTED_COUNTS["nonCoherent"][rank], 4, rank)
-            assert torch.equal(non_cb, part_cb[: non_cb.shape[0]])
-            assert torch.equal(part_cb, full_cb[: part_cb.shape[0]])
+    for rank in (1, 2, 3, 4):
+        full_cb = codebook_matrices(
+            rank, subset="fullyAndPartialAndNonCoherent",
+            full_power_mode="full", dtype=torch.complex128,
+        )
+        part_cb = codebook_matrices(
+            rank, subset="partialAndNonCoherent",
+            full_power_mode="full", dtype=torch.complex128,
+        )
+        non_cb = codebook_matrices(
+            rank, subset="nonCoherent",
+            full_power_mode="full", dtype=torch.complex128,
+        )
+        assert full_cb.shape == (EXPECTED_COUNTS["fullyAndPartialAndNonCoherent"][rank], 4, rank)
+        assert part_cb.shape == (EXPECTED_COUNTS["partialAndNonCoherent"][rank], 4, rank)
+        assert non_cb.shape == (EXPECTED_COUNTS["nonCoherent"][rank], 4, rank)
+        assert torch.equal(non_cb, part_cb[: non_cb.shape[0]])
+        assert torch.equal(part_cb, full_cb[: part_cb.shape[0]])
 
-            # Returned tensors must be isolated copies (caller mutation cannot corrupt cache).
-            snapshot = full_cb.clone()
-            full_cb.zero_()
-            fresh = codebook_matrices(
-                rank, subset="fullyAndPartialAndNonCoherent",
-                full_power_mode=mode, dtype=torch.complex128,
-            )
-            assert torch.equal(fresh, snapshot)
+        # Returned tensors must be isolated copies (caller mutation cannot corrupt cache).
+        snapshot = full_cb.clone()
+        full_cb.zero_()
+        fresh = codebook_matrices(
+            rank, subset="fullyAndPartialAndNonCoherent",
+            full_power_mode="full", dtype=torch.complex128,
+        )
+        assert torch.equal(fresh, snapshot)
 
-            # numpy integer rank is accepted cleanly.
-            assert codebook_matrices(np.int64(rank)).shape == (
-                EXPECTED_COUNTS["fullyAndPartialAndNonCoherent"][rank], 4, rank
-            )
+        # numpy integer rank is accepted cleanly.
+        assert codebook_matrices(np.int64(rank)).shape == (
+            EXPECTED_COUNTS["fullyAndPartialAndNonCoherent"][rank], 4, rank
+        )
+
+
+def test_mode1_signalled_tpmis_and_scaling():
+    subsets = {
+        "partialAndNonCoherent": [range(16), range(14), range(3), range(3)],
+        "nonCoherent": [(0, 1, 2, 3, 13), range(7), (0, 1), (0,)],
+    }
+    for subset, ranks in subsets.items():
+        for rank, ids in enumerate(ranks, 1):
+            ids = list(ids)
+            assert candidate_tpmis(rank, subset, full_power_mode="mode1").tolist() == ids
+            actual = codebook_matrices(rank, subset=subset, full_power_mode="mode1", dtype=torch.complex128)
+            torch.testing.assert_close(actual, math.sqrt(rank) * raw_codebook_matrices(rank)[ids])
+    with pytest.raises(ValueError):
+        codebook_matrices(1, subset="fullyAndPartialAndNonCoherent", full_power_mode="mode1")
+
+
+def test_mode1_restores_four_port_beams_and_reports_radiated_power():
+    from sls.r19_receiver import Receiver
+
+    weights = torch.full((1, 2), 0.5, dtype=torch.float64)
+    for subset, expected, channel in (
+        ("partialAndNonCoherent", 12, [1, 1, 1, 1]),
+        ("nonCoherent", 13, [1, 1, -1j, -1j]),
+    ):
+        h = torch.tensor(channel, dtype=torch.complex128).view(1, 1, 1, 4)
+        gram = (h.mH @ h).expand(1, 2, 4, 4)
+        _, ids, _, sinr = select_tpmi(gram, weights, torch.ones(1), subset=subset, full_power_mode="mode1")
+        assert ids[0, 0].item() == expected
+        torch.testing.assert_close(sinr[0, 0, :, 0], torch.full((2,), 4.0))
+
+    rx = Receiver.__new__(Receiver)
+    rx.users, rx.band_count = 3, 1
+    rx.precoding, rx.full_power_mode = "codebook", "mode1"
+    rx.power_dbm = np.full((3, 1), 17.0)
+    rx.tpmi = np.zeros((3, 1, 4), dtype=int)
+    rx.tpmi[:, 0, 0] = [0, 4, 12]
+    actual = rx.emitted_power_dbm([0, 1, 2], [0, 0, 0], [1, 1, 1])
+    np.testing.assert_allclose(actual, 17.0 + 10 * np.log10([0.25, 0.5, 1.0]), atol=1e-12)
+
+
+def test_has_rank_headroom_bounds_and_rank3_weakest_layer():
+    from sls.r19_receiver import Receiver
+
+    rx = Receiver.__new__(Receiver)
+    rx.users, rx.band_count = 4, 2
+    rx.precoding, rx.full_power_mode = "codebook", "mode1"
+    # Rank-1 TPMIs: 0 (rho=1, p=1/4), 4 (rho=2, p=1/2), 12 (rho=4, p=1), 13 (rho=4, p=1)
+    # Rank-3 TPMIs: 0 (rho=3, layers [1/4,1/4,1/4]), 1 & 2 (rho=4, layers [1/2,1/4,1/4]),
+    #               3 (rho=4, layers [1/3,1/3,1/3])
+    rx.tpmi = np.zeros((4, 2, 4), dtype=np.int64)
+    rx.tpmi[:, 0, 0] = [0, 4, 12, 13]
+    rx.tpmi[:, 0, 2] = [1, 1, 2, 3]
+    rx.tpmi[:, 1, 0] = [12, 4, 0, 13]
+    rx.tpmi[:, 1, 2] = [1, 2, 0, 3]
+
+    # Required dB for rank 3 relative to rank 1:
+    # UE 0 band 0: p1=1/4, p3_min=1/4 (TPMI 1) -> 0 dB (even negative headroom passes)
+    # UE 1 band 0: p1=1/2, p3_min=1/4 (TPMI 1) -> 3.0103 dB (NOT mean 1.76 dB!)
+    # UE 2 band 0: p1=1.0, p3_min=1/4 (TPMI 2) -> 6.0206 dB (NOT mean 4.77 dB!)
+    # UE 3 band 0: p1=1.0, p3_min=1/3 (TPMI 3) -> 4.7712 dB
+    rx.headroom_db = np.array([
+        [-5.0, 5.5],   # band 0: 0 dB needed -> True; band 1: 6.02 dB needed -> False
+        [2.5, 3.1],    # band 0: 3.01 dB needed -> False (mean would wrongly pass!); band 1: 3.01 dB -> True
+        [5.5, -1.0],   # band 0: 6.02 dB needed -> False (mean 4.77 would wrongly pass!); band 1: 0 dB -> True
+        [5.0, 4.5],    # band 0: 4.77 dB needed -> True; band 1: 4.77 dB needed -> False
+    ], dtype=np.float64)
+    expected = np.array([
+        [True, False],
+        [False, True],
+        [False, True],
+        [True, False],
+    ], dtype=bool)
+    np.testing.assert_array_equal(rx.has_rank_headroom(3), expected)
+    np.testing.assert_array_equal(rx.has_rank_headroom(3, [0, 1, 2, 3], [0, 0, 0, 0]), expected[:, 0])
+    np.testing.assert_array_equal(rx.has_rank_headroom(3, [0, 1, 2, 3], [1, 1, 1, 1]), expected[:, 1])
+
+    # Exact threshold crossing at 6.0206 dB for Rank-3 TPMI 1/2 from 4-port Rank-1.
+    rx.headroom_db[2, 0] = 10.0 * math.log10(4.0) + 1e-9
+    assert bool(rx.has_rank_headroom(3, [2], [0])[0]) is True
+    rx.headroom_db[2, 0] = 10.0 * math.log10(4.0) - 1e-9
+    assert bool(rx.has_rank_headroom(3, [2], [0])[0]) is False
+
+    # Bounds checks match emitted_power_dbm: reject negative and out-of-range indices.
+    for bad_u, bad_b in (([-1], [0]), ([4], [0]), ([0], [-1]), ([0], [2])):
+        with pytest.raises(ValueError):
+            rx.has_rank_headroom(2, bad_u, bad_b)
+        with pytest.raises(ValueError):
+            rx.has_rank_headroom(1, bad_u, bad_b)
 
 
 def test_invalid_arguments_raise():
@@ -131,7 +220,7 @@ def test_invalid_arguments_raise():
 
 
 def test_verbatim_match_sionna_ts38211():
-    """Cross-check all 62 raw and mode1 matrices verbatim against Sionna TS 38.211 tables."""
+    """Cross-check all 62 raw matrices and the signalled mode1 matrices verbatim against Sionna TS 38.211 tables."""
     sionna_nr = pytest.importorskip("sionna.phy.nr")
     PUSCHConfig = sionna_nr.PUSCHConfig
 
@@ -139,7 +228,7 @@ def test_verbatim_match_sionna_ts38211():
     for rank in (1, 2, 3, 4):
         raw = raw_codebook_matrices(rank, dtype=torch.complex128).numpy()
         mode1 = codebook_matrices(
-            rank, full_power_mode="mode1", dtype=torch.complex128
+            rank, subset="partialAndNonCoherent", full_power_mode="mode1", dtype=torch.complex128
         ).numpy()
         n_tpmi = EXPECTED_COUNTS["fullyAndPartialAndNonCoherent"][rank]
         assert raw.shape == (n_tpmi, 4, rank)
@@ -156,9 +245,10 @@ def test_verbatim_match_sionna_ts38211():
             assert np.max(np.abs(raw[tpmi] - ref)) < 1e-15, (
                 f"raw mismatch at rank={rank}, tpmi={tpmi}"
             )
-            assert np.max(np.abs(mode1[tpmi] / math.sqrt(rank) - ref)) < 1e-15, (
-                f"mode1/sqrt(r) mismatch at rank={rank}, tpmi={tpmi}"
-            )
+            if tpmi < len(mode1):
+                assert np.max(np.abs(mode1[tpmi] / math.sqrt(rank) - ref)) < 1e-15, (
+                    f"mode1/sqrt(r) mismatch at rank={rank}, tpmi={tpmi}"
+                )
             checked += 1
 
     assert checked == 62
@@ -168,7 +258,7 @@ def test_orthogonality_gram_structure_and_per_pa_power():
     """Verify strict column orthogonality, exact per-PA row power, and Frobenius norms."""
     for rank in (1, 2, 3, 4):
         raw = raw_codebook_matrices(rank, dtype=torch.complex128)
-        w_mode1 = codebook_matrices(rank, full_power_mode="mode1", dtype=torch.complex128)
+        w_mode1 = math.sqrt(rank) * raw
         w_full = codebook_matrices(rank, full_power_mode="full", dtype=torch.complex128)
         rho = active_ports(rank)
         eye = torch.eye(rank, dtype=torch.complex128)
@@ -252,35 +342,24 @@ def test_active_ports_and_mode1_db_backoff():
             n_sub = EXPECTED_COUNTS[subset][rank]
             assert rho_sub.tolist() == EXPECTED_RHO[rank][:n_sub]
 
-        w_m1 = codebook_matrices(rank, full_power_mode="mode1", dtype=torch.complex128)
+        w_m1 = codebook_matrices(rank, subset="partialAndNonCoherent", full_power_mode="mode1", dtype=torch.complex128)
         w_full = codebook_matrices(rank, full_power_mode="full", dtype=torch.complex128)
         p_m1 = w_m1.abs().square().sum(dim=(-2, -1)) / float(rank)
-        p_full = w_full.abs().square().sum(dim=(-2, -1)) / float(rank)
+        p_full = w_full[:len(w_m1)].abs().square().sum(dim=(-2, -1)) / float(rank)
         db_diff = 10.0 * torch.log10(p_m1 / p_full)
-        for tpmi, rho_i in enumerate(EXPECTED_RHO[rank]):
+        for tpmi, rho_i in enumerate(EXPECTED_RHO[rank][:len(w_m1)]):
             assert abs(db_diff[tpmi].item() - expected_db[rho_i]) < 1e-12
 
     # End-to-end post-MMSE SINR check on identity channel H = I_4 (Gram = I_4).
     gram_eye = torch.eye(4, dtype=torch.complex128).expand(1, 2, 4, 4).clone()
     weights = torch.tensor([[0.5, 0.5]], dtype=torch.float64)
     snr = torch.tensor([100.0], dtype=torch.float64)
-    _, _, _, pred_full = select_tpmi(
-        gram_eye, weights, snr, subset="nonCoherent", full_power_mode="full"
-    )
-    _, _, _, pred_mode1 = select_tpmi(
-        gram_eye, weights, snr, subset="nonCoherent", full_power_mode="mode1"
-    )
-    # Under nonCoherent on H=I_4: rho = 1, 2, 3, 4 for ranks 1, 2, 3, 4 respectively.
-    for rank in (1, 2, 3, 4):
-        sinr_full = pred_full[0, rank - 1, 0, :rank].double()
-        sinr_mode1 = pred_mode1[0, rank - 1, 0, :rank].double()
-        ratio_db = 10.0 * torch.log10(sinr_mode1 / sinr_full)
-        assert torch.allclose(
-            ratio_db,
-            torch.full((rank,), expected_db[rank], dtype=torch.float64),
-            atol=1e-5,
-            rtol=0.0,
-        )
+    for mode in FULL_POWER_MODES:
+        beams, _, _, pred = select_tpmi(gram_eye, weights, snr, subset="nonCoherent", full_power_mode=mode)
+        for rank in range(1, 5):
+            w = beams[0, rank - 1, :, :rank].to(torch.complex128)
+            expected = snr[0] * (w.mH @ w).diagonal().real / rank
+            torch.testing.assert_close(pred[0, rank - 1, 0, :rank].double(), expected, rtol=1e-6, atol=1e-8)
 
 
 def test_pairwise_distinctness_up_to_permutation_and_phase():
@@ -324,6 +403,8 @@ def test_select_tpmi_matches_bruteforce():
 
     for subset in CODEBOOK_SUBSETS:
         for mode in FULL_POWER_MODES:
+            if mode == "mode1" and subset == "fullyAndPartialAndNonCoherent":
+                continue
             rank_beams, tpmi_idx, scores, pred = select_tpmi(
                 gram, weights, snr_lin, subset=subset, full_power_mode=mode
             )
@@ -370,7 +451,7 @@ def test_select_tpmi_matches_bruteforce():
                             best_m = m
                             best_sinr = torch.stack(sinr_f, dim=0)
 
-                    assert tpmi_idx[u_i, rank - 1].item() == best_m
+                    assert tpmi_idx[u_i, rank - 1].item() == candidate_tpmis(rank, subset, full_power_mode=mode)[best_m].item()
                     assert math.isclose(
                         scores[u_i, rank - 1].item(), best_cap, rel_tol=1e-12, abs_tol=1e-12
                     )
@@ -423,7 +504,7 @@ def test_select_tpmi_edge_cases():
 
 
 def test_capacity_monotonicity():
-    """Verify nonCoherent <= partial <= full <= SVD and mode1 <= full."""
+    """Verify subset monotonicity (nonCoherent <= partial <= full <= SVD) across power modes."""
     gen = torch.Generator().manual_seed(777)
     n_ue = 64
 
@@ -449,6 +530,8 @@ def test_capacity_monotonicity():
         res = {}
         for mode in FULL_POWER_MODES:
             for subset in CODEBOOK_SUBSETS:
+                if mode == "mode1" and subset == "fullyAndPartialAndNonCoherent":
+                    continue
                 _, _, sc, _ = select_tpmi(
                     gram, weights, snr, subset=subset, full_power_mode=mode
                 )
@@ -458,18 +541,12 @@ def test_capacity_monotonicity():
         for mode in FULL_POWER_MODES:
             sc_non = res[(mode, "nonCoherent")]
             sc_part = res[(mode, "partialAndNonCoherent")]
-            sc_full = res[(mode, "fullyAndPartialAndNonCoherent")]
+            sc_full = res[("full", "fullyAndPartialAndNonCoherent")]
             assert torch.all(sc_non <= sc_part + 1e-12), f"{label}/{mode}: non <= part failed"
             assert torch.all(sc_part <= sc_full + 1e-12), f"{label}/{mode}: part <= full failed"
             # Best-rank capacity must also be monotone across subsets.
             assert torch.all(sc_non.max(dim=1).values <= sc_part.max(dim=1).values + 1e-12)
             assert torch.all(sc_part.max(dim=1).values <= sc_full.max(dim=1).values + 1e-12)
-
-        # Exact per-UE, per-rank mode1 <= full monotonicity in all subsets.
-        for subset in CODEBOOK_SUBSETS:
-            assert torch.all(res[("mode1", subset)] <= res[("full", subset)] + 1e-12)
-        # Rank-1 nonCoherent has rho=1 on every TPMI -> strictly lower capacity under mode1.
-        assert torch.all(res[("mode1", "nonCoherent")][:, 0] < res[("full", "nonCoherent")][:, 0])
 
         # Compare against wideband SVD (sls/r19_receiver.py formula).
         svd_sc, _ = _svd_scores_and_pred(gram, weights, snr)

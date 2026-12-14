@@ -165,16 +165,21 @@ def test_single_and_double_dmrs_port_legality_guards_and_linear_ruu_wiring():
         assert (sinr_lin[ues[1], :, :1] > 0).all()
         assert not np.allclose(sinr_flat[ues[0], :, :3], sinr_lin[ues[0], :, :3])
 
-        # Double-symbol DMRS: still rejects rank-3 + rank-1 co-scheduling and bad starts.
+        # Double-symbol DMRS: rank 3 uses ports 0/1/4; a peer can use port 3 but cannot reuse port 4.
         rx2 = Receiver(channel, device="cpu", srs_model="pilot_ls", srs_csi="ice",
                        dmrs_symbols=2, dmrs_csi="rce", mu_irc=True)
         rx2.update_srs(804)
-        with pytest.raises(ValueError, match="solo time-OCC"):
+        shared = rx2.physical(809, band_by_ue=bands, ranks=ranks, dmrs_port_start=starts)
+        assert np.isfinite(shared).all()
+        assert (shared[ues[0], :, :3] > 0).all()
+        assert (shared[ues[1], :, :1] > 0).all()
+        starts[ues[1]] = 4
+        with pytest.raises(ValueError, match="overlapping"):
             rx2.physical(809, band_by_ue=bands, ranks=ranks, dmrs_port_start=starts)
         bands[ues[1]] = -1
         ranks[ues[1]] = 0
         starts[ues[0]] = 1
-        with pytest.raises(ValueError, match="CDM pair"):
+        with pytest.raises(ValueError, match="port set"):
             rx2.physical(809, band_by_ue=bands, ranks=ranks, dmrs_port_start=starts)
         starts[ues[0]] = 0
         rx2.ruu_mode = "linear"
@@ -211,5 +216,95 @@ def test_receive_dmrs_reuses_prewarmed_training_pilots_cache_for_flat_and_linear
             assert after.misses == 1
             assert after.currsize == 1
             assert after.hits >= before.hits + 2
+    finally:
+        torch.set_num_threads(prior)
+
+
+def test_double_grant_ports_validation_and_dead_constant_removed():
+    import sls.r19_dmrs as r19_dmrs
+    from sls.r19_dmrs import DOUBLE_GRANT_PORTS, double_grant_ports
+
+    assert not hasattr(r19_dmrs, "DOUBLE_DMRS_WIDE_PORTS")
+
+    # All 19 TS 38.212 Table 7.3.1.1.2-12..15 layouts decode cleanly.
+    ranks_ok, tags_ok, expected_rows = [], [], []
+    for rank, layouts in DOUBLE_GRANT_PORTS.items():
+        for tag, ports in layouts.items():
+            ranks_ok.append(rank)
+            tags_ok.append(tag)
+            row = [0, 0, 0, 0]
+            row[:rank] = ports
+            expected_rows.append(row)
+    got = double_grant_ports(ranks_ok, tags_ok)
+    np.testing.assert_array_equal(got, np.asarray(expected_rows, dtype=int))
+    assert double_grant_ports(np.empty(0, dtype=int), np.empty(0, dtype=int)).shape == (0, 4)
+
+    # 0-D scalars, bools, floats, out-of-range, and invalid port sets must raise ValueError.
+    invalid_cases = [
+        (1, 0),
+        (np.int64(2), np.int64(0)),
+        (np.array(1), np.array(0)),
+        (np.array([True]), np.array([False])),
+        ([True], [0]),
+        ([1, True], [0, 0]),
+        ([1], [False]),
+        (np.array([1.0]), np.array([0.0])),
+        ([2.0], [0]),
+        (np.array([0]), np.array([0])),
+        (np.array([5]), np.array([0])),
+        (np.array([1]), np.array([-1])),
+        (np.array([1]), np.array([10])),
+        (np.array([2]), np.array([1])),
+        (np.array([3]), np.array([4])),
+        (np.array([4]), np.array([9])),
+    ]
+    for bad_r, bad_t in invalid_cases:
+        with pytest.raises(ValueError):
+            double_grant_ports(bad_r, bad_t)
+
+
+def test_srs_cache_hit_publishes_cpu_h_directly_with_bit_exact_parity():
+    prior = torch.get_num_threads()
+    try:
+        torch.set_num_threads(3)
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        channel = R19ExactChannel(42, device=device, users_per_sector=2, outdoor_only=True)
+        cache = {}
+        common = dict(
+            device=device, seed=7, srs_model="pilot_ls", srs_csi="rce", dmrs_csi="rce",
+            dmrs_symbols=2, mu_irc=True, matched_mu=True, ruu_mode="linear",
+            precoding="codebook", codebook_subset="partialAndNonCoherent",
+            full_power_mode="mode1", srs_cache=cache,
+        )
+        rx_miss = Receiver(channel, **common)
+        rx_miss.update_srs(804)
+        assert len(cache) > 0
+
+        rx_hit = Receiver(channel, **common)
+        seen_h = []
+        orig_publish = rx_hit.mu_prediction.publish
+
+        def spy_publish(ids, bands, h, beams, *args, **kwargs):
+            seen_h.append((h.device.type, h.dtype, beams.device.type, kwargs["rank_beams"].device.type))
+            return orig_publish(ids, bands, h, beams, *args, **kwargs)
+
+        rx_hit.mu_prediction.publish = spy_publish
+        rx_hit.update_srs(804)
+        assert len(seen_h) == len(cache)
+        for h_dev, h_dtype, b_dev, rb_dev in seen_h:
+            assert h_dev == "cpu"
+            assert h_dtype == torch.complex64
+            assert b_dev == "cpu"
+            assert rb_dev == "cpu"
+
+        assert torch.equal(rx_hit.beam, rx_miss.beam)
+        assert torch.equal(rx_hit.rank_beam, rx_miss.rank_beam)
+        np.testing.assert_array_equal(rx_hit.tpmi, rx_miss.tpmi)
+        np.testing.assert_array_equal(rx_hit.pred, rx_miss.pred)
+        np.testing.assert_array_equal(rx_hit.rank, rx_miss.rank)
+        np.testing.assert_array_equal(rx_hit.rates, rx_miss.rates)
+        np.testing.assert_array_equal(rx_hit.spatial_srs, rx_miss.spatial_srs)
+        assert torch.equal(rx_hit.mu_prediction.rank_response, rx_miss.mu_prediction.rank_response)
+        assert torch.equal(rx_hit.mu_prediction.response, rx_miss.mu_prediction.response)
     finally:
         torch.set_num_threads(prior)

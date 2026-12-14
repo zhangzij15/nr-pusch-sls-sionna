@@ -36,15 +36,189 @@ class FDOCCScheduleTest(unittest.TestCase):
 
     def allocate(self, scheduled=()):
         return self.scheduler.allocate(self.rx, np.ones(4), np.ones(4, dtype=bool), self.retry,
-                                       self.rank, self.ports, np.zeros((4, 6)), None,
+                                       self.rank, self.ports, np.zeros((4, 7)), None,
                                        scheduled_retries=scheduled)
+
+    def test_two_retries_leave_a_valid_time_occ_pair_and_rank_three_can_share(self):
+        from sls.r19_dmrs import DOUBLE_GRANT_PORTS
+        from sls.r19_fd_occ_scheduler import _allocate_ports
+        self.assertEqual(_allocate_ports((0,1,2), (1,1,2), {0:0,1:2}), (0,2,4))
+        tags = _allocate_ports((0,1), (3,1), {})
+        sets = [set(DOUBLE_GRANT_PORTS[rank][tag]) for rank, tag in zip((3, 1), tags)]
+        self.assertEqual(sets, [{0,1,4}, {2}])
+
+    def test_all_ten_single_layer_users_can_share_five_bands(self):
+        sched = FDOCCScheduler(self.link, np.arange(10)[None])
+        available = np.ones((10,5), dtype=bool)
+        rx = SimpleNamespace(available=available, mu_prediction=RankOneForecast())
+        grant = sched.allocate(rx, np.ones(10), np.ones(10, bool), np.zeros_like(available),
+                               np.zeros(10, int), np.zeros(10, int), np.zeros((10,7)), None)
+        self.assertTrue((grant.bands >= 0).all())
+        self.assertTrue((np.bincount(grant.bands) <= 4).all())
 
     def test_four_rank_one_ues_can_share_one_band(self):
         grant = self.allocate()
         np.testing.assert_array_equal(grant.bands, [0, 0, 0, 0])
         np.testing.assert_array_equal(grant.ranks, [1, 1, 1, 1])
-        np.testing.assert_array_equal(grant.ports, [0, 1, 2, 3])
+        np.testing.assert_array_equal(grant.ports, [0, 2, 1, 3])
+        self.assertEqual(set(grant.ports.tolist()), {0, 1, 2, 3})
         self.assertTrue((grant.mcs >= 0).all())
+
+    def test_rank_one_ports_prefer_disjoint_combs_and_pack_four_ues_into_0_to_3(self):
+        from sls.r19_fd_occ_scheduler import _allocate_ports
+
+        self.assertEqual(_allocate_ports((0, 1), (1, 1), {}), (0, 2))
+        four_ports = _allocate_ports((0, 1, 2, 3), (1, 1, 1, 1), {})
+        self.assertEqual(four_ports, (0, 2, 1, 3))
+        self.assertEqual(set(four_ports), {0, 1, 2, 3})
+
+        self.rx.available[2:] = False
+        pair_grant = self.allocate()
+        np.testing.assert_array_equal(pair_grant.bands[:2], [0, 0])
+        np.testing.assert_array_equal(pair_grant.ranks[:2], [1, 1])
+        np.testing.assert_array_equal(pair_grant.ports[:2], [0, 2])
+
+    def test_five_and_nine_ue_sectors_never_strand_singleton_tail_batch(self):
+        # 5-UE sector (len % 4 == 1): splits into (3, 2), so every fresh UE appears in shared candidates.
+        sched5 = FDOCCScheduler(self.link, np.arange(5)[None])
+        ready5 = np.zeros((5, len(self.link.widths)), dtype=bool)
+        ready5[:, 0] = True
+        solo5 = np.zeros_like(ready5, dtype=float)
+        solo5[:, 0] = [50., 40., 30., 20., 10.]
+        sb5, su5, sr5, _, _, free5 = sched5._shared_candidates(
+            ready5, solo5, np.zeros_like(ready5), np.zeros(5, dtype=int), np.zeros(5, dtype=int))
+        self.assertTrue(free5.all())
+        self.assertTrue((sb5 == 0).all())
+        for ue in range(5):
+            self.assertTrue((su5 == ue).any(), msg=f"5-UE sector stranded UE {ue}")
+        # Top 3 form batch (0,1,2) and tail 2 form batch (3,4) — never (4,1).
+        self.assertTrue(((su5[:, 0] == 3) & (su5[:, 1] == 4) & (sr5[:, 0] > 0) & (sr5[:, 1] > 0)).any())
+
+        # 10-UE sector with 1 retry on band 1 leaves 9 fresh UEs on unlocked band 0 -> (4, 3, 2).
+        sched10 = FDOCCScheduler(self.link, np.arange(10)[None])
+        retry10 = np.zeros((10, len(self.link.widths)), dtype=bool)
+        retry10[0, 1] = True
+        ready10 = np.zeros_like(retry10)
+        ready10[1:, 0] = True
+        solo10 = np.zeros_like(ready10, dtype=float)
+        solo10[1:, 0] = np.linspace(90., 10., 9)
+        ranks10 = np.zeros(10, dtype=int)
+        ranks10[0] = 1
+        ports10 = np.zeros(10, dtype=int)
+        sb10, su10, sr10, _, _, _ = sched10._shared_candidates(ready10, solo10, retry10, ranks10, ports10)
+        band0_users = su10[sb10 == 0]
+        band0_ranks = sr10[sb10 == 0]
+        for ue in range(1, 10):
+            self.assertTrue((band0_users == ue).any(), msg=f"9-fresh-UE unlocked band stranded UE {ue}")
+        self.assertTrue(((band0_users[:, 0] == 8) & (band0_users[:, 1] == 9)
+                         & (band0_ranks[:, 0] > 0) & (band0_ranks[:, 1] > 0)).any())
+
+    def test_invalidate_dirty_bounds_dead_slots_with_clean_band_and_preserves_exact_output(self):
+        from dataclasses import fields
+        from unittest.mock import patch
+        from sls.r19_causal_covariance import CausalMuCovariance
+        from sls.r19_mu_radio import sounding_beam_energy
+        from sls.r19_pair_scheduler import PairGrant
+
+        n_cells, n_per_cell, n_bands = 2, 5, 2
+        n_ue = n_cells * n_per_cell
+        members = np.arange(n_ue, dtype=int).reshape(n_cells, n_per_cell)
+        serving = np.repeat(np.arange(n_cells), n_per_cell)
+        link = BandLink((65, 65), min_mcs=0, dmrs_symbols=2)
+
+        for use_aging, speed in ((True, 15.0), (False, 0.0)):
+            with self.subTest(use_aging=use_aging):
+                rng = np.random.default_rng(2026)
+                gen = torch.Generator().manual_seed(2027)
+                cov_hist = CausalMuCovariance(n_cells, n_bands, "cpu")
+                pred = MatchedPrediction(serving, link.widths, "cpu", dmrs_csi="rce",
+                                         speed_kmh=np.full(n_ue, speed), dmrs_symbols=2)
+                pred.use_aging = use_aging
+                ids_all = np.repeat(np.arange(n_ue), n_bands)
+                bands_all = np.tile(np.arange(n_bands), n_ue)
+                for slot in (10, 20):
+                    h = torch.randn((len(ids_all), 2, 256, 4), dtype=torch.complex64, generator=gen)
+                    b = torch.linalg.qr(torch.randn((len(ids_all), 4, 4), dtype=torch.complex64, generator=gen))[0]
+                    pred.publish(ids_all, bands_all, h, b, sounding_beam_energy(h).numpy(),
+                                 rng.uniform(2.0, 25.0, len(ids_all)), slot, covariance=cov_hist.snapshot(slot))
+
+                rx = SimpleNamespace(available=pred.last_report >= 0, mu_prediction=pred)
+                sched = FDOCCScheduler(link, members)
+                hist_pf = rng.uniform(10.0, 100.0, n_ue)
+                elig = np.ones(n_ue, dtype=bool)
+                retry = np.zeros((n_ue, n_bands), dtype=bool)
+                zr = np.zeros(n_ue, dtype=int)
+                offs = np.zeros((n_ue, 7))
+                probe = np.zeros(n_ue, dtype=bool)
+
+                pred.advance(25)
+                _ = sched.allocate(rx, hist_pf, elig, retry, zr, zr, offs, probe)
+                live_after_warmup = len(sched._shared_slot)
+                warm_band1_keys = {
+                    k for k, sid in sched._shared_slot.items() if sched._shared_meta_band[sid] == 1
+                }
+                self.assertGreater(live_after_warmup, 0)
+                self.assertGreater(len(warm_band1_keys), 0)
+
+                # Repeatedly dirty ONLY band 0 while band 1 stays permanently clean across 45 epochs.
+                dirty_ids = np.arange(n_ue)
+                dirty_bands = np.zeros(n_ue, dtype=int)
+                evicted_clean_keys = []
+                orig_fn = pred.evaluate_group_states if use_aging else pred.evaluate_groups
+
+                def spy_eval(u, r, b, _orig=orig_fn):
+                    for k in sched._shared_keys(np.asarray(b), np.asarray(u), np.asarray(r)):
+                        if k in warm_band1_keys:
+                            evicted_clean_keys.append(k)
+                    return _orig(u, r, b)
+
+                target_method = "evaluate_group_states" if use_aging else "evaluate_groups"
+                saw_reclaim = False
+                prev_sz = sched._shared_size
+                with patch.object(pred, target_method, side_effect=spy_eval):
+                    for ep in range(45):
+                        slot = 30 + 5 * ep
+                        h0 = torch.randn((n_ue, 2, 256, 4), dtype=torch.complex64, generator=gen)
+                        b0 = torch.linalg.qr(torch.randn((n_ue, 4, 4), dtype=torch.complex64, generator=gen))[0]
+                        pred.publish(dirty_ids, dirty_bands, h0, b0, sounding_beam_energy(h0).numpy(),
+                                     rng.uniform(2.0, 25.0, n_ue), slot, covariance=cov_hist.snapshot(slot))
+                        pred.advance(slot + 2)
+                        got = sched.allocate(rx, hist_pf, elig, retry, zr, zr, offs, probe)
+                        if sched._shared_size < prev_sz:
+                            saw_reclaim = True
+                        prev_sz = sched._shared_size
+
+                self.assertTrue(saw_reclaim, "Dead-slot compaction never triggered across 45 epochs")
+                self.assertEqual(evicted_clean_keys, [], "Compaction must preserve clean band 1 cache hits")
+                self.assertTrue(warm_band1_keys.issubset(sched._shared_slot))
+                live_now = len(sched._shared_slot)
+                self.assertGreaterEqual(live_now, live_after_warmup)
+                self.assertLessEqual(sched._shared_size, 2 * max(live_now, 1024) + live_now)
+                self.assertLessEqual(sum(sched._shared_st_size.values()), sched._shared_size)
+
+                # Output must be bit-exact with a brand-new cold FDOCCScheduler.
+                cold = FDOCCScheduler(link, members)
+                ref = cold.allocate(rx, hist_pf, elig, retry, zr, zr, offs, probe)
+                for f in fields(PairGrant):
+                    np.testing.assert_array_equal(getattr(got, f.name), getattr(ref, f.name))
+
+    def test_harq_single_symbol_spatial_retries_validate_dmrs_port_start(self):
+        cfg = replace(NETWORK, num_rings=0, users_per_sector=2, num_prbs=1)
+        mac = HarqManager(cfg, torch.zeros(cfg.num_users, dtype=torch.long))
+        mac.pending[0, 0] = PendingTB(0, 0, 1, 1, 3, 100, np.array([0]),
+                                      torch.zeros(1), .1, None, rank=1, dmrs_port_start=0)
+        mac.pending[1, 0] = PendingTB(1, 0, 1, 1, 3, 100, np.array([0]),
+                                      torch.zeros(1), .1, None, rank=2, dmrs_port_start=2)
+        retry, _ = mac.plan(1, torch.ones(cfg.num_users, dtype=torch.bool), spatial_retries=True, fd_occ=False)
+        np.testing.assert_array_equal(retry[:2, 0].numpy(), [True, True])
+
+        for bad_port in (1, 3, -1, 4, False, True):
+            with self.subTest(bad_port=bad_port):
+                bad_mac = HarqManager(cfg, torch.zeros(cfg.num_users, dtype=torch.long))
+                bad_mac.pending[0, 0] = PendingTB(0, 0, 1, 1, 3, 100, np.array([0]),
+                                                  torch.zeros(1), .1, None, rank=1, dmrs_port_start=bad_port)
+                with self.assertRaisesRegex(ValueError, "single-symbol spatial retry port"):
+                    bad_mac.plan(1, torch.ones(cfg.num_users, dtype=torch.bool), spatial_retries=True, fd_occ=False)
 
     def test_two_layers_and_two_single_layer_ues_share_four_ports(self):
         def forecast(users, ranks, bands):
@@ -130,7 +304,7 @@ class FDOCCScheduleTest(unittest.TestCase):
         self.rx.available[3] = False
         three_ue = self.scheduler.allocate(
             self.rx, np.array([.5, 1., 1., 1.]), np.ones(4, dtype=bool), self.retry,
-            self.rank, self.ports, np.zeros((4, 6)), None)
+            self.rank, self.ports, np.zeros((4, 7)), None)
         np.testing.assert_array_equal(three_ue.ranks[:3], [2, 1, 1])
         np.testing.assert_array_equal(three_ue.mcs[:3], [28, 28, 28])
         self.assertFalse(three_ue.rescue.any())
@@ -139,8 +313,8 @@ class FDOCCScheduleTest(unittest.TestCase):
         self.rank[[0, 1]] = 1
         self.ports[[0, 1]] = [0, 2]
         fragmented = self.allocate([(0, SimpleNamespace(mcs=10)), (1, SimpleNamespace(mcs=10))])
-        np.testing.assert_array_equal(fragmented.ranks[:3], [1, 1, 1])
-        np.testing.assert_array_equal(fragmented.ports[:3], [0, 2, 1])
+        np.testing.assert_array_equal(fragmented.ranks[:3], [1, 1, 2])
+        np.testing.assert_array_equal(fragmented.ports[:3], [0, 2, 4])
         self.assertEqual(fragmented.mcs[2], 28)
         self.assertFalse(fragmented.rescue.any())
 
@@ -205,18 +379,18 @@ class FDOCCScheduleTest(unittest.TestCase):
         scheduled = [(0, SimpleNamespace(mcs=5)), (2, SimpleNamespace(mcs=6))]
         fallback_only = scheduler.allocate(
             rx, np.ones(4), np.zeros(4, dtype=bool), self.retry, self.rank, self.ports,
-            np.zeros((4, 6)), None, scheduled_retries=scheduled)
+            np.zeros((4, 7)), None, scheduled_retries=scheduled)
         np.testing.assert_array_equal(fallback_only.bands, [0, -1, 0, -1])
         np.testing.assert_array_equal(fallback_only.ports[[0, 2]], [0, 1])
         np.testing.assert_array_equal(fallback_only.mcs[[0, 2]], [5, 6])
         with_fresh = scheduler.allocate(
             rx, np.ones(4), np.ones(4, dtype=bool), self.retry, self.rank, self.ports,
-            np.zeros((4, 6)), None, scheduled_retries=scheduled)
+            np.zeros((4, 7)), None, scheduled_retries=scheduled)
         np.testing.assert_array_equal(with_fresh.bands, [0, 0, 0, 0])
         np.testing.assert_array_equal(with_fresh.ports[[0, 2]], [0, 1])
         self.assertEqual(set(with_fresh.ports.tolist()), {0, 1, 2, 3})
 
-    def test_retry_locked_band_free_and_admissible_match_shortlist(self):
+    def test_retry_locked_band_free_and_admissible_cover_all_candidates(self):
         scheduler = FDOCCScheduler(self.link, np.arange(10)[None])
         available = np.zeros((10, len(self.link.widths)), dtype=bool)
         available[:, 0] = True
@@ -228,17 +402,17 @@ class FDOCCScheduleTest(unittest.TestCase):
         ports = np.zeros(10, dtype=int)
         locked = scheduler.allocate(
             rx, np.linspace(1., 2., 10), np.ones(10, dtype=bool), retry, ranks, ports,
-            np.zeros((10, 6)), None, scheduled_retries=[(0, SimpleNamespace(mcs=10))])
+            np.zeros((10, 7)), None, scheduled_retries=[(0, SimpleNamespace(mcs=10))])
         fresh_scheduled = (locked.bands >= 0) & ~retry.any(1)
-        self.assertEqual(int(locked.free.sum()), 4)
-        self.assertEqual(int(locked.admissible.sum()), 4)
+        self.assertEqual(int(locked.free.sum()), 9)
+        self.assertEqual(int(locked.admissible.sum()), 9)
         self.assertFalse((locked.free & ~locked.admissible).any())
         self.assertTrue((fresh_scheduled <= locked.admissible).all())
         self.assertTrue((locked.admissible <= locked.free).all())
 
         unlocked = scheduler.allocate(
             rx, np.linspace(1., 2., 10), np.ones(10, dtype=bool), np.zeros_like(available),
-            np.zeros(10, dtype=int), np.zeros(10, dtype=int), np.zeros((10, 6)), None)
+            np.zeros(10, dtype=int), np.zeros(10, dtype=int), np.zeros((10, 7)), None)
         fresh_unlocked = unlocked.bands >= 0
         self.assertEqual(int(unlocked.free.sum()), 10)
         self.assertEqual(int(unlocked.admissible.sum()), 10)
@@ -249,7 +423,7 @@ class FDOCCScheduleTest(unittest.TestCase):
         self.retry[0, 0] = True
         self.rank[0] = 1
         self.ports[0] = 1
-        for retry_sinr, offsets in ((1e-6, np.zeros((4, 6))), (100., np.full((4, 6), -30.))):
+        for retry_sinr, offsets in ((1e-6, np.zeros((4, 7))), (100., np.full((4, 7), -30.))):
             def forecast(users, ranks, bands, level=retry_sinr):
                 values = np.zeros((*users.shape, 2, 4), dtype=np.float32)
                 values[..., 0] = np.where((ranks == 1) & (users == 0), level,

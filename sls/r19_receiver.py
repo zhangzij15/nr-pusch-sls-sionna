@@ -25,6 +25,35 @@ def _tensor(x, device, dtype=None):
     return torch.as_tensor(x, dtype=dtype, device=device)
 
 
+def _validate_int_sequence(seq, name):
+    for item in seq:
+        if isinstance(item, (list, tuple)):
+            _validate_int_sequence(item, name)
+        elif isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer)):
+            raise ValueError(f"{name} must contain integers")
+
+
+def _as_int_index_array(x, name):
+    """Convert index inputs to CPU int64 ndarray while rejecting bool, float, or complex."""
+    if isinstance(x, np.ndarray):
+        if x.dtype.kind not in "iu":
+            raise ValueError(f"{name} must contain integers, got dtype {x.dtype}")
+        return x if x.dtype == np.int64 else x.astype(np.int64, copy=False)
+    if torch.is_tensor(x):
+        if x.dtype == torch.bool or x.is_floating_point() or x.is_complex():
+            raise ValueError(f"{name} must contain integers, got dtype {x.dtype}")
+        arr = x.detach().cpu().numpy()
+        return arr if arr.dtype == np.int64 else arr.astype(np.int64, copy=False)
+    if isinstance(x, (bool, np.bool_)):
+        raise ValueError(f"{name} must contain integers")
+    if isinstance(x, (int, np.integer)):
+        return np.asarray(int(x), dtype=np.int64)
+    if isinstance(x, (list, tuple)):
+        _validate_int_sequence(x, name)
+        return np.asarray(x, dtype=np.int64)
+    raise ValueError(f"{name} must contain integers")
+
+
 def _stream_cholesky(streams):
     """Factor I + H^H H, preserving unit noise when a strong stream dominates."""
     gram = streams.mH @ streams
@@ -148,7 +177,7 @@ class Receiver:
         if dmrs_symbols == 2 and (not mu_irc or dmrs_model != "nr_ls"
                                   or not callable(getattr(channel, "beamspace_dmrs", None))):
             raise ValueError("two-symbol Type 1 DMRS requires native exact-channel MU reception")
-        from .r19_ul_codebook import CODEBOOK_SUBSETS, FULL_POWER_MODES
+        from .r19_ul_codebook import CODEBOOK_SUBSETS, FULL_POWER_MODES, validate_codebook_config
         if precoding not in ("svd", "codebook"):
             raise ValueError("precoding must be 'svd' or 'codebook'")
         if codebook_subset not in CODEBOOK_SUBSETS:
@@ -162,6 +191,8 @@ class Receiver:
         if precoding != "codebook" and (
                 codebook_subset != "fullyAndPartialAndNonCoherent" or full_power_mode != "full"):
             raise ValueError("non-default codebook_subset or full_power_mode requires precoding='codebook'")
+        if precoding == "codebook":
+            validate_codebook_config(codebook_subset, full_power_mode)
         self.precoding = precoding
         self.codebook_subset = codebook_subset
         self.full_power_mode = full_power_mode
@@ -201,7 +232,7 @@ class Receiver:
         self.rank_policy = rank_policy
         if rank_policy != "capacity" and link is None:
             from .r19_link import BandLink
-            link = BandLink(self.band_prbs)
+            link = BandLink(self.band_prbs, dmrs_symbols=self.dmrs_symbols)
         self.link = link
         self._loss_db = np.zeros((self.cells, self.band_count, 2))
         self._loss_slot = np.full((self.cells, self.band_count), -1, dtype=int)
@@ -327,6 +358,99 @@ class Receiver:
             raise ValueError("rank for codebook precoder must be an integer in 1..4")
         return self.rank_beam[users, bands, rank_idx]
 
+    def emitted_power_dbm(self, users, bands, ranks):
+        """Return actual total radiated UE power (dBm, float64) for aligned (users, bands, ranks).
+
+        For ideal SVD precoding or ``full_power_mode="full"``, total radiated power
+        equals the open-loop/capped target ``self.power_dbm[users, bands]``.
+        For ``precoding="codebook"`` with ``full_power_mode="mode1"`` (3GPP TS 38.213
+        §7.1.1), each active antenna port radiates ``P_PUSCH / 4``, so total radiated
+        power is ``self.power_dbm[users, bands] + 10 * log10(rho / 4)`` where ``rho``
+        is the active port count of the selected physical 3GPP TPMI ``self.tpmi[u, b, r - 1]``.
+        """
+        u = _as_int_index_array(users, "users")
+        b = _as_int_index_array(bands, "bands")
+        r = _as_int_index_array(ranks, "ranks")
+        if u.shape != b.shape or u.shape != r.shape:
+            raise ValueError(
+                f"users, bands, and ranks must have identical aligned shapes, got "
+                f"{u.shape}, {b.shape}, {r.shape}"
+            )
+        if u.size == 0:
+            return np.empty(u.shape, dtype=np.float64)
+        if ((u < 0) | (u >= self.users)).any():
+            raise ValueError(f"users index out of range 0..{self.users - 1}")
+        if ((b < 0) | (b >= self.band_count)).any():
+            raise ValueError(f"bands index out of range 0..{self.band_count - 1}")
+        if ((r < 1) | (r > 4)).any():
+            raise ValueError("ranks must lie in 1..4")
+        target = np.array(self.power_dbm[u, b], dtype=np.float64, copy=True)
+        if self.precoding != "codebook" or self.full_power_mode != "mode1":
+            return target
+        from .r19_ul_codebook import _MODE1_DELTA_DB_TABLE
+        tpmi = self.tpmi[u, b, r - 1]
+        if ((tpmi < 0) | (tpmi >= _MODE1_DELTA_DB_TABLE.shape[1])).any():
+            raise ValueError("selected TPMI index out of 3GPP table bounds")
+        delta = _MODE1_DELTA_DB_TABLE[r - 1, tpmi]
+        if not np.isfinite(delta).all():
+            raise ValueError("selected TPMI index is invalid for the given rank")
+        return target + delta
+
+    def has_rank_headroom(self, rank, users=None, bands=None):
+        """Return whether open-loop headroom covers the per-layer power split from rank 1 to ``rank``."""
+        if isinstance(rank, (bool, np.bool_)) or not isinstance(rank, (int, np.integer)):
+            raise ValueError(f"rank must be an integer in 1..4, got {rank!r}")
+        r = int(rank)
+        if not 1 <= r <= 4:
+            raise ValueError(f"rank must lie in 1..4, got {rank!r}")
+        if (users is None) != (bands is None):
+            raise ValueError("users and bands must either both be provided or both be None")
+        if users is None:
+            headroom = self.headroom_db
+            if r == 1:
+                return np.ones(headroom.shape, dtype=bool)
+            if self.precoding != "codebook" or self.full_power_mode != "mode1":
+                return headroom >= 10.0 * np.log10(float(r))
+            tpmi_1 = self.tpmi[:, :, 0]
+            tpmi_r = self.tpmi[:, :, r - 1]
+        else:
+            u = _as_int_index_array(users, "users")
+            b = _as_int_index_array(bands, "bands")
+            if u.shape != b.shape:
+                raise ValueError(f"users and bands must have identical shapes, got {u.shape}, {b.shape}")
+            if u.size == 0:
+                return np.empty(u.shape, dtype=bool)
+            if ((u < 0) | (u >= self.users)).any():
+                raise ValueError(f"users index out of range 0..{self.users - 1}")
+            if ((b < 0) | (b >= self.band_count)).any():
+                raise ValueError(f"bands index out of range 0..{self.band_count - 1}")
+            headroom = self.headroom_db[u, b]
+            if r == 1:
+                return np.ones(headroom.shape, dtype=bool)
+            if self.precoding != "codebook" or self.full_power_mode != "mode1":
+                return headroom >= 10.0 * np.log10(float(r))
+            tpmi_1 = self.tpmi[u, b, 0]
+            tpmi_r = self.tpmi[u, b, r - 1]
+        from .r19_ul_codebook import _PHYSICAL_RHO_TABLE
+        max_tpmi = _PHYSICAL_RHO_TABLE.shape[1]
+        if ((tpmi_1 < 0) | (tpmi_1 >= max_tpmi) | (tpmi_r < 0) | (tpmi_r >= max_tpmi)).any():
+            raise ValueError("selected TPMI index out of 3GPP table bounds")
+        rho_1 = _PHYSICAL_RHO_TABLE[0, tpmi_1]
+        rho_r = _PHYSICAL_RHO_TABLE[r - 1, tpmi_r]
+        if ((rho_1 <= 0) | (rho_r <= 0)).any():
+            raise ValueError("selected TPMI index is invalid for the given rank")
+        # Per-layer radiated power in mode1 is ||W_raw[:, k]||_2^2 * P_PUSCH.
+        # For 60 of 62 TPMIs every active layer radiates (rho / (4 * r)) * P_PUSCH;
+        # for TS 38.211 Table 6.3.1.5-6 Rank-3 TPMIs 1 and 2 (rho = 4), column
+        # powers are [1/2, 1/4, 1/4], so the weakest layer radiates 1/4 = 3/(4*3)
+        # of P_PUSCH rather than the mean 1/3. Using effective rho = 3 for those
+        # two TPMIs budgets headroom against the weakest active layer.
+        eff_rho_r = np.where((tpmi_r == 1) | (tpmi_r == 2), 3, rho_r) if r == 3 else rho_r
+        lhs = r * rho_1
+        need_split = lhs > eff_rho_r
+        ratio = np.where(need_split, lhs / eff_rho_r, 1.0)
+        return (~need_split) | (headroom >= 10.0 * np.log10(ratio))
+
     def interference_stats(self):
         """Physical intersector loss over all streams and interlayer loss on rank > 1."""
         srs = ({"srs_estimation": self.sounding.stats()}
@@ -351,18 +475,23 @@ class Receiver:
 
     def _rank_goodput(self, predictions, bands, users=None):
         """Expected delivered information bits/RE for one codeword of each rank."""
+        bands_arr = np.asarray(bands, dtype=np.int64)
+        re_per_prb = float(getattr(self.link, "re_per_prb", 12 * (14 - self.dmrs_symbols)))
+        ids = None
+        if self.rank_policy == "headroom":
+            ids = np.arange(len(bands_arr), dtype=np.int64) if users is None else np.asarray(users, dtype=np.int64)
         scores = []
         for r in range(1, 5):
-            ranks = np.full(len(bands), r, dtype=int)
+            ranks = np.full(len(bands_arr), r, dtype=int)
             grid = predictions[:, r-1]
-            mcs = self.link.select(grid, bands, ranks)
-            p, bits = self.link.probability(grid, bands, ranks, mcs)
-            score = bits * (1. - p) / (156. * self.band_prbs[bands])
+            mcs = self.link.select(grid, bands_arr, ranks)
+            p, bits = self.link.probability(grid, bands_arr, ranks, mcs)
+            score = bits * (1. - p) / (re_per_prb * self.band_prbs[bands_arr])
             if self.rank_policy == "headroom" and r > 1:
-                # Engineering policy: require headroom equal to the equal-power
-                # layer split. The NR transmit power equation itself is unchanged.
-                ids = np.arange(len(bands)) if users is None else users
-                score = np.where(self.headroom_db[ids,bands] >= 10*np.log10(r),
+                # Engineering policy: require headroom equal to the per-layer
+                # emitted-power split relative to rank 1. The NR transmit power
+                # equation itself is unchanged.
+                score = np.where(self.has_rank_headroom(r, ids, bands_arr),
                                  score, -np.inf)
             scores.append(score)
         return np.stack(scores, axis=1)
@@ -402,18 +531,14 @@ class Receiver:
                     self.su_rx_directions[uid, band] = cached["su_rx_directions"].to(self.device)
                 self.beam[uid, band] = cached["beam"].to(self.device)
                 if self.precoding == "codebook":
-                    rank_beams = cached["rank_beam"].to(self.device)
-                    self.rank_beam[uid, band] = rank_beams
+                    self.rank_beam[uid, band] = cached["rank_beam"].to(self.device)
                     self.tpmi[ids, b] = cached["tpmi"]
-                else:
-                    rank_beams = None
                 self.pred[ids, b] = cached["pred"]
                 self.rank[ids, b] = cached["rank"]
                 self.rates[ids, b] = cached["rates"]
                 if self.mu_prediction is not None:
-                    h_pub = cached["h_cpu"].to(self.device, dtype=torch.complex128)
-                    pub_kw = {"rank_beams": rank_beams} if self.precoding == "codebook" else {}
-                    self.mu_prediction.publish(ids, b, h_pub, self.beam[uid, band], self.spatial_srs[ids, b],
+                    pub_kw = {"rank_beams": cached["rank_beam"]} if self.precoding == "codebook" else {}
+                    self.mu_prediction.publish(ids, b, cached["h_cpu"], cached["beam"], self.spatial_srs[ids, b],
                                                self.prb_w[ids, b] / self.noise_w, slot,
                                                covariance=self.mu_covariance.snapshot(calendar_slot), **pub_kw)
                 self._deferred_rng_state = cached["rng_state"]

@@ -44,7 +44,7 @@ class BandLink:
     layers of the granted PRBs carry a single TB, with equal weight per RE.
     MCS 0..2 use measured BG2 QPSK link curves. MCS 3..28 use the
     Sionna category-1 curves supplemented by measured large NR code blocks
-    and exact 13-PRB single-layer curves for MCS 4, 14 and 19.
+    and exact-grant transport-block curves on the 13-PRB edge band.
     """
 
     def __init__(self, band_prbs=(65, 65, 65, 65, 13), target=.1, *, min_mcs=0, dmrs_symbols=1):
@@ -68,7 +68,7 @@ class BandLink:
         candidate = torch.tensor(self.mcs, dtype=torch.int32, device="cpu")
         eesm = EESM(sinr_eff_max_db=60., precision="double", device="cpu")
         self.beta = np.asarray(eesm.beta_table["index"][1], dtype=float)[self.mcs]
-        phy = PuschTable1(eesm, "cpu")
+        phy = PuschTable1(eesm, "cpu", self.re_per_prb)
         order, rate = decode_mcs_index(candidate, table_index=1, is_pusch=True, transform_precoding=False,
                                        device="cpu")
         self.modulation_order = np.zeros(29, dtype=int)
@@ -108,7 +108,6 @@ class BandLink:
         self._all_cols = self.columns[None]
         self._native_cols = np.arange(self.tbler.shape[2], dtype=int)[None, :]
         self._low_cols = np.arange(3, dtype=int)[None, :]
-        self._grant_cols = np.flatnonzero(self._grant_slope[self.mcs])
         self._build_selection_tables()
 
     def _build_selection_tables(self):
@@ -130,13 +129,11 @@ class BandLink:
             upper_intervals = bool(upper_intervals and self.low_upper_intervals)
         else:
             encodable = encodable_native
-        for mcs, edge in self.measured_thresholds.items():
+        for (rank, mcs), edge in self.grant_thresholds.items():
             col = mcs - self.min_mcs
-            thresholds[self.measured_band, 0, col] = edge
-            has_admissible[self.measured_band, 0, col] = True
-            encodable[self.measured_band, 0, col] = True
-            if self._grant_slope[mcs] <= 0.:
-                upper_intervals = False
+            thresholds[self.measured_band, rank - 1, col] = edge
+            has_admissible[self.measured_band, rank - 1, col] = True
+            encodable[self.measured_band, rank - 1, col] = True
         self._encodable = encodable
         self._valid_col = encodable & has_admissible
         self._thresholds = np.where(self._valid_col, thresholds, np.inf)
@@ -184,28 +181,27 @@ class BandLink:
     def _add_measured_grants(self):
         # Scope the override to the same resource allocation as the measured
         # codeword: CBS alone does not determine its rate-matching length.
-        self.measured_thresholds = {}
-        self.measured_band = (self.widths == 13) & (self.re_per_prb in (156, 144))
+        self.grant_thresholds = {}
+        self.measured_band = self.widths == 13
         bands = np.flatnonzero(self.measured_band)
-        self._grant_midpoint = np.zeros(29)
-        self._grant_slope = np.zeros(29)
-        if not bands.size:
-            return
+        self._grant_midpoint = np.zeros((4, 29))
+        self._grant_slope = np.zeros((4, 29))
         db = self.snr_min + np.arange(self.tbler.shape[-1]) * self.snr_step
-        for row in measured_grant_profiles(self.re_per_prb):
-            mcs = row["mcs"]
-            col = mcs-self.min_mcs
-            matched = measured_grant_mask(row, mcs, self.cb_size[bands, 0, col], self.num_cb[bands, 0, col],
-                                          self.tbs[bands, 0, col],
-                                          self.widths[bands]*self.re_per_prb*self.modulation_order[mcs])
-            if not np.all(matched):
-                raise ValueError(f"Measured AWGN grant does not match 13 PRB/rank 1/MCS {mcs}")
-            # A single code block carries the entire TB. Both min_mcs modes
-            # share this native-grid array, starting at absolute MCS 3.
-            midpoint, slope = row["midpoint_db"], row["logit_slope_per_db"]
-            self.tbler[bands, 0, mcs-3] = expit((midpoint-db)*slope)
-            self._grant_midpoint[mcs], self._grant_slope[mcs] = midpoint, slope
-            self.measured_thresholds[mcs] = _fitted_threshold(midpoint, slope, self.target)
+        for rank in (1, 2, 3, 4) if bands.size else ():
+            idx = rank - 1
+            for row in measured_grant_profiles(self.re_per_prb, rank):
+                mcs = row["mcs"]
+                col = mcs - self.min_mcs
+                coded = self.widths[bands] * self.re_per_prb * rank * self.modulation_order[mcs]
+                if not measured_grant_mask(row, mcs, self.cb_size[bands, idx, col], self.num_cb[bands, idx, col],
+                                           self.tbs[bands, idx, col], coded, rank).all():
+                    raise ValueError(f"Measured grant does not match 13 PRB/rank {rank}/MCS {mcs}")
+                midpoint, slope = row["midpoint_db"], row["logit_slope_per_db"]
+                self.tbler[bands, idx, mcs-3] = expit((midpoint-db)*slope)
+                self._grant_midpoint[idx, mcs], self._grant_slope[idx, mcs] = midpoint, slope
+                self.grant_thresholds[rank, mcs] = _fitted_threshold(midpoint, slope, self.target)
+        # The single-layer diagnostics expose this mapping indexed by MCS.
+        self.measured_thresholds = {m: v for (r, m), v in self.grant_thresholds.items() if r == 1}
 
     def _add_low_mcs(self, cw_lengths):
         from .r19_low_mcs import low_mcs_beta, low_mcs_curve
@@ -442,37 +438,18 @@ class BandLink:
                 probability[ue, j] = self.tbler[bands[ue], r_idx[ue], mcs[ue, j] - 3, cells_hi]
                 ue, j = np.nonzero(low)
                 probability[ue, j] = self._low_probability(effective[ue, j], bands[ue], r_idx[ue], mcs[ue, j])
-        if self.measured_thresholds:
-            # Only three grant profiles have continuous fits. Avoid evaluating
-            # logarithms for any other scheduler candidate or HARQ process.
-            rows = np.flatnonzero(self.measured_band[bands] & (ranks == 1))
+        if self.grant_thresholds:
+            rows = np.flatnonzero(self.measured_band[bands])
             if rows.size:
-                if full_table:
-                    gc = self._grant_cols
-                    mcs_g = self.mcs[gc]
+                candidates = np.broadcast_to(col, effective.shape)[rows] + self.min_mcs
+                rank_index = r_idx[rows, None]
+                i, j = np.nonzero(self._grant_slope[rank_index, candidates])
+                if i.size:
+                    users = rows[i]
+                    key = (r_idx[users], candidates[i, j])
                     probability = probability.astype(float, copy=False)
-                    probability[rows[:, None], gc[None, :]] = _fitted_bler(
-                        effective[rows[:, None], gc[None, :]],
-                        self._grant_midpoint[mcs_g], self._grant_slope[mcs_g])
-                elif n_cols == 1:
-                    c_r = (col[rows, 0] if col.shape[0] == n_rows else np.broadcast_to(col[0, 0], (len(rows),)))
-                    cand = c_r + self.min_mcs
-                    hit = np.flatnonzero(self._grant_slope[cand])
-                    if hit.size:
-                        mcs_h = cand[hit]
-                        ue = rows[hit]
-                        probability = probability.astype(float, copy=False)
-                        probability[ue, 0] = _fitted_bler(
-                            effective[ue, 0], self._grant_midpoint[mcs_h], self._grant_slope[mcs_h])
-                else:
-                    candidates = np.broadcast_to(col, effective.shape)[rows] + self.min_mcs
-                    i, j = np.nonzero(self._grant_slope[candidates])
-                    if i.size:
-                        mcs_h = candidates[i, j]
-                        ue = rows[i]
-                        probability = probability.astype(float, copy=False)
-                        probability[ue, j] = _fitted_bler(
-                            effective[ue, j], self._grant_midpoint[mcs_h], self._grant_slope[mcs_h])
+                    probability[users, j] = _fitted_bler(
+                        effective[users, j], self._grant_midpoint[key], self._grant_slope[key])
         return probability
 
     def _min_max_sinr(self, x, bands, ranks):
@@ -515,13 +492,15 @@ class BandLink:
             mean = (w[:, 0] * (np.exp(-centered[:, 0, 0] / b_val) + np.exp(-centered[:, 0, 1] / b_val))
                     + w[:, 1] * (np.exp(-centered[:, 1, 0] / b_val) + np.exp(-centered[:, 1, 1] / b_val))) * 0.5
         elif (ranks <= 2).all():
-            mean = (w[:, 0] * np.exp(-centered[:, 0, 0] / b_val)
-                    + w[:, 1] * np.exp(-centered[:, 1, 0] / b_val))
+            mean = np.empty(len(ranks), dtype=np.float64)
+            if r1.any():
+                b1 = b_val[r1]
+                mean[r1] = (w[r1, 0] * np.exp(-centered[r1, 0, 0] / b1)
+                            + w[r1, 1] * np.exp(-centered[r1, 1, 0] / b1))
             r2 = ~r1
             b2 = b_val[r2]
-            mean[r2] = (mean[r2]
-                        + w[r2, 0] * np.exp(-centered[r2, 0, 1] / b2)
-                        + w[r2, 1] * np.exp(-centered[r2, 1, 1] / b2)) * 0.5
+            mean[r2] = (w[r2, 0] * (np.exp(-centered[r2, 0, 0] / b2) + np.exp(-centered[r2, 0, 1] / b2))
+                        + w[r2, 1] * (np.exp(-centered[r2, 1, 0] / b2) + np.exp(-centered[r2, 1, 1] / b2))) * 0.5
         else:
             out = np.empty(len(ranks), dtype=np.float64)
             for r in (1, 2, 3, 4):
