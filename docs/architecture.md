@@ -14,6 +14,11 @@
 
 它的核心目标是公平测出**“假设基站完美知道信道（理想估计 ICE）”与“只能靠真实导频去猜信道（真实估计 RCE）”之间到底差多少吞吐量**，同时支持从经典理论基线（宽带 SVD + 单符号 DM-RS）一键切换到贴近商用 5G 终端的高保真模式（3GPP 4T 码本 + 双符号 DM-RS + 抗色散干扰估计）。底层张量计算既支持在 NVIDIA CUDA GPU 上运行，也完整兼容纯 CPU 环境。
 
+<p align="center">
+  <img src="assets/simulation_scenario.png" alt="5G NR Rel-19 上行多站多用户仿真场景示意图" width="100%" /><br />
+  <em>图 1：多站多用户仿真场景与信号/干扰结构总览 — 7 站 21 扇区六边形环绕拓扑中同时建模目标上行 MU-MIMO 波束、站内同扇区复用干扰、站内异扇区泄漏与站外跨站同频干扰。</em>
+</p>
+
 ---
 
 ## 2. 一个上行时隙里到底发生了什么？（4 步大白话流程）
@@ -90,7 +95,7 @@ flowchart TD
 
 <p align="center">
   <img src="assets/architecture_overview.svg" alt="五层解耦架构与 TDD DDDSU 因果流水线" width="100%" /><br />
-  <em>图 1：五层解耦架构总览（左）与 TDD <code>DDDSU</code> 因果时隙执行流水线（右）。</em>
+  <em>图 2：五层解耦架构总览（左）与 TDD <code>DDDSU</code> 因果时隙执行流水线（右）。</em>
 </p>
 
 <details>
