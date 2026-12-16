@@ -303,18 +303,30 @@ class MatchedPrediction:
                 if self.use_aging:
                     self.alternate_rank_response = torch.empty_like(self.rank_response)
 
-            def precoded_rank_response(cfr):
-                scaled = cfr * ratio.sqrt()[:, None, None, None]
+            def precoded_rank_response(cfr, sel=None):
+                r_sel = ratio if sel is None else ratio[sel]
+                rb_sel = rb if sel is None else rb[sel]
+                scaled = cfr * r_sel.sqrt()[:, None, None, None]
                 transformed = torch.fft.fft2(scaled.unflatten(-2, (2, 8, 16)), dim=(-3, -2), norm="ortho")
-                basis = transformed.flatten(-3, -2).permute(0, 3, 1, 2, 4).reshape(len(ids), 1, 512, 4)
-                return (basis @ rb).reshape(len(ids), 4, 128, 2, 2, 4)
+                basis = transformed.flatten(-3, -2).permute(0, 3, 1, 2, 4).reshape(len(cfr), 1, 512, 4)
+                return (basis @ rb_sel).reshape(len(cfr), 4, 128, 2, 2, 4)
 
             if self.use_aging:
                 previous_slot = self.last_report[ids, bands]
-                seen = torch.from_numpy((previous_slot >= 0) & (previous_slot < slot))
-                earlier = h.flip(1)
-                earlier[seen] = self.last_cfr[idx[seen], band[seen]]
-                self.alternate_rank_response[idx, band] = precoded_rank_response(earlier)
+                update = previous_slot != slot
+                if update.any():
+                    if update.all():
+                        seen = torch.from_numpy(previous_slot >= 0)
+                        earlier = h.flip(1)
+                        earlier[seen] = self.last_cfr[idx[seen], band[seen]]
+                        self.alternate_rank_response[idx, band] = precoded_rank_response(earlier)
+                    else:
+                        upd = torch.from_numpy(update)
+                        idx_u, band_u, h_u = idx[upd], band[upd], h[upd]
+                        seen = torch.from_numpy(previous_slot[update] >= 0)
+                        earlier = h_u.flip(1)
+                        earlier[seen] = self.last_cfr[idx_u[seen], band_u[seen]]
+                        self.alternate_rank_response[idx_u, band_u] = precoded_rank_response(earlier, upd)
                 self.last_cfr[idx, band] = h
             rank_resp = precoded_rank_response(h)
             self.rank_response[idx, band] = rank_resp
@@ -323,8 +335,10 @@ class MatchedPrediction:
             b_cpu = (beams.detach().to(device="cpu", dtype=torch.complex64)
                      if isinstance(beams, torch.Tensor) else torch.as_tensor(beams, dtype=torch.complex64))
 
-            def precoded_response(cfr):
-                response = (cfr @ b_cpu[:, None]) * ratio.sqrt()[:, None, None, None]
+            def precoded_response(cfr, sel=None):
+                b_sel = b_cpu if sel is None else b_cpu[sel]
+                r_sel = ratio if sel is None else ratio[sel]
+                response = (cfr @ b_sel[:, None]) * r_sel.sqrt()[:, None, None, None]
                 transformed = torch.fft.fft2(response.unflatten(-2, (2, 8, 16)), dim=(-3, -2), norm="ortho")
                 return transformed.flatten(-3, -2).permute(0, 3, 1, 2, 4)
 
@@ -332,10 +346,20 @@ class MatchedPrediction:
                 # Re-evaluate a past observation under the *current* precoder.
                 # The other measured frequency supplies a cold-start sample.
                 previous_slot = self.last_report[ids, bands]
-                seen = torch.from_numpy((previous_slot >= 0) & (previous_slot < slot))
-                earlier = h.flip(1)
-                earlier[seen] = self.last_cfr[idx[seen], band[seen]]
-                self.alternate_response[idx, band] = precoded_response(earlier)
+                update = previous_slot != slot
+                if update.any():
+                    if update.all():
+                        seen = torch.from_numpy(previous_slot >= 0)
+                        earlier = h.flip(1)
+                        earlier[seen] = self.last_cfr[idx[seen], band[seen]]
+                        self.alternate_response[idx, band] = precoded_response(earlier)
+                    else:
+                        upd = torch.from_numpy(update)
+                        idx_u, band_u, h_u = idx[upd], band[upd], h[upd]
+                        seen = torch.from_numpy(previous_slot[update] >= 0)
+                        earlier = h_u.flip(1)
+                        earlier[seen] = self.last_cfr[idx_u[seen], band_u[seen]]
+                        self.alternate_response[idx_u, band_u] = precoded_response(earlier, upd)
                 self.last_cfr[idx, band] = h
             self.response[idx, band] = precoded_response(h)
         p = np.asarray(beam_energy, dtype=np.float32)

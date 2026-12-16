@@ -261,3 +261,62 @@ class PairSchedulerTest(unittest.TestCase):
             key = s.sector[assigned] * 5 + g.bands[assigned]
             self.assertTrue((np.bincount(key) <= 2).all())
             self.assertTrue((np.bincount(key, weights=g.ranks[assigned]) <= 4).all())
+
+    def test_direct_frozen_covariance_without_cb_version_invalidates_stale_cache(self):
+        from dataclasses import fields
+        from sls.r19_causal_covariance import CausalMuCovariance, FrozenMuCovariance
+        from sls.r19_mu_prediction import MatchedPrediction
+        from sls.r19_mu_radio import sounding_beam_energy
+        from sls.r19_pair_scheduler import PairGrant
+
+        n_ue = 3
+        link = BandLink((65,), min_mcs=0)
+        members = np.arange(n_ue)[None, :]
+        gen = torch.Generator().manual_seed(314)
+        h = torch.randn((n_ue, 2, 256, 4), dtype=torch.complex64, generator=gen)
+        beams = torch.linalg.qr(torch.randn((n_ue, 4, 4), dtype=torch.complex64, generator=gen))[0]
+        energy = sounding_beam_energy(h).numpy()
+        snr = np.full(n_ue, 10.0)
+
+        for cold_start in ("snapshot", "direct"):
+            with self.subTest(cold_start=cold_start):
+                pred = MatchedPrediction(np.zeros(n_ue, dtype=int), (65,), "cpu")
+                cov0 = (CausalMuCovariance(1, 1, "cpu").snapshot(4)
+                        if cold_start == "snapshot"
+                        else FrozenMuCovariance(1, 1, None, None, None, "cpu"))
+                pred.publish(np.arange(n_ue), np.zeros(n_ue, dtype=int), h, beams, energy, snr, 4, covariance=cov0)
+                rx = SimpleNamespace(available=pred.last_report >= 0, mu_prediction=pred)
+                sched = PairScheduler(link, members)
+                hist = np.ones(n_ue)
+                elig = np.ones(n_ue, dtype=bool)
+                retry = np.zeros((n_ue, 1), dtype=bool)
+                zr = np.zeros(n_ue, dtype=int)
+                offs = np.zeros((n_ue, 6))
+                probe = np.zeros(n_ue, dtype=bool)
+                warm = sched.allocate(rx, hist, elig, retry, zr, zr, offs, probe)
+                self.assertTrue((warm.mcs >= 0).any())
+
+                # Direct FrozenMuCovariance with cb_version=None and strong prior interference,
+                # updating only UE 0 so UE 1/2 have unchanged user_epoch.
+                excess = torch.zeros((256 * 256, 2), dtype=torch.complex64)
+                exposure = torch.zeros(256 * 256, dtype=torch.float32)
+                prior_power = torch.full((1, 2), 1e4, dtype=torch.float32)
+                cov1 = FrozenMuCovariance(1, 1, excess, exposure, prior_power, "cpu")
+                self.assertIsNone(cov1.cb_version)
+                pred.publish([0], [0], h[:1], beams[:1], energy[:1], snr[:1], 9, covariance=cov1)
+
+                got = sched.allocate(rx, hist, elig, retry, zr, zr, offs, probe)
+                ref = PairScheduler(link, members).allocate(rx, hist, elig, retry, zr, zr, offs, probe)
+                for f in fields(PairGrant):
+                    np.testing.assert_array_equal(getattr(got, f.name), getattr(ref, f.name))
+                cold_ref = PairScheduler(link, members)
+                cold_ref._refresh(rx)
+                np.testing.assert_array_equal(sched.grid, cold_ref.grid)
+
+                # Direct covariance swap without bumping epoch must also invalidate.
+                cov2 = FrozenMuCovariance(1, 1, excess, exposure, torch.full((1, 2), 10.0, dtype=torch.float32), "cpu")
+                pred.covariance = cov2
+                got2 = sched.allocate(rx, hist, elig, retry, zr, zr, offs, probe)
+                ref2 = PairScheduler(link, members).allocate(rx, hist, elig, retry, zr, zr, offs, probe)
+                for f in fields(PairGrant):
+                    np.testing.assert_array_equal(getattr(got2, f.name), getattr(ref2, f.name))

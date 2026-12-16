@@ -6,12 +6,24 @@ measurements cover large blocks and the finite-SNR waterfall tail.
 
 from dataclasses import dataclass
 from functools import cached_property
+import math
+import numbers
 
+import numpy as np
 import torch
 from sionna.phy.nr.utils import calculate_tb_size, decode_mcs_index
 from sionna.sys import EESM
 from .pusch_bler_table import PuschTable1, center_grant_sinr
 from .pusch_low_lookup import LowMCSLookup, MeasuredGrantLookup, measured_tbler
+
+
+def _finite_real(value, name):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a finite real number")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be a finite real number")
+    return val
 
 
 def encodable_code_rate(cb_size, cw_lengths):
@@ -43,10 +55,12 @@ class OuterLoop:
     """
 
     def __init__(self, cfg):
-        if not 0 < cfg.bler_target < 1 or cfg.olla_step_db <= 0:
+        bler_target = _finite_real(cfg.bler_target, "bler_target")
+        olla_step_db = _finite_real(cfg.olla_step_db, "olla_step_db")
+        if not 0 < bler_target < 1 or olla_step_db <= 0:
             raise ValueError("OLLA requires a BLER target in (0,1) and a positive NACK step")
-        self.nack_step_db = cfg.olla_step_db
-        self.ack_step_db = self.nack_step_db * cfg.bler_target / (1 - cfg.bler_target)
+        self.nack_step_db = olla_step_db
+        self.ack_step_db = self.nack_step_db * bler_target / (1 - bler_target)
         self.offset_db = torch.zeros(cfg.num_users)
 
     def update(self, ack: torch.Tensor) -> None:
@@ -60,9 +74,16 @@ class LinkAdapter:
     """Select the highest MCS that meets the predicted TB error target."""
 
     def __init__(self, cfg, rng: torch.Generator | None = None):
-        self.bler_target = cfg.bler_target
+        bler_target = _finite_real(cfg.bler_target, "bler_target")
+        if not 0 < bler_target < 1:
+            raise ValueError("bler_target must be finite and in (0, 1)")
+        self.bler_target = bler_target
         self.rng = rng
-        self.min_mcs = getattr(cfg, "min_mcs", 3)
+        min_mcs = getattr(cfg, "min_mcs", 3)
+        if (isinstance(min_mcs, (bool, np.bool_)) or not isinstance(min_mcs, (int, np.integer))
+                or not 0 <= int(min_mcs) <= 28):
+            raise ValueError("min_mcs must be an integer in 0..28")
+        self.min_mcs = int(min_mcs)
         self.mcs = torch.arange(self.min_mcs, 29, dtype=torch.int32)
         self.eesm = EESM(sinr_eff_max_db=60., precision="double", device="cpu")
         # CP-OFDM PUSCH uses TS 38.214 Table 5.1.3.1-1. Sionna stores
@@ -83,8 +104,9 @@ class LinkAdapter:
         self.encodable = encodable_code_rate(self.cb_size, cw_lengths)
         self.measured_grants = MeasuredGrantLookup(self.min_mcs, self.mcs, self.cb_size, self.num_cb,
                                                    self.tbs, coded_bits, re_per_prb=cfg.re_per_prb, max_layers=1)
-        self.low = (LowMCSLookup(self.cb_size, self.num_cb, 2 * cfg.re_per_prb, re_per_prb=cfg.re_per_prb)
-                    if self.min_mcs == 0 else None)
+        self.low = (LowMCSLookup(self.cb_size, self.num_cb, 2 * cfg.re_per_prb,
+                                 re_per_prb=cfg.re_per_prb, min_mcs=self.min_mcs)
+                    if self.min_mcs < 3 else None)
 
     @staticmethod
     def _grant_sinr(sinr, allocation):
@@ -165,7 +187,7 @@ class LinkAdapter:
         if offset_db is not None:
             if offset_db.shape != counts.shape or not torch.isfinite(offset_db).all():
                 raise ValueError("Expected one finite SINR offset per UE")
-            adjusted = effective * 10 ** (offset_db[:, None] / 10)
+            adjusted = effective * 10 ** (offset_db.clamp(-300., 300.)[:, None] / 10)
             predicted = self._tbler(mcs_grid, adjusted, counts[:, None], columns)
         eligible = (counts[:, None] > 0) & (predicted <= self.bler_target) & baseline.isfinite()
         selected = torch.where(eligible, mcs_grid, -1).amax(dim=1)

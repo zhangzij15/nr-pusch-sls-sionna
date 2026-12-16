@@ -192,10 +192,10 @@ def allocate_mu(solo, paired, history, eligible, retry, members, retry_rank, ret
         pair_total = pair_scores.sum(axis=1)
         solo_best = sp.max(axis=1)
         double = empty & (n_users >= 2) & np.isfinite(pair_total) & (pair_total >= solo_best)
-        use_pair_rank = double | ~empty
+        use_pair_rank = double | ~empty | ~np.isfinite(solo_best)
         best_solo = sp.argmax(axis=1)
         best = np.where(use_pair_rank, first, best_solo)
-        score = np.where(double, pair_total, np.where(empty, solo_best, pair_scores[:, 0]))
+        score = np.where(double, pair_total, np.where(use_pair_rank, pair_scores[:, 0], solo_best))
         score = np.where(open_band, score, -np.inf)
         proposed = score.argmax(axis=1)
         c = cs[np.isfinite(score[cs, proposed])]
@@ -275,6 +275,8 @@ class TrafficCase:
         self.forecast_errors = []
         if rank1_rescue and not pf_admission:
             raise ValueError("rank-1 recovery requires PF admission")
+        if matched_mu and not pf_admission:
+            raise ValueError("receiver-matched MU requires PF admission")
         self.min_mcs = min_mcs
         self.admission_cache = None
         if pf_admission:
@@ -802,12 +804,16 @@ def simulate(
         or network.link_adaptation != "olla"
     ):
         raise ValueError("R19 simulation requires DDDSU, 30 kHz SCS, 273 PRBs, matching DMRS overhead and PF/OLLA")
+    link_min_mcs = getattr(link, "min_mcs", None)
     if (
         not np.array_equal(link.widths, BANDS)
         or link.target != network.bler_target
         or getattr(link, "dmrs_symbols", 1) != dmrs_symbols
+        or (link_min_mcs is not None and link_min_mcs != network.min_mcs)
     ):
-        raise ValueError("R19 link bands, DMRS overhead and BLER target must match the radio allocation and OLLA")
+        raise ValueError(
+            "R19 link bands, min_mcs, DMRS overhead and BLER target must match the radio allocation and OLLA"
+        )
     if srs_model is None:
         srs_model = "pilot_ls" if channel_model == "exact" else "fixed_nmse"
     if mu_prediction is None:
@@ -970,34 +976,37 @@ def simulation_hash(
         "r19_mu_prediction.py",
         "r19_soft_qam.py",
     )
+    def read_text_bytes(path):
+        return (path if hasattr(path, "read_bytes") else Path(path)).read_bytes().replace(b"\r\n", b"\n")
+
     for name in [
         *(pkg_dir / f for f in core_files),
         cb_calibration,
         cb_calibration.with_name("r19_edge_awgn.json"),
         *source_files(),
     ]:
-        source.update(Path(name).read_bytes())
+        source.update(read_text_bytes(name))
     for dependency in ("sionna", "torch", "numpy", "scipy"):
         source.update(f"{dependency}={version(dependency)}\n".encode())
-    source.update(files("sionna.sys").joinpath("bler_tables", "PDSCH_table1.json").read_bytes())
+    source.update(read_text_bytes(files("sionna.sys").joinpath("bler_tables", "PDSCH_table1.json")))
     if pf_admission or mu_irc:
-        source.update((pkg_dir / "r19_pf_admission.py").read_bytes())
+        source.update(read_text_bytes(pkg_dir / "r19_pf_admission.py"))
     if mu_irc:
         for name in ("r19_mu_reference.py", "r19_mu_oracle.py"):
-            source.update((pkg_dir / name).read_bytes())
+            source.update(read_text_bytes(pkg_dir / name))
     if srs_model == "pilot_ls":
         for name in ("r19_srs.py", "r19_srs_pilots.py"):
-            source.update((pkg_dir / name).read_bytes())
+            source.update(read_text_bytes(pkg_dir / name))
     if mu_prediction == "receiver":
         for name in ("r19_pair_scheduler.py", "r19_causal_covariance.py"):
-            source.update((pkg_dir / name).read_bytes())
+            source.update(read_text_bytes(pkg_dir / name))
     if dmrs_symbols == 2:
         source.update(b"dmrs.symbols=2\n")
-        source.update((pkg_dir / "r19_fd_occ_scheduler.py").read_bytes())
-        source.update(cb_calibration.with_name("low_mcs_awgn_144.json").read_bytes())
+        source.update(read_text_bytes(pkg_dir / "r19_fd_occ_scheduler.py"))
+        source.update(read_text_bytes(cb_calibration.with_name("low_mcs_awgn_144.json")))
     if precoding == "codebook":
         source.update(f"precoding=codebook;subset={codebook_subset};power={full_power_mode}\n".encode())
-        source.update((pkg_dir / "r19_ul_codebook.py").read_bytes())
+        source.update(read_text_bytes(pkg_dir / "r19_ul_codebook.py"))
     if ruu_mode == "linear":
         source.update(b"ruu-mode=linear\n")
     return source.hexdigest()

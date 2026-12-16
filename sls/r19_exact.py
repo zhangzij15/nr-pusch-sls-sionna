@@ -154,8 +154,23 @@ class R19ExactChannel(R19Channel):
         los = self._home_direct_cpu * los_phase[:, None, None]
         return (nlos + los).unflatten(-1, (256, 4))
 
-    def _compute_home_sparse(self, us, bs, slot):
+    @staticmethod
+    def _normalize_indices(indices, sizes):
+        normalized = []
+        oob = None
+        for idx, size in zip(indices, sizes):
+            norm = torch.where(idx < 0, idx + size, idx)
+            bad = (norm < 0) | (norm >= size)
+            oob = bad if oob is None else (oob | bad)
+            normalized.append(norm)
+        if bool(oob.any()):
+            raise IndexError("channel index out of bounds")
+        return tuple(normalized)
+
+    def _compute_home_sparse(self, us, bs, slot, *, _normalized=False):
         n_bands = len(self.subband_prbs)
+        if not _normalized:
+            us, bs = self._normalize_indices((us, bs), (self.users, n_bands))
         flat_u = us.flatten()
         flat_b = bs.flatten()
         uniq_ub, inv_ub = torch.unique(flat_u * n_bands + flat_b, return_inverse=True)
@@ -229,10 +244,11 @@ class R19ExactChannel(R19Channel):
             return self._cached[cs, us, bs]
         if cs.numel() == 0:
             return self._fields.new_empty((*cs.shape, 256, 4))
+        cs, us, bs = self._normalize_indices((cs, us, bs), (21, self.users, len(self.subband_prbs)))
         if (cs == self.serving[us]).all():
             if self._home_slot == slot:
                 return self._home_cache[us, bs]
-            return self._compute_home_sparse(us, bs, slot)
+            return self._compute_home_sparse(us, bs, slot, _normalized=True)
         pairs = (len(self.subband_prbs) + 1) // 2
         ids, inverse = torch.unique(((cs * self.users + us) * pairs + bs // 2).flatten(), return_inverse=True)
         values = []
@@ -515,11 +531,14 @@ class R19ExactChannel(R19Channel):
         c, u, b, ids = (torch.as_tensor(x, device=self.device, dtype=torch.long)
                         for x in (cells, users, bands, directions))
         if isinstance(symbol, (tuple, list)):
+            if any(isinstance(s, (bool, np.bool_)) or not isinstance(s, (int, np.integer)) for s in symbol):
+                raise ValueError("Type-A DMRS is on symbol 2 or 3")
             sym_tuple = tuple(int(s) for s in symbol)
             if sym_tuple != (2, 3):
                 raise ValueError("Type-A DMRS is on symbol 2 or 3")
         else:
-            if symbol not in (2, 3):
+            if (isinstance(symbol, (bool, np.bool_)) or not isinstance(symbol, (int, np.integer))
+                    or int(symbol) not in (2, 3)):
                 raise ValueError("Type-A DMRS is on symbol 2 or 3")
             sym_tuple = (int(symbol),)
         n_sym = len(sym_tuple)
@@ -618,11 +637,22 @@ class R19ExactChannel(R19Channel):
         """
         c, u, b, ids, pos = (torch.as_tensor(x, device=self.device, dtype=torch.long)
                              for x in (cells, users, bands, directions, tx_pos))
+        if (isinstance(dmrs_symbols, (bool, np.bool_)) or not isinstance(dmrs_symbols, (int, np.integer))
+                or int(dmrs_symbols) not in (1, 2)):
+            raise ValueError("DMRS length must be one or two symbols")
+        dmrs_symbols = int(dmrs_symbols)
         if len(self.subband_prbs) % 2:
             raise ValueError("each scheduling band must have two frequency groups")
+        re_total = 12 * dmrs_symbols
+        if (c.ndim != 1 or u.shape != c.shape or b.shape != c.shape
+                or ids.shape != (len(c), 8) or pos.shape != c.shape
+                or not torch.is_tensor(ue_pilots) or ue_pilots.ndim != 5
+                or ue_pilots.shape[1] != 2 or ue_pilots.shape[2] not in (1, 3)
+                or ue_pilots.shape[3:] != (4, re_total)
+                or (len(c) > 0 and ue_pilots.shape[0] == 0)):
+            raise ValueError("provide one cell, UE, band, eight directions, tx_pos and valid ue_pilots per link")
         self._prepare_beamspace()
         prbs = ue_pilots.size(2)
-        re_total = 12 * dmrs_symbols
         multi_strata = isinstance(data_symbols, (tuple, list))
         if multi_strata:
             n_strata = len(data_symbols)

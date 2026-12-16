@@ -232,3 +232,37 @@ class MeasurementCohortTest(unittest.TestCase):
         with patch.object(Path, "read_bytes", mutate_pf_admission):
             self.assertNotEqual(simulation_hash(False, True, "fixed_nmse", "single_user", 0), h_mu)
             self.assertEqual(simulation_hash(False, False, "fixed_nmse", "single_user", 0), h_su)
+
+    def test_traffic_case_rejects_matched_mu_without_pf_admission(self):
+        cfg = replace(NETWORK, num_rings=0, users_per_sector=1)
+        with self.assertRaisesRegex(ValueError, "PF admission"):
+            TrafficCase("full_buffer", 42, np.arange(3), 0, 20, cfg,
+                        pf_admission=False, mu_irc=True, matched_mu=True)
+
+    def test_simulation_rejects_link_min_mcs_mismatch(self):
+        for link_min, net_min in ((3, 0), (0, 3)):
+            with self.subTest(link_min=link_min, net_min=net_min), self.assertRaises(ValueError):
+                link = FixedLink()
+                link.min_mcs = link_min
+                simulate(42, 0, 1, "cpu", link, "exact", replace(NETWORK, min_mcs=net_min), channel=object())
+
+    def test_simulation_hash_normalizes_crlf_line_endings(self):
+        from pathlib import Path
+        from sls.engine import simulation_hash
+
+        orig_read = Path.read_bytes
+
+        def as_lf(path_self):
+            return orig_read(path_self).replace(b"\r\n", b"\n")
+
+        def as_crlf(path_self):
+            return orig_read(path_self).replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+
+        kwargs = dict(dmrs_symbols=2, precoding="codebook", codebook_subset="partialAndNonCoherent",
+                      full_power_mode="mode1", ruu_mode="linear")
+        with patch.object(Path, "read_bytes", as_lf):
+            h_lf = simulation_hash(True, True, "pilot_ls", "receiver", 0, **kwargs)
+        with patch.object(Path, "read_bytes", as_crlf):
+            h_crlf = simulation_hash(True, True, "pilot_ls", "receiver", 0, **kwargs)
+        self.assertEqual(h_lf, h_crlf)
+        self.assertEqual(simulation_hash(True, True, "pilot_ls", "receiver", 0, **kwargs), h_lf)

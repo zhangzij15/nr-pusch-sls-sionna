@@ -545,7 +545,8 @@ class BandLink:
             eff = self._effective(xa, b, r, self.beta[None])
             col = self._all_cols
             original = self._prob(eff, b, r, col)
-            adjusted = original if offset_db is None else self._prob(eff * 10**(off_a[:, None]/10), b, r, col)
+            adjusted = (original if offset_db is None
+                        else self._prob(eff * np.power(10., np.clip(off_a[:, None], -300., 300.) / 10.), b, r, col))
             best_col = np.where((adjusted <= self.target) & np.isfinite(original), self.columns, -1).max(axis=1)
             recover = np.zeros(m, dtype=bool)
             if offset_db is not None:
@@ -580,7 +581,7 @@ class BandLink:
             hi_adj = hi_eff * (1. + 1.e-12)
             scale = None
         else:
-            scale = np.power(10., off_a / 10.)
+            scale = np.power(10., np.clip(off_a, -300., 300.) / 10.)
             lo_adj = (lo_eff * (1. - 1.e-12)) * scale
             hi_adj = (hi_eff * (1. + 1.e-12)) * scale
 

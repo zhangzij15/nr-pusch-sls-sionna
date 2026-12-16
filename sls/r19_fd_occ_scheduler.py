@@ -253,22 +253,25 @@ class FDOCCScheduler(PairScheduler):
             cbv = getattr(cov, "cb_version", None)
             self._cache_cov_ver = None if cbv is None else np.asarray(cbv, dtype=np.int64).copy()
             return True
-        if self._cache_epoch == epoch:
+        cov = getattr(predictor, "covariance", None)
+        if self._cache_epoch == epoch and cov is self._cache_cov_obj:
             return True
 
         ue = getattr(predictor, "user_epoch", None)
-        cov = getattr(predictor, "covariance", None)
         cbv = getattr(cov, "cb_version", None)
+        cbv = None if cbv is None else np.asarray(cbv, dtype=np.int64)
         if ue is None or self._cache_user_epoch is None:
             self._clear_all_caches()
         else:
             dirty_ub = (ue != self._cache_user_epoch)
-            if cbv is not None and self._cache_cov_ver is not None:
+            n_cells = len(self.members)
+            if (cbv is not None and self._cache_cov_ver is not None
+                    and cbv.shape == self._cache_cov_ver.shape == (n_cells, self.nbands)):
                 dirty_cb = (cbv != self._cache_cov_ver)
             elif cov is self._cache_cov_obj:
-                dirty_cb = np.zeros((len(self.members), self.nbands), dtype=bool)
+                dirty_cb = np.zeros((n_cells, self.nbands), dtype=bool)
             else:
-                dirty_cb = np.ones((len(self.members), self.nbands), dtype=bool)
+                dirty_cb = np.ones((n_cells, self.nbands), dtype=bool)
             if dirty_cb.any():
                 dirty_ub = dirty_ub | dirty_cb[self.sector]
             if dirty_ub.all():

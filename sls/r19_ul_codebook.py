@@ -353,6 +353,33 @@ def codebook_matrices(rank, *, subset="fullyAndPartialAndNonCoherent",
     return _cached_scaled_codebook(rank, subset, full_power_mode, str(dev), dtype).clone()
 
 
+def _mmse_sinr_from_gram(gram_r):
+    """Post-MMSE per-layer SINR from Hermitian PSD gram_r = H^H H, with SPD eigh fallback."""
+    r = gram_r.shape[-1]
+    eye = torch.eye(r, dtype=gram_r.dtype, device=gram_r.device)
+    block = gram_r + eye
+    inverse, info = torch.linalg.inv_ex(block)
+    diag_inv = inverse.diagonal(dim1=-2, dim2=-1).real
+    trace = gram_r.diagonal(dim1=-2, dim2=-1).real.sum(dim=-1)
+    bad = (info != 0) | (~torch.isfinite(diag_inv).all(dim=-1)) | (diag_inv <= 0).any(dim=-1) | (trace > 1e13)
+    if not bad.any():
+        response = (gram_r @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.0)
+        return response / diag_inv
+    response = (gram_r @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.0)
+    sinr = response / diag_inv.clamp_min(torch.finfo(diag_inv.dtype).tiny)
+    g_bad = gram_r[bad]
+    herm = 0.5 * (g_bad + g_bad.mH)
+    eigvals, eigvecs = torch.linalg.eigh(herm)
+    eigvals = eigvals.clamp_min(0.0)
+    inv_eig = 1.0 / (1.0 + eigvals)
+    gain_eig = torch.where(torch.isinf(eigvals), torch.ones_like(eigvals), eigvals * inv_eig)
+    weights = eigvecs.abs().square()
+    resp_bad = (weights * gain_eig.unsqueeze(-2)).sum(dim=-1)
+    mse_bad = (weights * inv_eig.unsqueeze(-2)).sum(dim=-1).clamp_min(torch.finfo(eigvals.dtype).tiny)
+    sinr[bad] = resp_bad / mse_bad
+    return sinr
+
+
 def select_tpmi(gram, weights, prb_w_over_noise, *,
                 subset="fullyAndPartialAndNonCoherent", full_power_mode="full"):
     """Select the wideband capacity-maximizing TPMI for each UE and rank 1..4.
@@ -399,10 +426,12 @@ def select_tpmi(gram, weights, prb_w_over_noise, *,
         raise ValueError(f"weights must have shape [{n_ue}, 2], got {tuple(w_sub.shape)}")
     if snr_prb.shape != (n_ue,):
         raise ValueError(f"prb_w_over_noise must have shape [{n_ue}], got {tuple(snr_prb.shape)}")
-    if (w_sub < 0).any():
-        raise ValueError("weights must be non-negative")
-    if (snr_prb < 0).any():
-        raise ValueError("prb_w_over_noise must be non-negative")
+    if not (torch.isfinite(gram_c.real).all() and torch.isfinite(gram_c.imag).all()):
+        raise ValueError("gram must be finite")
+    if not torch.isfinite(w_sub).all() or (w_sub < 0).any():
+        raise ValueError("weights must be finite and non-negative")
+    if not torch.isfinite(snr_prb).all() or (snr_prb < 0).any():
+        raise ValueError("prb_w_over_noise must be finite and non-negative")
 
     rank_beams = torch.zeros((n_ue, 4, 4, 4), dtype=torch.complex64, device=device)
     tpmi_indices = torch.zeros((n_ue, 4), dtype=torch.int64, device=device)
@@ -421,12 +450,8 @@ def select_tpmi(gram, weights, prb_w_over_noise, *,
         scaled_gram = gram_c * (snr_prb / float(r))[:, None, None, None]
         # [N, M, 2, r, r] effective post-precoder Gram matrix scaled by P_PRB / (r * N_0).
         gram_r = cb.mH[None, :, None] @ scaled_gram[:, None] @ cb[None, :, None]
-        eye = torch.eye(r, dtype=torch.complex128, device=device)
-        block = gram_r + eye
-        # Exact same post-MMSE layer SINR formula as sls/r19_receiver.py:310-319.
-        inverse = torch.linalg.inv(block)
-        response = (gram_r @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.0)
-        sinr = response / inverse.diagonal(dim1=-2, dim2=-1).real
+        # Exact same post-MMSE layer SINR formula as sls/r19_receiver.py, with SPD eigh fallback.
+        sinr = _mmse_sinr_from_gram(gram_r)
         cap = ((torch.log1p(sinr) * inv_ln2).sum(dim=-1) * w_sub[:, None, :]).sum(dim=-1)
 
         best_score, best_pos = cap.max(dim=1)

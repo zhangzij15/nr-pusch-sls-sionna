@@ -186,6 +186,45 @@ class MatchedPredictionTest(unittest.TestCase):
         np.testing.assert_array_equal(group_directions(p, group, 3), chosen)
         np.testing.assert_array_equal(select_directions(p[[1,2,0]], p[[3,4,4]], [True,False,True]), chosen)
 
+    def test_same_slot_republish_preserves_alternate_response_for_svd_and_codebook(self):
+        rng = torch.Generator().manual_seed(91)
+        h1 = torch.randn((2, 2, 256, 4), dtype=torch.complex64, generator=rng)
+        h2 = torch.randn((2, 2, 256, 4), dtype=torch.complex64, generator=rng)
+        b1 = torch.linalg.qr(torch.randn((2, 4, 4), dtype=torch.complex64, generator=rng))[0]
+        b2 = torch.linalg.qr(torch.randn((2, 4, 4), dtype=torch.complex64, generator=rng))[0]
+        rb1 = torch.linalg.qr(torch.randn((2, 4, 4, 4), dtype=torch.complex64, generator=rng))[0]
+        rb2 = torch.linalg.qr(torch.randn((2, 4, 4, 4), dtype=torch.complex64, generator=rng))[0]
+        e1 = sounding_beam_energy(h1).numpy()
+        e2 = sounding_beam_energy(h2).numpy()
+
+        for use_rank_beams in (False, True):
+            with self.subTest(use_rank_beams=use_rank_beams):
+                pred = MatchedPrediction([0, 0], [65, 13], "cpu", speed_kmh=[30., 30.])
+                pred.publish([0, 1], [0, 0], h1, b1, e1, [5., 6.], 3, covariance=self.r,
+                             rank_beams=rb1 if use_rank_beams else None)
+                # Advance only UE 0 to slot 163; UE 1 stays at slot 3.
+                pred.publish([0], [0], h2[:1], b2[:1], e2[:1], [5.], 163, covariance=self.r,
+                             rank_beams=rb2[:1] if use_rank_beams else None)
+                alt_bank = pred.alternate_rank_response if use_rank_beams else pred.alternate_response
+                alt_u0_before = alt_bank[0, 0].clone()
+                # Re-publish UE 0 at same slot 163 while UE 1 advances from 3 -> 163.
+                pred.publish([0, 1], [0, 0], h2, b2, e2, [5., 6.], 163, covariance=self.r,
+                             rank_beams=rb2 if use_rank_beams else None)
+                torch.testing.assert_close(alt_bank[0, 0], alt_u0_before, atol=0., rtol=0.)
+                # Verify UE 1's alternate response matches precoding h1[1] with b2[1] (not h2[1].flip(1)).
+                ref = MatchedPrediction([0], [65, 13], "cpu", speed_kmh=[30.])
+                ref.publish([0], [0], h1[1:2], b1[1:2], e1[1:2], [6.], 3, covariance=self.r,
+                            rank_beams=rb1[1:2] if use_rank_beams else None)
+                ref.publish([0], [0], h2[1:2], b2[1:2], e2[1:2], [6.], 163, covariance=self.r,
+                            rank_beams=rb2[1:2] if use_rank_beams else None)
+                ref_bank = ref.alternate_rank_response if use_rank_beams else ref.alternate_response
+                torch.testing.assert_close(alt_bank[1, 0], ref_bank[0, 0], atol=0., rtol=0.)
+                # Re-publishing all entries at the same slot 163 leaves both alternate entries intact.
+                alt_both_before = alt_bank[:, 0].clone()
+                pred.publish([0, 1], [0, 0], h2, b2, e2, [5., 6.], 163, covariance=self.r,
+                             rank_beams=rb2 if use_rank_beams else None)
+                torch.testing.assert_close(alt_bank[:, 0], alt_both_before, atol=0., rtol=0.)
+
 
 if __name__ == "__main__":
     unittest.main()

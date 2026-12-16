@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import itertools
 import math
 import sys
+import threading
 import weakref
 
 import numpy as np
@@ -15,20 +16,29 @@ _PORTS = 2 * _DIRECTIONS
 _DIR_SHIFTS = np.arange(8, dtype=np.int64) * 7
 _OFFDIAG_MASK = ~torch.eye(16, dtype=torch.bool)
 _COV_VERSION_COUNTER = itertools.count(1)
-_EIGH_POOL = None
-_EIGH_POOL_THREADS = 0
+_EIGH_POOLS = {}
+_EIGH_POOL_LOCK = threading.Lock()
 
 
 def _next_cov_version():
     return next(_COV_VERSION_COUNTER)
 
 
+def _get_eigh_pool(workers):
+    with _EIGH_POOL_LOCK:
+        pool = _EIGH_POOLS.get(workers)
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=workers)
+            _EIGH_POOLS[workers] = pool
+        return pool
+
+
 def _shutdown_eigh_pool():
-    global _EIGH_POOL, _EIGH_POOL_THREADS
-    if _EIGH_POOL is not None:
-        _EIGH_POOL.shutdown(wait=False)
-        _EIGH_POOL = None
-        _EIGH_POOL_THREADS = 0
+    with _EIGH_POOL_LOCK:
+        pools = list(_EIGH_POOLS.values())
+        _EIGH_POOLS.clear()
+    for pool in pools:
+        pool.shutdown(wait=False)
 
 
 atexit.register(_shutdown_eigh_pool)
@@ -36,7 +46,6 @@ atexit.register(_shutdown_eigh_pool)
 
 def _eigh_cpu_parallel(hermitian):
     """Run batched 16x16 complex128 eigh on CPU across torch.get_num_threads() workers."""
-    global _EIGH_POOL, _EIGH_POOL_THREADS
     m = hermitian.shape[0]
     nt = max(1, int(torch.get_num_threads()))
     if nt <= 1 or m < 32:
@@ -44,13 +53,9 @@ def _eigh_cpu_parallel(hermitian):
     n_workers = min(nt, m // 16)
     if n_workers <= 1:
         return torch.linalg.eigh(hermitian)
-    if _EIGH_POOL is None or _EIGH_POOL_THREADS != nt:
-        if _EIGH_POOL is not None:
-            _EIGH_POOL.shutdown(wait=False)
-        _EIGH_POOL = ThreadPoolExecutor(max_workers=nt)
-        _EIGH_POOL_THREADS = nt
+    pool = _get_eigh_pool(nt)
     chunks = torch.chunk(hermitian, n_workers, dim=0)
-    results = list(_EIGH_POOL.map(torch.linalg.eigh, chunks))
+    results = list(pool.map(torch.linalg.eigh, chunks))
     values = torch.cat([r[0] for r in results], dim=0)
     vectors = torch.cat([r[1] for r in results], dim=0)
     return values, vectors
@@ -64,7 +69,6 @@ def _make_whiten_chunk(blocks):
 
 def _whiten_cpu_parallel(blocks):
     """Compute batched 16x16 complex128 L^{-1} on CPU across torch.get_num_threads() workers."""
-    global _EIGH_POOL, _EIGH_POOL_THREADS
     m = blocks.shape[0]
     nt = max(1, int(torch.get_num_threads()))
     if nt <= 1 or m < 32:
@@ -72,13 +76,9 @@ def _whiten_cpu_parallel(blocks):
     n_workers = min(nt, m // 16)
     if n_workers <= 1:
         return _make_whiten_chunk(blocks)
-    if _EIGH_POOL is None or _EIGH_POOL_THREADS != nt:
-        if _EIGH_POOL is not None:
-            _EIGH_POOL.shutdown(wait=False)
-        _EIGH_POOL = ThreadPoolExecutor(max_workers=nt)
-        _EIGH_POOL_THREADS = nt
+    pool = _get_eigh_pool(nt)
     chunks = torch.chunk(blocks, n_workers, dim=0)
-    return torch.cat(list(_EIGH_POOL.map(_make_whiten_chunk, chunks)), dim=0)
+    return torch.cat(list(pool.map(_make_whiten_chunk, chunks)), dim=0)
 
 
 def _as_int64_cpu(x):
@@ -108,7 +108,7 @@ class FrozenMuCovariance:
         self.device = torch.device(device)
         self._thermal_cpu = torch.eye(16, dtype=torch.complex128)
         self._thermal_dev = None
-        self.cb_version = (np.zeros((cells, bands), dtype=np.int64) if cb_version is None
+        self.cb_version = (None if cb_version is None
                            else np.asarray(cb_version, dtype=np.int64).copy())
         self._cache = {}
         self._cache_buf = None
@@ -387,7 +387,7 @@ class CausalMuCovariance:
     @torch.inference_mode()
     def observe(self, slot, cells, bands, directions, covariance):
         """Insert each completed cell/band once, including if physical reception is replayed."""
-        if slot < self._last_slot or slot < self._forecast_slot:
+        if slot < 0 or slot < self._last_slot or slot < self._forecast_slot:
             raise ValueError("PUSCH covariance observations must follow the radio calendar")
         cells, bands, directions = (np.asarray(x, dtype=np.int64) for x in (cells, bands, directions))
         if (cells.ndim != 1 or bands.shape != cells.shape or directions.shape != (len(cells), 8)
@@ -449,7 +449,10 @@ class CausalMuCovariance:
             raise ValueError("Use only PUSCH measurements strictly earlier than the prediction time")
         self._forecast_slot = slot
         if not self.observed_cell_bands:
-            return FrozenMuCovariance(self.cells, self.bands, None, None, None, self.device)
+            return FrozenMuCovariance(
+                self.cells, self.bands, None, None, None, self.device,
+                cb_version=self._snap_cb_version,
+            )
         # One equivalent thermal-only matrix regularizes the pooled prior.
         prior = self._weight(slot)
         # Average before clipping so finite-sample thermal fluctuations cancel.

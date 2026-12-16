@@ -219,6 +219,102 @@ class FDOCCScheduleTest(unittest.TestCase):
                                                   torch.zeros(1), .1, None, rank=1, dmrs_port_start=bad_port)
                 with self.assertRaisesRegex(ValueError, "single-symbol spatial retry port"):
                     bad_mac.plan(1, torch.ones(cfg.num_users, dtype=torch.bool), spatial_retries=True, fd_occ=False)
+                self.assertIsNone(bad_mac._slot)
+
+        for wide_rank in (3, 4):
+            ok_mac = HarqManager(cfg, torch.zeros(cfg.num_users, dtype=torch.long))
+            ok_mac.pending[0, 0] = PendingTB(0, 0, 1, 1, 3, 100, np.array([0]),
+                                             torch.zeros(1), .1, None, rank=wide_rank, dmrs_port_start=0)
+            retry_wide, _ = ok_mac.plan(1, torch.ones(cfg.num_users, dtype=torch.bool),
+                                        spatial_retries=True, fd_occ=False)
+            self.assertTrue(bool(retry_wide[0, 0]))
+            for bad_port in (1, 2, 3, -1, False, True):
+                with self.subTest(wide_rank=wide_rank, bad_port=bad_port):
+                    bad_mac = HarqManager(cfg, torch.zeros(cfg.num_users, dtype=torch.long))
+                    bad_mac.pending[0, 0] = PendingTB(0, 0, 1, 1, 3, 100, np.array([0]),
+                                                      torch.zeros(1), .1, None, rank=wide_rank, dmrs_port_start=bad_port)
+                    with self.assertRaisesRegex(ValueError, "single-symbol spatial retry port"):
+                        bad_mac.plan(1, torch.ones(cfg.num_users, dtype=torch.bool), spatial_retries=True, fd_occ=False)
+                    self.assertIsNone(bad_mac._slot)
+
+    def test_harq_finish_validates_up_front_without_partial_mutation_or_wedged_slot(self):
+        class CountingTraffic:
+            def __init__(self):
+                self.reserved = []
+                self.confirmed = []
+                self.released = []
+
+            def reserve(self, ue, capacity):
+                token = SimpleNamespace(ue=ue, bits=capacity, idx=len(self.reserved))
+                self.reserved.append((ue, capacity))
+                return token
+
+            def confirm(self, token, end_slot):
+                self.confirmed.append((token.ue, end_slot))
+
+            def release(self, token):
+                self.released.append(token.ue)
+
+        def mk_result(mcs, ack, tbs=None, tbler=None, cum=None):
+            n = len(mcs)
+            return SimpleNamespace(
+                mcs=torch.tensor(mcs, dtype=torch.int32),
+                ack=torch.tensor(ack, dtype=torch.int32),
+                tbs_bits=torch.tensor(tbs if tbs is not None else [100 if m >= 0 else 0 for m in mcs], dtype=torch.int64),
+                tbler=torch.tensor(tbler if tbler is not None else [0.5] * n, dtype=torch.float32),
+                cumulative_tbler=torch.tensor(cum if cum is not None else [0.5] * n, dtype=torch.float32),
+            )
+
+        cfg = replace(NETWORK, num_rings=0, users_per_sector=1, num_prbs=1,
+                      harq_processes=2, harq_rtt_ul_slots=2, harq_max_attempts=3)
+        # 1) Invalid fresh ack on UE 1 must not commit UE 0 or wedge _slot.
+        mac = HarqManager(cfg, torch.arange(3, dtype=torch.long))
+        traffic = CountingTraffic()
+        active = torch.ones(3, dtype=torch.bool)
+        alloc = torch.ones((3, 1), dtype=torch.bool)
+        sinr = torch.ones((3, 1), dtype=torch.float32)
+        mac.plan(0, active)
+        with self.assertRaises(ValueError):
+            mac.finish(0, 1, alloc, sinr, mk_result([5, 5, -1], [1, 99, -1]), None, traffic)
+        self.assertIsNone(mac._slot)
+        self.assertEqual(mac.first_attempts, 0)
+        self.assertEqual(mac.first_nacks, 0)
+        self.assertEqual(len(mac.pending), 0)
+        np.testing.assert_array_equal(mac.available_at, np.zeros_like(mac.available_at))
+        self.assertEqual((traffic.reserved, traffic.confirmed, traffic.released), ([], [], []))
+        # Subsequent plan(1, ...) succeeds without RuntimeError.
+        mac.plan(1, active)
+        mac.finish(1, 2, alloc, sinr, mk_result([5, -1, -1], [0, -1, -1]), None, traffic)
+        self.assertEqual(len(mac.pending), 1)
+
+        # 2) Valid retry on UE 0 + invalid fresh ack on UE 1 must not mutate UE 0's pending TB or wedge _slot.
+        retry_before = mac.pending[0, 0]
+        attempts_before = retry_before.attempts
+        avail_before = mac.available_at.copy()
+        reserved_before = len(traffic.reserved)
+        mac.plan(3, active)
+        with self.assertRaises(ValueError):
+            mac.finish(
+                3, 4, alloc, sinr,
+                mk_result([-1, 5, -1], [-1, 99, -1]),
+                mk_result([5, -1, -1], [1, -1, -1]),
+                traffic,
+            )
+        self.assertIsNone(mac._slot)
+        self.assertEqual(mac.retransmission_attempts, 0)
+        self.assertEqual(mac.first_attempts, 1)
+        self.assertIn((0, 0), mac.pending)
+        self.assertEqual(mac.pending[0, 0].attempts, attempts_before)
+        np.testing.assert_array_equal(mac.available_at, avail_before)
+        self.assertEqual(len(traffic.reserved), reserved_before)
+        self.assertEqual(traffic.confirmed, [])
+
+        # Next plan(4, ...) can still schedule and resolve UE 0's untouched retry.
+        retry_mask, _ = mac.plan(4, active)
+        self.assertTrue(bool(retry_mask[0, 0]))
+        delivered = mac.finish(4, 5, torch.zeros_like(alloc), sinr, None, mk_result([5, -1, -1], [1, -1, -1]), traffic)
+        self.assertEqual(int(delivered[0]), 100)
+        self.assertEqual(len(mac.pending), 0)
 
     def test_two_layers_and_two_single_layer_ues_share_four_ports(self):
         def forecast(users, ranks, bands):
@@ -442,6 +538,59 @@ class FDOCCScheduleTest(unittest.TestCase):
             self.assertTrue((grant.mcs[1:] >= 0).all())
             self.assertTrue(grant.admissible[1:].all())
             self.assertEqual(set(grant.ports.tolist()), {0, 1, 2, 3})
+
+    def test_direct_frozen_covariance_without_cb_version_invalidates_stale_cache(self):
+        from dataclasses import fields
+        from sls.r19_causal_covariance import CausalMuCovariance, FrozenMuCovariance
+        from sls.r19_mu_radio import sounding_beam_energy
+        from sls.r19_pair_scheduler import PairGrant
+
+        n_ue = 3
+        link = BandLink((65,), min_mcs=0, dmrs_symbols=2)
+        members = np.arange(n_ue)[None, :]
+        gen = torch.Generator().manual_seed(271)
+        h = torch.randn((n_ue, 2, 256, 4), dtype=torch.complex64, generator=gen)
+        beams = torch.linalg.qr(torch.randn((n_ue, 4, 4), dtype=torch.complex64, generator=gen))[0]
+        energy = sounding_beam_energy(h).numpy()
+        snr = np.full(n_ue, 10.0)
+
+        for cold_start in ("snapshot", "direct"):
+            with self.subTest(cold_start=cold_start):
+                pred = MatchedPrediction(np.zeros(n_ue, dtype=int), (65,), "cpu", dmrs_symbols=2)
+                cov0 = (CausalMuCovariance(1, 1, "cpu").snapshot(4)
+                        if cold_start == "snapshot"
+                        else FrozenMuCovariance(1, 1, None, None, None, "cpu"))
+                pred.publish(np.arange(n_ue), np.zeros(n_ue, dtype=int), h, beams, energy, snr, 4, covariance=cov0)
+                rx = SimpleNamespace(available=pred.last_report >= 0, mu_prediction=pred)
+                sched = FDOCCScheduler(link, members)
+                hist = np.ones(n_ue)
+                elig = np.ones(n_ue, dtype=bool)
+                retry = np.zeros((n_ue, 1), dtype=bool)
+                zr = np.zeros(n_ue, dtype=int)
+                offs = np.zeros((n_ue, 7))
+                probe = np.zeros(n_ue, dtype=bool)
+                warm = sched.allocate(rx, hist, elig, retry, zr, zr, offs, probe)
+                self.assertTrue((warm.mcs >= 0).any())
+
+                excess = torch.zeros((256 * 256, 2), dtype=torch.complex64)
+                exposure = torch.zeros(256 * 256, dtype=torch.float32)
+                prior_power = torch.full((1, 2), 1e4, dtype=torch.float32)
+                cov1 = FrozenMuCovariance(1, 1, excess, exposure, prior_power, "cpu")
+                self.assertIsNone(cov1.cb_version)
+                pred.publish([0], [0], h[:1], beams[:1], energy[:1], snr[:1], 9, covariance=cov1)
+
+                got = sched.allocate(rx, hist, elig, retry, zr, zr, offs, probe)
+                ref = FDOCCScheduler(link, members).allocate(rx, hist, elig, retry, zr, zr, offs, probe)
+                for f in fields(PairGrant):
+                    np.testing.assert_array_equal(getattr(got, f.name), getattr(ref, f.name))
+
+                # Direct covariance swap without bumping epoch must also invalidate.
+                cov2 = FrozenMuCovariance(1, 1, excess, exposure, torch.full((1, 2), 10.0, dtype=torch.float32), "cpu")
+                pred.covariance = cov2
+                got2 = sched.allocate(rx, hist, elig, retry, zr, zr, offs, probe)
+                ref2 = FDOCCScheduler(link, members).allocate(rx, hist, elig, retry, zr, zr, offs, probe)
+                for f in fields(PairGrant):
+                    np.testing.assert_array_equal(getattr(got2, f.name), getattr(ref2, f.name))
 
 
 if __name__ == "__main__":

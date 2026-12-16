@@ -106,6 +106,176 @@ class ReceiverTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises((ValueError, TypeError)):
                 rx.precoder_for(0, 0, bad)
 
+    def test_irc_and_svd_srs_handle_extreme_rank_deficient_channels(self):
+        # Collinear 1e8 streams in both complex64 and complex128 (2D and 3D).
+        for dtype in (torch.complex64, torch.complex128):
+            h = torch.zeros((2, 16, 4), dtype=dtype)
+            h[:, :, 0] = 1e8
+            h[:, :, 1] = 1e8
+            h[1, 0, 2] = 10.0
+            sinr = _irc(h, 4)
+            self.assertTrue(torch.isfinite(sinr).all())
+            torch.testing.assert_close(
+                sinr[0].double(), torch.tensor([1.0, 1.0, 0.0, 0.0], dtype=torch.float64), rtol=1e-4, atol=1e-4
+            )
+            torch.testing.assert_close(
+                sinr[1].double(), torch.tensor([1.0, 1.0, 93.75, 0.0], dtype=torch.float64), rtol=1e-4, atol=1e-4
+            )
+            sinr2d = _irc(h[1], 4)
+            torch.testing.assert_close(sinr2d, sinr[1])
+
+        # Non-orthogonal frequency-selective rank-1 channel with extreme gain in SVD update_srs.
+        class NonOrthFreqSelRank1:
+            def __init__(self):
+                self.serving = torch.tensor([0])
+                self.pathloss_db = torch.tensor([10.0])
+                self.h = torch.zeros((1, 1, 10, 12, 4), dtype=torch.complex64)
+                self.h[0, 0, 0::2, 0, 0] = 1e4
+                self.h[0, 0, 1::2, 0, 0] = 1e4
+                self.h[0, 0, 1::2, 0, 1] = 1e4
+
+            def links(self, sectors, users, bands, slot):
+                return self.h[sectors, users, bands]
+
+        rx = Receiver(NonOrthFreqSelRank1(), device="cpu", precoding="svd", nmse_db=None)
+        rx.update_srs(5)
+        self.assertTrue(np.isfinite(rx.pred).all())
+        self.assertTrue(np.isfinite(rx.rates).all())
+
+    def test_srs_report_cache_isolated_across_gc_address_reuse(self):
+        import gc
+        from sls.r19_receiver import srs_report_cache
+
+        class SizedChannel:
+            def __init__(self, n_users, seed):
+                self.seed = seed
+                self.serving = torch.zeros(n_users, dtype=torch.long)
+                self.pathloss_db = torch.full((n_users,), 110.0)
+                g = torch.Generator().manual_seed(seed)
+                self.h = torch.randn((1, n_users, 10, 12, 4), dtype=torch.complex64, generator=g) * 1e-5
+
+            def links(self, sectors, users, bands, slot):
+                return self.h[sectors, users, bands]
+
+        cache = {}
+        # Same channel object must hit the cache identically.
+        ch0 = SizedChannel(3, seed=7)
+        with srs_report_cache(cache):
+            rx_a = Receiver(ch0, device="cpu", seed=12, nmse_db=None)
+            rx_a.update_srs(5)
+            keys_after_a = len(cache)
+            rx_b = Receiver(ch0, device="cpu", seed=12, nmse_db=None)
+            rx_b.update_srs(5)
+            self.assertEqual(len(cache), keys_after_a)
+            np.testing.assert_array_equal(rx_a.pred, rx_b.pred)
+        del rx_a, rx_b, ch0
+        gc.collect()
+
+        # Reusing the same cache dict across newly allocated channels (even if GC reuses id())
+        # must never poison or crash due to shape mismatch.
+        for n_u in (5, 3, 7, 3):
+            ch = SizedChannel(n_u, seed=7)
+            with srs_report_cache(cache):
+                rx = Receiver(ch, device="cpu", seed=12, nmse_db=None)
+                rx.update_srs(5)
+                self.assertEqual(rx.pred.shape[0], n_u)
+            del rx, ch
+            gc.collect()
+
+    def test_interference_loss_decay_uses_calendar_slot(self):
+        class SoundingChannel:
+            def __init__(self):
+                self.serving = torch.tensor([0, 1])
+                self.pathloss_db = torch.full((2,), 110.0)
+                self.users = 2
+                self.subband_prbs = (32, 33)
+                self.h = torch.zeros((2, 2, 2, 12, 4), dtype=torch.complex64)
+                for k, gain in enumerate((1.0, 0.5, 0.15, 0.04)):
+                    self.h[:, :, :, k, k] = gain * 1e-5
+
+            def links(self, sectors, users, bands, slot):
+                return self.h[sectors, users, bands]
+
+            def srs_projected_links(self, cells, users, frequencies, pilots, projection, slot):
+                return self.h[cells, users, 0] @ (pilots.transpose(-1, -2) @ projection)
+
+        for precoding in ("svd", "codebook"):
+            preds = []
+            for loss_slot in (3, 4, 8):
+                rx = Receiver(SoundingChannel(), device="cpu", rank_policy="headroom",
+                              band_prbs=(65,), srs_period_slots=10, srs_model="pilot_ls",
+                              srs_csi="ice", precoding=precoding)
+                rx._loss_db[:] = 10.0
+                rx._loss_slot[:] = loss_slot
+                rx.update_srs(9)  # releases sounding slot 3 at calendar_slot 9
+                preds.append(float(rx.pred[0, 0, 0, 0, 0]))
+            # More recent loss_slot (smaller age = calendar_slot - loss_slot) applies larger loss -> smaller pred.
+            self.assertGreater(preds[0], preds[1])
+            self.assertGreater(preds[1], preds[2])
+
+    def test_receiver_validates_finite_params_zero_users_and_int_indices(self):
+        from sls.r19_srs import estimate_sounding
+
+        radio = Channel()
+        for kw in (
+            dict(p0_dbm=float("nan")),
+            dict(p0_dbm=float("inf")),
+            dict(p0_dbm=True),
+            dict(alpha=float("nan")),
+            dict(max_dbm=float("-inf")),
+            dict(noise_figure_db=float("nan")),
+            dict(nmse_db=float("inf")),
+        ):
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                Receiver(radio, device="cpu", **kw)
+
+        # Zero-user mock channel without meta['sectors'] works cleanly.
+        class EmptyChannel:
+            def __init__(self):
+                self.serving = torch.empty(0, dtype=torch.long)
+                self.pathloss_db = torch.empty(0, dtype=torch.float32)
+
+            def links(self, sectors, users, bands, slot):
+                return torch.empty((*sectors.shape, 12, 4), dtype=torch.complex64)
+
+        rx0 = Receiver(EmptyChannel(), device="cpu", nmse_db=None)
+        self.assertEqual((rx0.users, rx0.cells), (0, 0))
+        rx0.update_srs(10)
+        pred0, rank0 = rx0.estimate([])
+        self.assertEqual(pred0.shape, (0, 2, 4))
+        self.assertEqual(rank0.shape, (0,))
+        phys0 = rx0.physical(10, [], [])
+        self.assertEqual(phys0.shape, (0, 2, 4))
+
+        rx0_ls = Receiver(EmptyChannel(), device="cpu", srs_model="pilot_ls", srs_csi="ice")
+        rx0_ls.update_srs(20)
+        self.assertEqual(rx0_ls.physical(20, [], []).shape, (0, 2, 4))
+
+        # estimate() and physical() reject float and bool truncation.
+        rx = Receiver(radio, device="cpu", nmse_db=None)
+        rx.update_srs(809)
+        for bad in ([0.9, -1.0, 0.0], [True, False, False], np.array([0.0, 1.0, 2.0]), torch.tensor([True, False, True])):
+            with self.subTest(bad_band=bad), self.assertRaises(ValueError):
+                rx.estimate(bad)
+            with self.subTest(bad_phys_band=bad), self.assertRaises(ValueError):
+                rx.physical(809, bad, [1, 1, 1])
+        for bad_r in ([1.5, 0.0, 0.0], [True, False, False], np.array([1.0, 1.0, 1.0])):
+            with self.subTest(bad_override=bad_r), self.assertRaises(ValueError):
+                rx.estimate([0, 1, 2], rank_override=bad_r)
+            with self.subTest(bad_phys_rank=bad_r), self.assertRaises(ValueError):
+                rx.physical(809, [0, 1, 2], bad_r)
+
+        # estimate_sounding empty batch (n = 0) works on CPU (and CUDA if available).
+        for dev in (["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]):
+            h_empty, u_empty = estimate_sounding(
+                torch.zeros((0, 256, 20), dtype=torch.complex64, device=dev),
+                torch.ones((0, 2), dtype=torch.float32, device=dev),
+            )
+            self.assertEqual(h_empty.shape, (0, 2, 256, 4))
+            self.assertEqual(h_empty.dtype, torch.complex64)
+            self.assertEqual(u_empty.shape, (0, 2, 128))
+            self.assertEqual(u_empty.dtype, torch.float32)
+
 
 if __name__ == "__main__":
     unittest.main()

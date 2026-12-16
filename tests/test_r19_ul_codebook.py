@@ -576,3 +576,75 @@ def test_capacity_monotonicity():
             <= res[("full", "fullyAndPartialAndNonCoherent")].max(dim=1).values.mean().item()
             <= svd_sc.max(dim=1).values.mean().item() + 1e-12
         )
+
+
+def test_select_tpmi_finite_validation_and_rank_deficient_high_snr_fallback():
+    gram_id = torch.eye(4, dtype=torch.complex128).expand(2, 2, 4, 4).clone()
+    w = torch.full((2, 2), 0.5, dtype=torch.float64)
+    snr = torch.ones(2, dtype=torch.float64)
+
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        bad_snr = snr.clone()
+        bad_snr[0] = bad_val
+        with pytest.raises(ValueError):
+            select_tpmi(gram_id, w, bad_snr)
+        bad_w = w.clone()
+        bad_w[0, 0] = bad_val
+        with pytest.raises(ValueError):
+            select_tpmi(gram_id, bad_w, snr)
+        bad_g = gram_id.clone()
+        bad_g[0, 0, 0, 0] = complex(bad_val, 0.0)
+        with pytest.raises(ValueError):
+            select_tpmi(bad_g, w, snr)
+
+    from sls.r19_ul_codebook import _mmse_sinr_from_gram
+
+    devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+    for dev in devices:
+        v_all = torch.full((4,), 0.5, dtype=torch.complex128, device=dev)
+        g_all = torch.outer(v_all, v_all.conj()).expand(2, 2, 4, 4).contiguous()
+        v_pair = torch.tensor([1.0, 1.0, 0.0, 0.0], dtype=torch.complex128, device=dev) / math.sqrt(2.0)
+        g_pair = torch.outer(v_pair, v_pair.conj()).expand(2, 2, 4, 4).contiguous()
+        weights = torch.full((2, 2), 0.5, dtype=torch.float64, device=dev)
+
+        # Direct SPD eigh fallback (trace > 1e13) preserves well-conditioned diagonal and avoids LinAlgError at 1e20.
+        g_diag_hi = torch.diag(torch.tensor([2e13, 10.0], dtype=torch.complex128, device=dev)).unsqueeze(0)
+        torch.testing.assert_close(
+            _mmse_sinr_from_gram(g_diag_hi), torch.tensor([[2e13, 10.0]], dtype=torch.float64, device=dev),
+            rtol=1e-6, atol=1e-6,
+        )
+        g_exact_r1 = torch.full((1, 2, 2), 0.5e20, dtype=torch.complex128, device=dev)
+        sinr_r1 = _mmse_sinr_from_gram(g_exact_r1)
+        assert torch.isfinite(sinr_r1).all() and (sinr_r1 >= 0).all()
+
+        # Within float64 dynamic range (1e12), every rank-2 nonCoherent TPMI on g_all gives [1, 1].
+        _, _, _, pred_12 = select_tpmi(
+            g_all, weights, torch.full((2,), 1e12, dtype=torch.float64, device=dev),
+            subset="nonCoherent", full_power_mode="full",
+        )
+        torch.testing.assert_close(
+            pred_12[0, 1, :, :2], torch.ones((2, 2), dtype=torch.float32, device=dev), rtol=1e-4, atol=1e-4
+        )
+
+        # At 1e18..1e20 (where unguarded linalg.inv raises LinAlgError), fallback stays finite & non-negative.
+        for scale in (1e18, 1e20):
+            snr_hi = torch.full((2,), scale, dtype=torch.float64, device=dev)
+            _, _, scores_all, pred_all = select_tpmi(
+                g_all, weights, snr_hi, subset="nonCoherent", full_power_mode="full"
+            )
+            assert torch.isfinite(scores_all).all()
+            assert torch.isfinite(pred_all).all()
+            assert (pred_all >= 0).all()
+            _, idx_pair, scores_pair, pred_pair = select_tpmi(
+                g_pair, weights, snr_hi, subset="nonCoherent", full_power_mode="full"
+            )
+            assert torch.isfinite(scores_pair).all()
+            assert torch.isfinite(pred_pair).all()
+            assert (pred_pair >= 0).all()
+            # TPMI 1 (ports 0 & 2) avoids mutual interference on [1,1,0,0]/sqrt(2): layer 0 gets scale/4, layer 1 gets 0.
+            assert idx_pair[0, 1].item() == 1
+            torch.testing.assert_close(
+                pred_pair[0, 1, :, :2],
+                torch.tensor([[scale * 0.25, 0.0], [scale * 0.25, 0.0]], dtype=torch.float32, device=dev),
+                rtol=1e-4, atol=1e-4,
+            )

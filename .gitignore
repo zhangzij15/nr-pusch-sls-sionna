@@ -5,13 +5,19 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
 
 # Packaging & virtual environments
 *.egg-info/
+.eggs/
+*.egg
 build/
 dist/
 .venv/
 venv/
+.env
 
 # Simulation outputs & temporary files
 results/

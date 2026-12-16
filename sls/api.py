@@ -38,11 +38,14 @@ from sls.engine import (
 from sls.r19_link import BandLink
 from sls.reporting import (
     CSI_MODES,
+    _validate_output_dir,
     case_name,
     power_signature,
     save_csi_report,
     save_single_report,
     seed_payload_sha256,
+    summarize_csi_sweep,
+    summarize_csi_sweep_records,
     summarize_single_run,
 )
 
@@ -54,11 +57,20 @@ def resolve_device(device: str) -> str:
     value = device.strip()
     if value == "auto":
         return "cuda:0" if torch.cuda.is_available() else "cpu"
+    if value == "cpu":
+        return "cpu"
     if value == "cuda":
-        return "cuda:0"
-    if value == "cpu" or re.fullmatch(r"cuda:\d+", value):
-        return value
-    raise ValueError(f"Unsupported device {device!r}; expected 'auto', 'cpu', 'cuda', or 'cuda:<index>'")
+        value = "cuda:0"
+    elif not re.fullmatch(r"cuda:(?:0|[1-9][0-9]*)", value, re.ASCII):
+        raise ValueError(f"Unsupported device {device!r}; expected 'auto', 'cpu', 'cuda', or 'cuda:<index>'")
+    idx = int(value.split(":", 1)[1])
+    if idx > 127:
+        raise ValueError(f"CUDA device index {idx} out of valid range")
+    if torch.cuda.is_available():
+        count = torch.cuda.device_count()
+        if idx >= count:
+            raise ValueError(f"CUDA device index {idx} out of range (available: {count})")
+    return value
 
 
 def _require_int(value, name: str) -> int:
@@ -158,8 +170,16 @@ class SimulationConfig:
             raise ValueError("trace_slots must be nonnegative")
         if self.trace_slots and (self.trace_slots % 5 or self.warmup_slots % 5):
             raise ValueError("trace_slots and warmup_slots must span complete DDDSU periods when tracing")
-        if self.floor_probe_ms is not None and self.floor_probe_ms < 0:
-            raise ValueError("floor_probe_ms must be nonnegative")
+        if self.floor_probe_ms is not None and not 0.0 <= self.floor_probe_ms <= 1e9:
+            raise ValueError("floor_probe_ms must be in [0, 1e9]")
+        if not -200.0 <= self.p0_dbm <= 40.0:
+            raise ValueError("p0_dbm must be in [-200, 40] dBm")
+        if not 0.0 <= self.alpha <= 1.0:
+            raise ValueError("alpha must be in [0, 1]")
+        if not -40.0 <= self.max_power_dbm <= 60.0:
+            raise ValueError("max_power_dbm must be in [-40, 60] dBm")
+        if not 0.0 <= self.noise_figure_db <= 50.0:
+            raise ValueError("noise_figure_db must be in [0, 50] dB")
 
         if self.channel_model not in ("exact", "four-group"):
             raise ValueError("channel_model must be 'exact' or 'four-group'")
@@ -1200,6 +1220,8 @@ def _execute_modes(
     torch_threads: int | None = None,
     parallel_backend: str = "auto",
 ):
+    if not isinstance(config, SimulationConfig):
+        raise ValueError("config must be a SimulationConfig instance")
     workers = _require_int(workers, "workers")
     if workers < 1 or workers > 4:
         raise ValueError("workers must be between 1 and 4")
@@ -1207,39 +1229,43 @@ def _execute_modes(
         torch_threads = _require_int(torch_threads, "torch_threads")
         if torch_threads < 1:
             raise ValueError("torch_threads must be at least 1")
-    dev = torch.device(config.device)
+    resolved_device = resolve_device(config.device)
+    dev = torch.device(resolved_device)
+    if dev.type == "cuda":
+        if not torch.cuda.is_available():
+            raise ValueError(f"CUDA device {resolved_device!r} requested, but CUDA is not available")
+        idx = 0 if dev.index is None else int(dev.index)
+        count = torch.cuda.device_count()
+        if idx >= count:
+            raise ValueError(f"CUDA device index {idx} out of range (available: {count})")
     backend = _resolve_backend(parallel_backend, workers, dev.type)
     resolved_threads = _resolve_torch_threads(torch_threads, backend, workers)
+    net_cfg = config.network_config()
+    model_hash = simulation_hash(
+        config.pf_admission,
+        config.mu_irc,
+        config.srs_model,
+        config.mu_prediction,
+        config.min_mcs,
+        dmrs_symbols=config.dmrs_symbols,
+        precoding=config.precoding,
+        codebook_subset=config.codebook_subset,
+        full_power_mode=config.full_power_mode,
+        ruu_mode=config.ruu_mode,
+    )
+    base_signature = _seed_signature_prefix(config, model_hash)
+    signatures = {(srs, dmrs): base_signature + [f"srs-{srs}", f"dmrs-{dmrs}"] for srs, dmrs in modes}
+
+    mode_dirs = {}
+    mode_configs = {}
+    for srs, dmrs in modes:
+        mode_configs[srs, dmrs] = _configuration_record(config, srs, dmrs, model_hash, base_signature)
+        if output_dir is not None:
+            mode_dirs[srs, dmrs] = output_dir / case_name(srs, dmrs) if is_sweep else output_dir
+
     prev_threads = torch.get_num_threads()
     torch.set_num_threads(resolved_threads)
     try:
-        net_cfg = config.network_config()
-        model_hash = simulation_hash(
-            config.pf_admission,
-            config.mu_irc,
-            config.srs_model,
-            config.mu_prediction,
-            config.min_mcs,
-            dmrs_symbols=config.dmrs_symbols,
-            precoding=config.precoding,
-            codebook_subset=config.codebook_subset,
-            full_power_mode=config.full_power_mode,
-            ruu_mode=config.ruu_mode,
-        )
-        base_signature = _seed_signature_prefix(config, model_hash)
-        signatures = {(srs, dmrs): base_signature + [f"srs-{srs}", f"dmrs-{dmrs}"] for srs, dmrs in modes}
-
-        mode_dirs = {}
-        mode_configs = {}
-        for srs, dmrs in modes:
-            cfg_dict = _configuration_record(config, srs, dmrs, model_hash, base_signature)
-            mode_configs[srs, dmrs] = cfg_dict
-            if output_dir is not None:
-                mdir = output_dir / case_name(srs, dmrs) if is_sweep else output_dir
-                (mdir / "seeds").mkdir(parents=True, exist_ok=True)
-                save_json(mdir / "configuration.json", cfg_dict)
-                mode_dirs[srs, dmrs] = mdir
-
         records = {mode: [] for mode in modes}
         if backend == "process" and workers > 1:
             _run_process_modes(
@@ -1269,6 +1295,11 @@ def _execute_modes(
                 workers=workers,
                 records=records,
             )
+        if output_dir is not None:
+            for srs, dmrs in modes:
+                mdir = mode_dirs[srs, dmrs]
+                (mdir / "seeds").mkdir(parents=True, exist_ok=True)
+                save_json(mdir / "configuration.json", mode_configs[srs, dmrs])
         return mode_dirs, mode_configs, records
     finally:
         torch.set_num_threads(prev_threads)
@@ -1286,7 +1317,7 @@ def run_simulation(
     parallel_backend: str = "auto",
 ) -> dict:
     """Run a single (srs_csi, dmrs_csi) configuration with optional atomic caching and reporting."""
-    out = Path(output_dir) if output_dir is not None else None
+    out = _validate_output_dir(output_dir) if output_dir is not None else None
     mode = (config.srs_csi, config.dmrs_csi)
     _, configs, records = _execute_modes(
         config,
@@ -1305,8 +1336,12 @@ def run_simulation(
         summary = save_single_report(out, rows)
     else:
         summary = summarize_single_run(rows, config=cfg_dict)
-        if not config.only_full and rows and "ftp3" in rows[0]["cases"]:
-            summary["ftp3"] = summarize_single_run(rows, traffic="ftp3", config=cfg_dict)
+        if not config.only_full and rows:
+            has_ftp3 = ["ftp3" in row.get("cases", {}) for row in rows]
+            if any(has_ftp3) and not all(has_ftp3):
+                raise ValueError("Inconsistent ftp3 traffic presence across seeds")
+            if all(has_ftp3):
+                summary["ftp3"] = summarize_single_run(rows, traffic="ftp3", config=cfg_dict)
     result = {"configuration": cfg_dict, "records": rows, "summary": summary}
     if out is not None:
         result["output_dir"] = str(out)
@@ -1325,7 +1360,7 @@ def run_csi_sweep(
     parallel_backend: str = "auto",
 ) -> dict:
     """Run all four paired (SRS ICE/RCE x DMRS ICE/RCE) modes on identical channel drops."""
-    out = Path(output_dir)
+    out = _validate_output_dir(output_dir)
     mode_dirs, configs, records = _execute_modes(
         config,
         CSI_MODES,
@@ -1342,12 +1377,9 @@ def run_csi_sweep(
             save_single_report(mdir, records[mode])
         summary = save_csi_report(out)
     else:
-        summary = {}
-        for mode in CSI_MODES:
-            mode_sum = summarize_single_run(records[mode], config=configs[mode])
-            if not config.only_full and records[mode] and "ftp3" in records[mode][0]["cases"]:
-                mode_sum["ftp3"] = summarize_single_run(records[mode], traffic="ftp3", config=configs[mode])
-            summary[case_name(*mode)] = mode_sum
+        mode_rows = {case_name(*mode): records[mode] for mode in CSI_MODES}
+        mode_cfgs = {case_name(*mode): configs[mode] for mode in CSI_MODES}
+        summary, _ = summarize_csi_sweep_records(mode_rows, mode_cfgs)
     return {
         "output_dir": str(out),
         "modes": {case_name(*mode): str(mdir) for mode, mdir in mode_dirs.items()},
@@ -1376,7 +1408,6 @@ def _default_output_dir(preset_name: str | None, config: SimulationConfig, csi_s
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="run_pusch_sls.py",
         description="5G NR Rel-19 6.7 GHz UMa 256R x 4T Uplink PUSCH System-Level Simulator",
     )
     parser.add_argument("--preset", choices=tuple(PRESETS), default=None, help="Named configuration preset")
@@ -1458,7 +1489,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override PyTorch intra-op CPU thread count per worker (auto-tuned when unset)",
     )
-    parser.add_argument("--output", type=Path, default=None, help="Output directory for seeds and reports")
+    parser.add_argument("--output", type=str, default=None, help="Output directory for seeds and reports")
     parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--report-only", action="store_true", help="Regenerate report from --output without simulating")
     return parser
@@ -1486,15 +1517,19 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
     if args.report_only:
         if args.output is None:
             parser.error("--report-only requires --output")
-        out = Path(args.output)
+        out = _validate_output_dir(args.output)
         is_sweep = args.csi_sweep or all((out / case_name(*m)).is_dir() for m in CSI_MODES)
         if is_sweep:
+            # Validate all 4 modes and cross-mode pairing before writing any report files.
+            summarize_csi_sweep(out)
             for mode in CSI_MODES:
                 save_single_report(out / case_name(*mode))
             save_csi_report(out)
         else:
             save_single_report(out)
         return 0
+
+    explicit_out = _validate_output_dir(args.output) if args.output is not None else None
 
     base = PRESETS[args.preset] if args.preset else SimulationConfig()
     overrides = {}
@@ -1566,7 +1601,7 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
-    out = args.output or _default_output_dir(args.preset, config, args.csi_sweep)
+    out = explicit_out if explicit_out is not None else _default_output_dir(args.preset, config, args.csi_sweep)
     if args.csi_sweep:
         run_csi_sweep(
             config,

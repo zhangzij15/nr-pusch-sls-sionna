@@ -32,14 +32,32 @@ class ApiAndCliTest(unittest.TestCase):
     def test_resolve_device_normalizes_auto_and_bare_cuda(self):
         self.assertEqual(resolve_device("cpu"), "cpu")
         self.assertEqual(resolve_device("  cpu "), "cpu")
-        self.assertEqual(resolve_device("cuda"), "cuda:0")
-        self.assertEqual(resolve_device("cuda:0"), "cuda:0")
-        self.assertEqual(resolve_device("cuda:2"), "cuda:2")
-        with patch.object(torch.cuda, "is_available", return_value=True):
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "device_count", return_value=3),
+        ):
             self.assertEqual(resolve_device("auto"), "cuda:0")
+            self.assertEqual(resolve_device("cuda"), "cuda:0")
+            self.assertEqual(resolve_device("cuda:0"), "cuda:0")
+            self.assertEqual(resolve_device("cuda:2"), "cuda:2")
+            with self.assertRaisesRegex(ValueError, "out of range"):
+                resolve_device("cuda:3")
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "device_count", return_value=1),
+        ):
+            self.assertEqual(resolve_device("cuda:0"), "cuda:0")
+            for oob in ("cuda:1", "cuda:2", "cuda:99"):
+                with self.subTest(oob=oob), self.assertRaisesRegex(ValueError, "out of range"):
+                    resolve_device(oob)
         with patch.object(torch.cuda, "is_available", return_value=False):
             self.assertEqual(resolve_device("auto"), "cpu")
-        for bad in ("", "   ", "tpu", "cuda:-1", "cuda:abc", "mps", 0, None):
+            self.assertEqual(resolve_device("cuda"), "cuda:0")
+            self.assertEqual(resolve_device("cuda:2"), "cuda:2")
+            for overflow in ("cuda:128", "cuda:999"):
+                with self.subTest(overflow=overflow), self.assertRaises(ValueError):
+                    resolve_device(overflow)
+        for bad in ("", "   ", "tpu", "cuda:-1", "cuda:abc", "cuda:00", "cuda:01", "cuda:\u0660", "mps", 0, None):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 resolve_device(bad)
 
@@ -216,6 +234,7 @@ class ApiAndCliTest(unittest.TestCase):
         self.assertIn("--preset", help_proc.stdout)
         self.assertIn("--csi-sweep", help_proc.stdout)
         self.assertIn("--parallel-backend", help_proc.stdout)
+        self.assertNotIn("usage: run_pusch_sls.py", help_proc.stdout)
 
         list_proc = subprocess.run(
             [sys.executable, "-B", "run_pusch_sls.py", "--list-presets"],
@@ -478,6 +497,259 @@ class ApiAndCliTest(unittest.TestCase):
             self.assertLessEqual(len(started), 2)
         finally:
             torch.set_num_threads(prev_threads)
+
+    def test_physical_numeric_bounds_in_simulation_config_and_sim_config(self):
+        from sls.config import SimConfig
+
+        # Boundary values must be accepted.
+        valid_sim = SimulationConfig(
+            device="cpu",
+            floor_probe_ms=0.0,
+            noise_figure_db=0.0,
+            max_power_dbm=-40.0,
+            p0_dbm=-200.0,
+            alpha=0.0,
+        )
+        self.assertEqual(valid_sim.probe_slots, 0)
+        valid_hi = SimulationConfig(
+            device="cpu",
+            floor_probe_ms=1e9,
+            noise_figure_db=50.0,
+            max_power_dbm=60.0,
+            p0_dbm=40.0,
+            alpha=1.0,
+        )
+        self.assertGreater(valid_hi.probe_slots, 0)
+        self.assertEqual(SimConfig(olla_step_db=20.0, noise_figure_db=50.0, max_power_dbm=60.0, p0_dbm=40.0).olla_step_db, 20.0)
+
+        for kwargs in (
+            dict(floor_probe_ms=1e308),
+            dict(floor_probe_ms=1e9 + 1.0),
+            dict(noise_figure_db=-0.1),
+            dict(noise_figure_db=-5000.0),
+            dict(noise_figure_db=50.1),
+            dict(noise_figure_db=5000.0),
+            dict(max_power_dbm=-1e308),
+            dict(max_power_dbm=-40.1),
+            dict(max_power_dbm=60.1),
+            dict(p0_dbm=-200.1),
+            dict(p0_dbm=40.1),
+            dict(alpha=-0.01),
+            dict(alpha=1.01),
+        ):
+            with self.subTest(cls="SimulationConfig", kwargs=kwargs), self.assertRaises(ValueError):
+                SimulationConfig(device="cpu", **kwargs)
+
+        for kwargs in (
+            dict(noise_figure_db=-1.0),
+            dict(noise_figure_db=50.1),
+            dict(max_power_dbm=-40.1),
+            dict(max_power_dbm=60.1),
+            dict(p0_dbm=-200.1),
+            dict(p0_dbm=40.1),
+            dict(alpha=-0.1),
+            dict(alpha=1.1),
+            dict(olla_step_db=0.0),
+            dict(olla_step_db=20.1),
+            dict(bler_target=0.0),
+            dict(bler_target=1.0),
+        ):
+            with self.subTest(cls="SimConfig", kwargs=kwargs), self.assertRaises(ValueError):
+                SimConfig(**kwargs)
+
+    def test_empty_and_whitespace_output_rejected_without_touching_cwd_readme(self):
+        cfg = preset_config("smoke", device="cpu", users_per_sector=1, warmup_slots=5, measurement_slots=10)
+        for bad_out in ("", "   "):
+            with self.subTest(api="run_simulation", bad_out=bad_out), self.assertRaises(ValueError):
+                run_simulation(cfg, bad_out, verbose=False)
+            with self.subTest(api="run_csi_sweep", bad_out=bad_out), self.assertRaises(ValueError):
+                run_csi_sweep(cfg, bad_out, verbose=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd_dir = Path(tmp)
+            readme = cwd_dir / "README.md"
+            original_text = "# ORIGINAL PROJECT README\n"
+            readme.write_text(original_text, encoding="utf8")
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(cwd_dir)
+                for argv in (
+                    ["--preset", "smoke", "--device", "cpu", "--users-per-sector", "1", "--warmup-slots", "5", "--measure-slots", "10", "--output", ""],
+                    ["--preset", "smoke", "--device", "cpu", "--users-per-sector", "1", "--warmup-slots", "5", "--measure-slots", "10", "--output", "   "],
+                    ["--report-only", "--output", ""],
+                    ["--report-only", "--output", "   "],
+                ):
+                    with self.subTest(argv=argv), self.assertRaises(ValueError):
+                        cli_main(argv)
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(readme.read_text(encoding="utf8"), original_text)
+
+    def test_execute_modes_does_not_clobber_existing_configuration_on_device_or_runtime_error(self):
+        from sls.reporting import load_seed_records
+
+        cfg_ok = preset_config(
+            "smoke", device="cpu", users_per_sector=1, warmup_slots=5, measurement_slots=10, srs_csi="rce", dmrs_csi="rce"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "existing_run"
+            run_simulation(cfg_ok, out, resume=False, generate_report=True, verbose=False)
+            orig_cfg_bytes = (out / "configuration.json").read_bytes()
+
+            # 1. Attempting a run with unavailable CUDA device must fail before touching disk.
+            with patch.object(torch.cuda, "is_available", return_value=False):
+                cfg_cuda = preset_config(
+                    "smoke", device="cuda:0", users_per_sector=1, warmup_slots=5, measurement_slots=10, p0_dbm=-80.0
+                )
+                with self.assertRaisesRegex(ValueError, "CUDA"):
+                    run_simulation(cfg_cuda, out, resume=True, generate_report=False, verbose=False)
+            self.assertEqual((out / "configuration.json").read_bytes(), orig_cfg_bytes)
+            self.assertEqual([r["seed"] for r in load_seed_records(out)], [42])
+
+            # 2. A failed simulation with changed config must not clobber existing configuration.json.
+            cfg_alt = preset_config(
+                "smoke", device="cpu", users_per_sector=1, warmup_slots=5, measurement_slots=10, p0_dbm=-80.0
+            )
+            with (
+                patch("sls.api.simulate", side_effect=RuntimeError("boom")),
+                self.assertRaisesRegex(RuntimeError, "boom"),
+            ):
+                run_simulation(cfg_alt, out, resume=True, generate_report=False, verbose=False)
+            self.assertEqual((out / "configuration.json").read_bytes(), orig_cfg_bytes)
+            self.assertEqual([r["seed"] for r in load_seed_records(out)], [42])
+
+    def test_report_only_nonexistent_and_corrupt_paths_leave_zero_dirs_and_zero_partial_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing_single = root / "no_such_single"
+            with self.assertRaises(FileNotFoundError):
+                cli_main(["--report-only", "--output", str(missing_single)])
+            self.assertFalse(missing_single.exists())
+
+            missing_sweep = root / "no_such_sweep"
+            with self.assertRaises(FileNotFoundError):
+                cli_main(["--report-only", "--csi-sweep", "--output", str(missing_sweep)])
+            self.assertFalse(missing_sweep.exists())
+
+            # Corrupt 4th mode in an existing sweep: --report-only must fail BEFORE overwriting mode 1 README.md.
+            cfg = preset_config("smoke", device="cpu", users_per_sector=1, warmup_slots=5, measurement_slots=10)
+            sweep_dir = root / "sweep_corrupt"
+            run_csi_sweep(cfg, sweep_dir, resume=False, generate_report=True, verbose=False)
+            m1_readme = sweep_dir / case_name("ice", "ice") / "README.md"
+            sentinel = "# SENTINEL UNTOUCHED\n"
+            m1_readme.write_text(sentinel, encoding="utf8")
+            m4_seed = sweep_dir / case_name("rce", "rce") / "seeds" / "seed_42.json"
+            row = json.loads(m4_seed.read_text(encoding="utf8"))
+            del row["payload_sha256"]
+            m4_seed.write_text(json.dumps(row), encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "payload_sha256"):
+                cli_main(["--report-only", "--output", str(sweep_dir)])
+            self.assertEqual(m1_readme.read_text(encoding="utf8"), sentinel)
+
+    def test_run_csi_sweep_generate_report_false_matches_unified_summary_schema(self):
+        cfg = preset_config(
+            "smoke", device="cpu", users_per_sector=1, warmup_slots=5, measurement_slots=10, only_full=False
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out_false = Path(tmp) / "sweep_false"
+            out_true = Path(tmp) / "sweep_true"
+            res_false = run_csi_sweep(cfg, out_false, resume=False, generate_report=False, verbose=False)
+            res_true = run_csi_sweep(cfg, out_true, resume=False, generate_report=True, verbose=False)
+
+            sum_false = res_false["summary"]
+            sum_true = res_true["summary"]
+            self.assertEqual(set(sum_false.keys()) | {"ecdf_steps_verified"}, set(sum_true.keys()))
+            self.assertEqual(set(sum_false["cases"].keys()), {case_name(*m) for m in CSI_MODES})
+            self.assertEqual(len(sum_false["paired_system_goodput_changes"]), 4)
+            self.assertIn("ice", sum_false["srs_quantile_changes"])
+            self.assertIn("rce", sum_false["srs_quantile_changes"])
+            self.assertIn("ftp3", sum_false)
+            self.assertEqual(set(sum_false["ftp3"].keys()), set(sum_true["ftp3"].keys()))
+            self.assertFalse((out_false / "summary.json").exists())
+
+    def test_calibrate_r19_edge_bler_atomic_write_validation_and_lf_hash(self):
+        import importlib.util
+
+        script_path = REPO_ROOT / "tools" / "calibrate_r19_edge_bler.py"
+        spec = importlib.util.spec_from_file_location("calibrate_r19_edge_bler_mod", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # LF-normalized source_sha256 matches both LF and CRLF copies and r19_edge_awgn.json.
+        expected_hash = mod._source_sha256(script_path)
+        data_json = json.loads((REPO_ROOT / "sls" / "data" / "r19_edge_awgn.json").read_text(encoding="utf8"))
+        self.assertEqual(data_json["settings"]["source_sha256"], expected_hash)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lf_copy = root / "lf.py"
+            crlf_copy = root / "crlf.py"
+            lf_bytes = script_path.read_bytes().replace(b"\r\n", b"\n")
+            lf_copy.write_bytes(lf_bytes)
+            crlf_copy.write_bytes(lf_bytes.replace(b"\n", b"\r\n"))
+            self.assertEqual(mod._source_sha256(lf_copy), expected_hash)
+            self.assertEqual(mod._source_sha256(crlf_copy), expected_hash)
+
+            # Device validation supports auto/cpu/cuda/cuda:<idx> and rejects invalid strings.
+            self.assertEqual(mod._resolve_device("cpu"), "cpu")
+            with (
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(torch.cuda, "device_count", return_value=2),
+            ):
+                self.assertEqual(mod._resolve_device("auto"), "cuda:0")
+                self.assertEqual(mod._resolve_device("cuda"), "cuda:0")
+                self.assertEqual(mod._resolve_device("cuda:1"), "cuda:1")
+                with self.assertRaises(ValueError):
+                    mod._resolve_device("cuda:2")
+            with patch.object(torch.cuda, "is_available", return_value=False):
+                self.assertEqual(mod._resolve_device("auto"), "cpu")
+            for bad_dev in ("", "   ", "tpu", "cuda:00", "cuda:\u0660", "cuda:999"):
+                with self.subTest(bad_dev=bad_dev), self.assertRaises(ValueError):
+                    mod._resolve_device(bad_dev)
+
+            # Unrelated .tmp sibling file must NOT be touched or deleted during calibration writes.
+            unrelated_tmp = root / "my_run.tmp"
+            unrelated_tmp.write_text("KEEP ME SAFE", encoding="utf8")
+            out_json = root / "my_run.json"
+            calls = []
+
+            def fake_measure(re_prb, rank, mcs, device, blocks):
+                calls.append((re_prb, rank, mcs, device, blocks))
+                if len(calls) == 1:
+                    return {
+                        "mcs": mcs,
+                        "rank": rank,
+                        "re_per_prb": re_prb,
+                        "holdout": [1.0, 10, 1024],
+                    }
+                return None
+
+            with patch.object(mod, "measure", side_effect=fake_measure):
+                mod.main(["--output", str(out_json), "--device", "cpu", "--blocks", "24"])
+            self.assertTrue(unrelated_tmp.is_file())
+            self.assertEqual(unrelated_tmp.read_text(encoding="utf8"), "KEEP ME SAFE")
+            written = json.loads(out_json.read_text(encoding="utf8"))
+            self.assertEqual(written["settings"]["source_sha256"], expected_hash)
+            self.assertEqual(len(written["curves"]), 1)
+
+            # --output cal.tmp must write cleanly without self-aliasing.
+            cal_tmp = root / "cal.tmp"
+            calls.clear()
+            with patch.object(mod, "measure", side_effect=fake_measure):
+                mod.main(["--output", str(cal_tmp), "--device", "cpu", "--blocks", "24"])
+            self.assertTrue(cal_tmp.is_file())
+            self.assertEqual(len(json.loads(cal_tmp.read_text(encoding="utf8"))["curves"]), 1)
+
+            # Directory, empty output, malformed JSON, non-dict JSON, and NaN JSON must raise ValueError.
+            with self.assertRaises(ValueError):
+                mod.main(["--output", str(root), "--device", "cpu"])
+            with self.assertRaises(ValueError):
+                mod.main(["--output", "   ", "--device", "cpu"])
+            for idx, bad_text in enumerate(("", "[]", "{}", '{"settings": {}, "curves": [1]}', '{"settings": {"x": NaN}, "curves": []}')):
+                bad_file = root / f"bad_{idx}.json"
+                bad_file.write_text(bad_text, encoding="utf8")
+                with self.subTest(bad_text=bad_text), self.assertRaises(ValueError):
+                    mod.main(["--output", str(bad_file), "--device", "cpu"])
 
 
 if __name__ == "__main__":

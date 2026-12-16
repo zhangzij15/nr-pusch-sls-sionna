@@ -112,7 +112,8 @@ class PairScheduler:
         predictor = receiver.mu_prediction
         stamp = (predictor, predictor.epoch)
         use_aging = bool(getattr(predictor, "use_aging", False))
-        if self.seen == stamp:
+        cov = getattr(predictor, "covariance", None)
+        if self.seen == stamp and cov is self._last_cov_obj:
             if use_aging and (predictor.age_epoch != self.age_epoch or self._has_deferred_ages):
                 self._update_ages(predictor, active_ues=active_ues)
             return
@@ -124,10 +125,11 @@ class PairScheduler:
                 and self._all_groups is not None and len(self.owner) > 0):
             ue = getattr(predictor, "user_epoch", None)
             if ue is not None and self._last_user_epoch is not None:
-                cov = getattr(predictor, "covariance", None)
                 cbv = getattr(cov, "cb_version", None)
+                cbv = None if cbv is None else np.asarray(cbv, dtype=np.int64)
                 dirty_ub = (ue != self._last_user_epoch)
-                if cbv is not None and self._last_cov_ver is not None:
+                if (cbv is not None and self._last_cov_ver is not None
+                        and cbv.shape == self._last_cov_ver.shape == (self.cells, self.nbands)):
                     dirty_cb = (cbv != self._last_cov_ver)
                 elif cov is self._last_cov_obj:
                     dirty_cb = np.zeros((self.cells, self.nbands), dtype=bool)

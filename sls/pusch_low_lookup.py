@@ -16,7 +16,10 @@ class MeasuredGrantLookup:
         if (isinstance(max_layers, (bool, np.bool_)) or not isinstance(max_layers, (int, np.integer))
                 or not 1 <= int(max_layers) <= 4):
             raise ValueError("max_layers must be an integer in 1..4")
-        self.min_mcs = min_mcs
+        if (isinstance(min_mcs, (bool, np.bool_)) or not isinstance(min_mcs, (int, np.integer))
+                or not 0 <= int(min_mcs) <= 28):
+            raise ValueError("min_mcs must be an integer in 0..28")
+        self.min_mcs = int(min_mcs)
         self.re_per_prb = int(re_per_prb)
         self.max_layers = int(max_layers)
         self.fit_ids = torch.zeros((self.max_layers, *cb_sizes.shape), dtype=torch.long, device=cb_sizes.device)
@@ -37,26 +40,41 @@ class MeasuredGrantLookup:
         self.slopes = torch.tensor(slopes, dtype=torch.float64, device=cb_sizes.device)
 
     def apply(self, base, mcs, units, effective, layers):
-        layer_idx = layers.long() - 1
-        in_range = (layer_idx >= 0) & (layer_idx < self.max_layers)
+        device = self.fit_ids.device
+        layer_idx = torch.as_tensor(layers, device=device).long() - 1
+        units_idx = torch.as_tensor(units, device=device).long()
+        mcs_long = torch.as_tensor(mcs, device=device).long()
+        mcs_idx = mcs_long - self.min_mcs
+        in_range = (
+            (layer_idx >= 0) & (layer_idx < self.max_layers)
+            & (units_idx > 0) & (units_idx < self.fit_ids.shape[1])
+            & (mcs_idx >= 0) & (mcs_idx < self.fit_ids.shape[2]) & (mcs_long <= 28)
+        )
         safe_layer = layer_idx.clamp(0, self.max_layers - 1)
-        fit = torch.where(in_range, self.fit_ids[safe_layer, units.long(), (mcs - self.min_mcs).long()], 0)
+        safe_units = units_idx.clamp(0, self.fit_ids.shape[1] - 1)
+        safe_mcs = mcs_idx.clamp(0, self.fit_ids.shape[2] - 1)
+        fit = torch.where(in_range, self.fit_ids[safe_layer, safe_units, safe_mcs], 0)
         db = 10 * torch.log10(effective.double())
         measured = torch.sigmoid((self.midpoints[fit] - db) * self.slopes[fit])
         return torch.where((fit != 0) & (layers == self.profile_ranks[fit]), measured.to(base.dtype), base)
 
 
 class LowMCSLookup:
-    def __init__(self, cb_sizes, num_cb, coded_bits_per_unit, max_layers=1, re_per_prb=156):
+    def __init__(self, cb_sizes, num_cb, coded_bits_per_unit, max_layers=1, re_per_prb=156, min_mcs=0):
         from .r19_low_mcs import low_mcs_curve, low_mcs_source_grant
 
-        if (isinstance(re_per_prb, bool) or not isinstance(re_per_prb, (int, np.integer))
+        if (isinstance(re_per_prb, (bool, np.bool_)) or not isinstance(re_per_prb, (int, np.integer))
                 or int(re_per_prb) <= 0):
             raise ValueError("re_per_prb must be a positive integer")
+        if (isinstance(min_mcs, (bool, np.bool_)) or not isinstance(min_mcs, (int, np.integer))
+                or not 0 <= int(min_mcs) < 3):
+            raise ValueError("min_mcs for LowMCSLookup must be an integer in 0..2")
+        self.min_mcs = int(min_mcs)
         self.re_per_prb = int(re_per_prb)
         table_re = 144 if self.re_per_prb == 144 else 156
-        sizes = cb_sizes[:, :3].detach().cpu().numpy().astype(np.int64)
-        blocks = num_cb[:, :3].detach().cpu().numpy().astype(np.int64)
+        n_low = 3 - self.min_mcs
+        sizes = cb_sizes[:, :n_low].detach().cpu().numpy().astype(np.int64)
+        blocks = num_cb[:, :n_low].detach().cpu().numpy().astype(np.int64)
         shape = (max_layers, len(sizes), 3, 2)
         ids = np.zeros(shape, dtype=np.int64)
         multiplicity = np.zeros(shape, dtype=np.int64)
@@ -68,13 +86,13 @@ class LowMCSLookup:
                 if unit % layers:
                     continue  # unsupported dimension product for this rank
                 bits = coded_bits_per_unit * unit
-                for mcs in range(3):
-                    n = int(blocks[unit, mcs])
+                for col, mcs in enumerate(range(self.min_mcs, 3)):
+                    n = int(blocks[unit, col])
                     e, longer = divmod(bits // step, n)
                     for j, count in enumerate((n - longer, longer)):
                         if count:
                             length = (e + j) * step
-                            measured = low_mcs_source_grant(mcs, int(sizes[unit, mcs]), length, re_per_prb=table_re)
+                            measured = low_mcs_source_grant(mcs, int(sizes[unit, col]), length, re_per_prb=table_re)
                             key = (mcs, *measured)
                             if key not in by_size:
                                 by_size[key] = len(curves)
@@ -126,6 +144,6 @@ def measured_tbler(phy, low, mcs, effective, units, cb_size, ncb, layers=1, *, g
     cbler = phy.get_bler(index.clamp_min(3), 1, 1, cb_size, levels)
     probability = tbler_from_cbler(cbler, ncb)
     if low is not None:
-        use_low = index < 3
+        use_low = (index >= low.min_mcs) & (index < 3)
         probability[use_low] = low.tbler(index[use_low], count[use_low], levels[use_low], rank[use_low])
     return grants.apply(probability, index, count, levels, rank)

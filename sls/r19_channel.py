@@ -276,7 +276,15 @@ class R19Channel:
             return torch.polar(self._one.expand_as(phase), phase)
         return torch.polar(phase.new_ones(()).expand_as(phase), phase)
 
+    def _require_diffuse_bank(self):
+        if not hasattr(self, "_bank"):
+            raise RuntimeError(
+                "R19Channel was initialized with keep_diffuse_bank=False; "
+                "diffuse-bank CFR methods require keep_diffuse_bank=True or R19ExactChannel"
+            )
+
     def _compute_home(self, slot):
+        self._require_diffuse_bank()
         t = slot * .0005
         los_angle = self._omega[self.serving, self._uids, -1] * t
         los_phase = self._unit_polar(los_angle)
@@ -306,17 +314,22 @@ class R19Channel:
 
     def links(self, sectors, users, bands, slot):
         """Broadcast indices; output [...,256,4]. Each slot is 0.5 ms."""
+        self._require_diffuse_bank()
+        cs, us, bs = torch.broadcast_tensors(*(torch.as_tensor(v, device=self.device).long()
+                                               for v in (sectors, users, bands)))
         if self._cached_slot == slot:
-            return self._cached[sectors, users, bands]
-        coef = self._bank[sectors, users, bands]
-        angle = self._omega[sectors, users] * (slot * .0005)
+            return self._cached[cs, us, bs]
+        coef = self._bank[cs, us, bs]
+        angle = self._omega[cs, us] * (slot * .0005)
         phase = self._unit_polar(angle)
         approx = (phase.unsqueeze(-2) @ coef).squeeze(-2).unflatten(-1, (256, 4))
-        same = self.serving[users] == sectors
-        return torch.where(same[..., None, None], self.home(slot)[users, bands], approx)
+        cs_norm = torch.where(cs < 0, cs + 21, cs)
+        same = self.serving[us] == cs_norm
+        return torch.where(same[..., None, None], self.home(slot)[us, bs], approx)
 
     def cfr(self, slot, band=None):
         """Full network [21,UE,B,256,4], or one band [21,UE,256,4]."""
+        self._require_diffuse_bank()
         if self._cached_slot == slot:
             return self._cached if band is None else self._cached[:, :, band]
         if band is not None:

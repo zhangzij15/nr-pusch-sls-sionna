@@ -7,14 +7,19 @@ name = "nr-pusch-sls-sionna"
 version = "0.1.0"
 description = "5G NR Rel-19 6.7 GHz UMa 256R x 4T Uplink PUSCH System-Level Simulator (Sionna + PyTorch)"
 readme = "README.md"
-requires-python = ">=3.10"
+license = {file = "LICENSE"}
+requires-python = ">=3.11"
 dependencies = [
-    "numpy>=1.26",
-    "scipy>=1.11",
-    "matplotlib>=3.8",
-    "torch>=2.2",
-    "sionna>=2.0",
+    "numpy>=2.2.6",
+    "scipy>=1.15.3",
+    "matplotlib>=3.10.8",
+    "torch>=2.9.1",
+    "sionna>=2.2",
 ]
+
+[project.urls]
+Homepage = "https://github.com/zhangzij15/nr-pusch-sls-sionna"
+Repository = "https://github.com/zhangzij15/nr-pusch-sls-sionna"
 
 [project.optional-dependencies]
 dev = [
@@ -33,5 +38,6 @@ include = ["sls*"]
 sls = ["data/*.json"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-ra"

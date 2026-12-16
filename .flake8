@@ -1,0 +1,30 @@
+[flake8]
+max-line-length = 120
+exclude =
+    .git,
+    __pycache__,
+    results,
+    build,
+    dist,
+    .venv,
+    venv,
+    .eggs,
+    *.egg-info
+# Keep all pyflakes (F*) and syntax/bug rules enabled; ignore only established
+# formatting conventions in this scientific/tensor codebase.
+extend-ignore =
+    E127,
+    E128,
+    E203,
+    E225,
+    E228,
+    E231,
+    E301,
+    E306,
+    E501,
+    E731
+per-file-ignores =
+    sls/api.py: E402
+    sls/r19_channel.py: W391
+    sls/r19_mu_radio.py: E741
+    tests/test_r19_phase2_cpu_optimizations.py: E702

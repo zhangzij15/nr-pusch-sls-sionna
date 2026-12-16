@@ -404,7 +404,11 @@ def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_
     # normalization can make |wanted|² underflow while its SINR is finite.
     std = torch.where(variance > 0, variance, 1.).sqrt()
     coherent = (wanted.abs() / std).square()
-    usable = (assumed.abs() > 0) & (wanted.abs() > 0) & (variance > 0) & (metric_variance > 0)
+    usable = (
+        torch.isfinite(wanted) & torch.isfinite(assumed)
+        & torch.isfinite(variance) & torch.isfinite(metric_variance)
+        & (assumed.abs() > 0) & (wanted.abs() > 0) & (variance > 0) & (metric_variance > 0)
+    )
     # Independently contracted matrix diagonals can differ by several ULPs.
     eps = torch.finfo(wanted.real.dtype).eps
     same_gain = (wanted - assumed).abs() <= 8 * eps * torch.maximum(wanted.abs(), assumed.abs())
@@ -465,14 +469,16 @@ def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_
         mv_sel = mvar_flat[sel_idx]
         std_sel = v_sel.sqrt()
         rotated = h * (est.conj() / est.abs()) / std_sel
+        rot_r = rotated.real
+        rot_i = rotated.imag if torch.is_complex(rotated) else torch.zeros_like(rot_r)
         amp = est.abs() / std_sel
         scale_d = v_sel.double() / mv_sel.double()
         scale = scale_d.to(amp.dtype)
         # With the two axes aligned, the orthogonal PAM symbol has no
         # influence on a bit metric. Allow only roundoff in this decision.
-        aligned = rotated.imag.abs() <= 8 * eps * rotated.real.abs()
+        aligned = rot_i.abs() <= 8 * eps * rot_r.abs()
         if amp.dtype == torch.float32:
-            bound = 2.0 * (rotated.real.abs() + rotated.imag.abs()) + 1.5 * amp + 12.0
+            bound = 2.0 * (rot_r.abs() + rot_i.abs()) + 1.5 * amp + 12.0
             overflow = (~torch.isfinite(scale)) | (bound.double().square() * scale_d > 1e35)
         else:
             overflow = torch.zeros_like(aligned)
@@ -504,9 +510,8 @@ def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_
             step = _bucket_chunk_size(order, same_axes, is_sharp, is_double_main, logarithmic=False)
             for start in range(0, bucket_len, step):
                 idx = slice(start, start + step) if is_all else bucket_t[start:start + step]
-                z_b = rotated[idx]
                 loss[idx] = _integrate_loss(
-                    z_b.real, z_b.imag, amp[idx], order, scale[idx],
+                    rot_r[idx], rot_i[idx], amp[idx], order, scale[idx],
                     same_axes, False, is_sharp, clip_llr, False,
                 ).double()
         log_loss = loss.log()
@@ -526,8 +531,8 @@ def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_
         rot_r_d = rot_i_d = amp_d = slope_d = None
         if has_sens:
             levels_d = _constants(order, device, torch.float64)[0]
-            rot_r_d = rotated.real.double()
-            rot_i_d = rotated.imag.double()
+            rot_r_d = rot_r.double()
+            rot_i_d = rot_i.double()
             amp_d = amp.double()
             slope_d = 2 * (levels_d[1] - levels_d[0]) * amp_d * scale_d
             sharp_d = slope_d > 4.
@@ -573,8 +578,8 @@ def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_
             # are lost when subtracting the two uncentered expectations.
             if rot_r_d is None:
                 levels_d = _constants(order, device, torch.float64)[0]
-                rot_r_d = rotated.real.double()
-                rot_i_d = rotated.imag.double()
+                rot_r_d = rot_r.double()
+                rot_i_d = rot_i.double()
                 amp_d = amp.double()
                 slope_d = 2 * (levels_d[1] - levels_d[0]) * amp_d * scale_d
             floor_information = -zero_information * torch.expm1(zero_target - axis[0])

@@ -12,7 +12,7 @@
 
 ### 1.1 安装与启动方式
 
-环境要求 **Python >= 3.10**、**PyTorch >= 2.2**、**Sionna >= 2.0**。建议先按本地硬件安装对应版本的 PyTorch（CUDA 或 CPU 版本均可），再在仓库根目录执行可编辑安装：
+环境要求 **Python >= 3.11**、**PyTorch >= 2.9.1**、**Sionna >= 2.2**（对齐 `pyproject.toml` 与 Sionna 2.2 依赖）。建议先按本地硬件安装对应版本的 PyTorch（CUDA 或 CPU 版本均可），再在仓库根目录执行可编辑安装：
 
 ```bash
 pip install -e ".[dev]"
@@ -245,14 +245,15 @@ from sls import (
     summarize_single_run,
 )
 
-# 1. 纯内存快速冒烟（不写磁盘，适合脚本调参或单元测试）
-cfg = preset_config("smoke", srs_csi="rce", dmrs_csi="rce", device="auto")
-res = run_simulation(cfg, output_dir=None, verbose=False)
-print("UE P50 (Mbps):", res["summary"]["quantiles_mbps"]["p50"])
-print("System (Mbps):", res["summary"]["system_mbps"])
 
-# 2. 4 工况成对 CSI 扫描（Windows 下若设 workers > 1 且用多进程，请放入 if __name__ == "__main__":）
 if __name__ == "__main__":
+    # 1. 纯内存快速冒烟（不写磁盘，适合脚本调参或单元测试）
+    cfg = preset_config("smoke", srs_csi="rce", dmrs_csi="rce", device="auto")
+    res = run_simulation(cfg, output_dir=None, verbose=False)
+    print("UE P50 (Mbps):", res["summary"]["quantiles_mbps"]["p50"])
+    print("System (Mbps):", res["summary"]["system_mbps"])
+
+    # 2. 4 工况成对 CSI 扫描（workers > 1 采用 spawn 多进程，所有顶层调用均应放入 if __name__ == "__main__":）
     sweep_cfg = preset_config("quick", device="auto")
     sweep_res = run_csi_sweep(
         sweep_cfg,
@@ -291,7 +292,7 @@ if __name__ == "__main__":
 │   └── ...
 ├── summary.json             # 汇总统计指标（严格 JSON，不含 NaN/Infinity）
 ├── ue_thp_ecdf.csv          # 精确阶梯 ECDF 数据表（可直接导入 Excel / Python 绘图）
-├── ue_thp_cdf.png           # 200 DPI 手机吞吐量 CDF 曲线图
+├── ue_thp_cdf.png           # 220 DPI 手机吞吐量 CDF 曲线图
 └── README.md                # 自动生成的指标汇总小报告
 ```
 

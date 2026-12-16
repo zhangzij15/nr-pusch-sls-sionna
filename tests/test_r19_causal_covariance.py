@@ -4,7 +4,12 @@ import unittest
 import numpy as np
 import torch
 
-from sls.r19_causal_covariance import CausalMuCovariance
+from sls.r19_causal_covariance import (
+    CausalMuCovariance,
+    FrozenMuCovariance,
+    _eigh_cpu_parallel,
+    _whiten_cpu_parallel,
+)
 from sls.r19_mu_irc import mu_pusch_sinr
 
 
@@ -135,6 +140,65 @@ class CausalCovarianceTest(unittest.TestCase):
         torch.testing.assert_close(observed[0], observed[1], atol=0., rtol=0.)
         oracle = foreign@foreign.mH+torch.eye(16)
         self.assertFalse(torch.allclose(observed[0], oracle))
+
+    def test_observe_rejects_negative_slot(self):
+        history = CausalMuCovariance(1, 1, "cpu")
+        dirs = np.arange(8)[None]
+        cov = torch.eye(16).expand(1, 2, 16, 16)
+        for bad_slot in (-1, -10):
+            with self.subTest(bad_slot=bad_slot), self.assertRaises(ValueError):
+                history.observe(bad_slot, [0], [0], dirs, cov)
+        self.assertEqual(history.stats()["observed_cell_bands"], 0)
+        history.observe(0, [0], [0], dirs, cov)
+        self.assertEqual(history.stats()["observed_cell_bands"], 1)
+
+    def test_direct_frozen_covariance_defaults_cb_version_to_none_while_snapshot_tracks_versions(self):
+        direct = FrozenMuCovariance(2, 2, None, None, None, "cpu")
+        self.assertIsNone(direct.cb_version)
+        cold_snap = CausalMuCovariance(2, 2, "cpu").snapshot(4)
+        self.assertIsNotNone(cold_snap.cb_version)
+        np.testing.assert_array_equal(cold_snap.cb_version, np.zeros((2, 2), dtype=np.int64))
+
+    def test_parallel_eigh_and_whiten_thread_safe_under_num_threads_changes(self):
+        import threading
+
+        gen = torch.Generator().manual_seed(123)
+        a = torch.randn((64, 16, 16), dtype=torch.complex128, generator=gen)
+        herm = a @ a.mH + torch.eye(16, dtype=torch.complex128)
+        ref_vals, _ = torch.linalg.eigh(herm)
+        chol, _ = torch.linalg.cholesky_ex(herm)
+        ref_w = torch.linalg.solve_triangular(chol, torch.eye(16, dtype=torch.complex128).expand_as(chol), upper=False)
+
+        orig_threads = torch.get_num_threads()
+        errors = []
+        barrier = threading.Barrier(4)
+
+        def worker(tid):
+            try:
+                barrier.wait(timeout=5.0)
+                for step in range(25):
+                    if tid == 0:
+                        torch.set_num_threads(2 if step % 2 == 0 else 4)
+                    vals, vecs = _eigh_cpu_parallel(herm)
+                    w = _whiten_cpu_parallel(herm)
+                    if step == 0:
+                        torch.testing.assert_close(vals, ref_vals, atol=1e-10, rtol=1e-10)
+                        torch.testing.assert_close(vecs @ torch.diag_embed(vals.to(torch.complex128)) @ vecs.mH,
+                                                   herm, atol=1e-10, rtol=1e-10)
+                        torch.testing.assert_close(w, ref_w, atol=1e-10, rtol=1e-10)
+            except BaseException as exc:  # pragma: no cover - test assertion captures all failures
+                errors.append(exc)
+
+        try:
+            threads = [threading.Thread(target=worker, args=(tid,)) for tid in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=30.0)
+                self.assertFalse(th.is_alive())
+            self.assertEqual(errors, [])
+        finally:
+            torch.set_num_threads(orig_threads)
 
 
 if __name__ == "__main__":

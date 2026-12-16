@@ -1,5 +1,6 @@
 """Phase 1A + 1B GPU/PHY 0-ULP bit-exactness, VRAM, sync-count, and process-pool tests."""
 
+import gc
 import json
 import math
 import os
@@ -15,7 +16,7 @@ import sls.api as api
 from sls.engine import FREQUENCIES, drop_fingerprint
 from sls.r19_channel import R19Channel
 from sls.r19_exact import R19ExactChannel
-from sls.r19_mu_irc import _training_pilots, mu_pusch_sinr
+from sls.r19_mu_irc import mu_pusch_sinr
 from sls.r19_receiver import Receiver
 from sls.r19_soft_qam import DECODER_LLR_MAX, _constants, _integrate_loss, soft_decision_sinr
 
@@ -403,16 +404,22 @@ def test_soft_decision_sinr_zero_ulp_and_sync_reduction(device):
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA required for 210-UE VRAM check")
 def test_210_ue_channel_vram_budget_cuda():
+    dev = torch.device("cuda:0")
+    gc.collect()
     torch.cuda.empty_cache()
+    base_bytes = torch.cuda.memory_allocated(dev)
     ch = R19ExactChannel(
         42, device="cuda:0", subband_prbs=FREQUENCIES, users_per_sector=10,
         outdoor_only=True, outdoor_mixed_speeds=True,
     )
     ch._prepare_beamspace()
-    torch.cuda.synchronize()
-    vram_gb = torch.cuda.memory_allocated() / (1024 ** 3)
-    assert vram_gb < 1.0, f"Expected <1.0 GB VRAM for 210-UE channel after offload, got {vram_gb:.3f} GB"
+    torch.cuda.synchronize(dev)
+    vram_gb = (torch.cuda.memory_allocated(dev) - base_bytes) / (1024 ** 3)
+    assert vram_gb < 1.0, (
+        f"Expected <1.0 GB incremental VRAM for 210-UE channel after offload, got {vram_gb:.3f} GB"
+    )
     del ch
+    gc.collect()
     torch.cuda.empty_cache()
 
 

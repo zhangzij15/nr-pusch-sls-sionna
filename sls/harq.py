@@ -87,13 +87,12 @@ class HarqManager:
     def plan(self, ul_index, active_unreserved, *, retry_allowed=None, spatial_retries=False, fd_occ=False):
         if self._slot is not None:
             raise RuntimeError("Finish the previous HARQ scheduling decision before planning again")
-        self._slot = ul_index
-        self._retries = {}
+        retries = {}
         cfg = self.cfg
         busy = np.zeros((cfg.num_sectors, cfg.num_prbs), dtype=np.uint8)
         retry = np.zeros((cfg.num_users, cfg.num_prbs), dtype=bool)
         idle_pid = self.available_at <= ul_index
-        self._fresh_pid = idle_pid.argmax(axis=1)
+        fresh_pid = idle_pid.argmax(axis=1)
         eligible = active_unreserved.numpy() & idle_pid.any(axis=1)
         # Sorting by due time gives a previously blocked retry priority over
         # newly eligible retries on the same PRBs. Each UE sends at most one TB.
@@ -107,23 +106,33 @@ class HarqManager:
             group = 15
             if fd_occ and spatial_retries:
                 from .r19_dmrs import DOUBLE_GRANT_MASK
-                group = DOUBLE_GRANT_MASK.get(tb.rank, {}).get(tb.dmrs_port_start)
+                group = (None if isinstance(tb.dmrs_port_start, bool)
+                         else DOUBLE_GRANT_MASK.get(tb.rank, {}).get(tb.dmrs_port_start))
                 if group is None:
                     raise ValueError("invalid FD-OCC port reservation")
                 # Eight pilot sequences are available, but the receiver supports four layers.
                 if any(int(mask | group).bit_count() > 4 for mask in busy[sector, tb.prbs]):
                     continue
-            elif spatial_retries and tb.rank in (1, 2):
-                if (isinstance(tb.dmrs_port_start, bool)
-                        or not isinstance(tb.dmrs_port_start, (int, np.integer))
-                        or tb.dmrs_port_start not in (0, 2)):
-                    raise ValueError("invalid single-symbol spatial retry port reservation")
-                group = 3 << tb.dmrs_port_start
-            if ue in self._retries or (busy[sector, tb.prbs] & group).any():
+            elif spatial_retries:
+                if tb.rank in (1, 2):
+                    if (isinstance(tb.dmrs_port_start, bool)
+                            or not isinstance(tb.dmrs_port_start, (int, np.integer))
+                            or tb.dmrs_port_start not in (0, 2)):
+                        raise ValueError("invalid single-symbol spatial retry port reservation")
+                    group = 3 << tb.dmrs_port_start
+                elif tb.rank in (3, 4):
+                    if (isinstance(tb.dmrs_port_start, bool)
+                            or not isinstance(tb.dmrs_port_start, (int, np.integer))
+                            or tb.dmrs_port_start != 0):
+                        raise ValueError("invalid single-symbol spatial retry port reservation")
+            if ue in retries or (busy[sector, tb.prbs] & group).any():
                 continue
-            self._retries[ue] = tb
+            retries[ue] = tb
             retry[ue, tb.prbs] = True
             busy[sector, tb.prbs] |= group
+        self._slot = ul_index
+        self._retries = retries
+        self._fresh_pid = fresh_pid
         return torch.from_numpy(retry), torch.from_numpy(eligible)
 
     def combine(self, sinr, retry_allocation):
@@ -144,40 +153,71 @@ class HarqManager:
             raise RuntimeError("HARQ outcomes must match the planned UL opportunity")
         future = ul_index + self.cfg.harq_rtt_ul_slots
         delivered = torch.zeros(self.cfg.num_users, dtype=torch.int64)
-        for ue, tb in self._retries.items():
-            if tb.sample_symbol is not None and (sample_symbols is None or int(sample_symbols[ue]) != tb.sample_symbol):
-                raise ValueError("A Chase retransmission must retain the first transmission's sampled OFDM symbol")
-            if retry is None or int(retry.mcs[ue]) != tb.mcs or int(retry.tbs_bits[ue]) != tb.tbs_bits:
-                raise ValueError("A retransmission must retain its original MCS and TBS")
-            ack = int(retry.ack[ue])
-            if ack not in (0, 1):
-                raise ValueError("Missing feedback for retransmission")
-            self.retransmission_attempts += 1
-            self.retransmission_nacks += 1 - ack
-            tb.attempts += 1
-            if ack or tb.attempts == self.cfg.harq_max_attempts:
-                del self.pending[ue, tb.pid]
-                self.available_at[ue, tb.pid] = future
-                if ack:
-                    traffic.confirm(tb.token, slot_end)
-                    delivered[ue] = tb.token.bits
+        try:
+            retry_plan = []
+            for ue, tb in self._retries.items():
+                if tb.sample_symbol is not None and (sample_symbols is None or int(sample_symbols[ue]) != tb.sample_symbol):
+                    raise ValueError("A Chase retransmission must retain the first transmission's sampled OFDM symbol")
+                if retry is None or int(retry.mcs[ue]) != tb.mcs or int(retry.tbs_bits[ue]) != tb.tbs_bits:
+                    raise ValueError("A retransmission must retain its original MCS and TBS")
+                ack = int(retry.ack[ue])
+                if ack not in (0, 1):
+                    raise ValueError("Missing feedback for retransmission")
+                resolved = bool(ack or tb.attempts + 1 == self.cfg.harq_max_attempts)
+                if resolved:
+                    retry_plan.append((ue, tb, ack, True, None, None, None))
                 else:
-                    self.exhausted_tbs += 1
-                    self.awaiting_release.append((future, tb.token))
-            else:
-                tb.summed_sinr += sinr[ue, tb.prbs]
-                tb.cumulative_tbler = float(retry.cumulative_tbler[ue])
-                if scheduling_forecasts is not None:
-                    tb.scheduling_forecast = scheduling_forecasts.get(ue)
-                tb.retry_at = future
+                    retry_sinr = sinr[ue, tb.prbs]
+                    cum_tbler = float(retry.cumulative_tbler[ue])
+                    forecast = scheduling_forecasts.get(ue) if scheduling_forecasts is not None else None
+                    retry_plan.append((ue, tb, ack, False, retry_sinr, cum_tbler, forecast))
 
-        if fresh is not None:
-            for ue in (fresh.mcs >= 0).nonzero().flatten().tolist():
-                ack = int(fresh.ack[ue])
-                pid = self._fresh_pid[ue]
-                if ack not in (0, 1) or ue in self._retries or self.available_at[ue, pid] > ul_index:
-                    raise ValueError("Invalid feedback or unavailable process for new transport block")
-                tbs = int(fresh.tbs_bits[ue])
+            fresh_plan = []
+            if fresh is not None:
+                for ue in (fresh.mcs >= 0).nonzero().flatten().tolist():
+                    ack = int(fresh.ack[ue])
+                    pid = self._fresh_pid[ue]
+                    if ack not in (0, 1) or ue in self._retries or self.available_at[ue, pid] > ul_index:
+                        raise ValueError("Invalid feedback or unavailable process for new transport block")
+                    tbs = int(fresh.tbs_bits[ue])
+                    mcs = int(fresh.mcs[ue])
+                    if ack or self.cfg.harq_max_attempts == 1:
+                        fresh_plan.append((ue, pid, ack, mcs, tbs, None))
+                    else:
+                        prbs = np.flatnonzero(allocation[ue].numpy())
+                        pending_args = (
+                            prbs,
+                            sinr[ue, prbs],
+                            float(fresh.tbler[ue]),
+                            None if data_symbols is None else int(data_symbols[ue]),
+                            None if ranks is None else int(ranks[ue]),
+                            0 if dmrs_port_start is None else int(dmrs_port_start[ue]),
+                            None if sample_symbols is None else int(sample_symbols[ue]),
+                            None if scheduling_forecasts is None else scheduling_forecasts.get(ue),
+                        )
+                        fresh_plan.append((ue, pid, ack, mcs, tbs, pending_args))
+
+            for ue, tb, ack, resolved, retry_sinr, cum_tbler, forecast in retry_plan:
+                self.retransmission_attempts += 1
+                self.retransmission_nacks += 1 - ack
+                tb.attempts += 1
+                if resolved:
+                    del self.pending[ue, tb.pid]
+                    self.available_at[ue, tb.pid] = future
+                    if ack:
+                        traffic.confirm(tb.token, slot_end)
+                        delivered[ue] = tb.token.bits
+                    else:
+                        self.exhausted_tbs += 1
+                        self.awaiting_release.append((future, tb.token))
+                else:
+                    tb.summed_sinr += retry_sinr
+                    tb.cumulative_tbler = cum_tbler
+                    if scheduling_forecasts is not None:
+                        tb.scheduling_forecast = forecast
+                    tb.retry_at = future
+
+            for ue, pid, ack, mcs, tbs, pending_args in fresh_plan:
                 token = traffic.reserve(ue, tbs)
                 self.first_attempts += 1
                 self.first_nacks += 1 - ack
@@ -189,21 +229,23 @@ class HarqManager:
                     self.exhausted_tbs += 1
                     self.awaiting_release.append((future, token))
                 else:
-                    prbs = np.flatnonzero(allocation[ue].numpy())
+                    prbs, sinr_obs, tbler, data_sym, rank, port_start, samp_sym, forecast = pending_args
                     self.pending[ue, pid] = PendingTB(
-                        ue, pid, future, 1, int(fresh.mcs[ue]), tbs, prbs,
-                        sinr[ue, prbs], float(fresh.tbler[ue]), token,
-                        None if data_symbols is None else int(data_symbols[ue]),
-                        None if ranks is None else int(ranks[ue]),
-                        0 if dmrs_port_start is None else int(dmrs_port_start[ue]),
-                        sample_symbol=None if sample_symbols is None else int(sample_symbols[ue]),
-                        scheduling_forecast=None if scheduling_forecasts is None else scheduling_forecasts.get(ue),
+                        ue, pid, future, 1, mcs, tbs, prbs,
+                        sinr_obs, tbler, token,
+                        data_sym, rank, port_start,
+                        sample_symbol=samp_sym,
+                        scheduling_forecast=forecast,
                     )
                     # Keep ownership of the process until the TB resolves, even
                     # if the original PRBs are busy at the next opportunity.
                     self.available_at[ue, pid] = np.iinfo(np.int64).max
-        self._slot = None
-        return delivered
+            return delivered
+        except Exception:
+            self._retries = {}
+            raise
+        finally:
+            self._slot = None
 
     def report(self):
         return {

@@ -109,3 +109,65 @@ class LinkAdaptationTests(unittest.TestCase):
                                     adapter144.tbs, adapter144.cb_size, re_per_prb=bad)
             with self.assertRaises(ValueError):
                 LowMCSLookup(adapter144.cb_size, adapter144.num_cb, 288, re_per_prb=bad)
+
+    def test_min_mcs_1_and_2_use_low_mcs_curves_and_validate_bounds(self):
+        from sls.link_adapt import OuterLoop
+
+        la0 = LinkAdapter(SimpleNamespace(num_users=1, num_prbs=13, re_per_prb=156, bler_target=0.1,
+                                          olla_step_db=0.5, min_mcs=0))
+        la1 = LinkAdapter(SimpleNamespace(num_users=1, num_prbs=13, re_per_prb=156, bler_target=0.1,
+                                          olla_step_db=0.5, min_mcs=1))
+        la2 = LinkAdapter(SimpleNamespace(num_users=1, num_prbs=13, re_per_prb=156, bler_target=0.1,
+                                          olla_step_db=0.5, min_mcs=2))
+        la28 = LinkAdapter(SimpleNamespace(num_users=1, num_prbs=13, re_per_prb=156, bler_target=0.1,
+                                           olla_step_db=0.5, min_mcs=28))
+        self.assertIsNotNone(la1.low)
+        self.assertIsNotNone(la2.low)
+        self.assertIsNone(la28.low)
+
+        sinr = torch.full((1, 13), 10.0 ** (-4.0 / 10.0))
+        alloc = torch.ones((1, 13), dtype=torch.bool)
+        # True MCS 1 TBLER at -4 dB (13 PRB) is ~0.0048 (< 0.1), so select_first picks MCS 1.
+        self.assertEqual(la1.select_first(sinr, alloc).tolist(), [1])
+        res0_m1 = la0.retransmission(sinr, alloc, torch.tensor([1]))
+        res1_m1 = la1.retransmission(sinr, alloc, torch.tensor([1]))
+        self.assertEqual(res1_m1.tbler.item(), res0_m1.tbler.item())
+        self.assertLess(res1_m1.tbler.item(), 0.05)
+
+        res0_m2 = la0.retransmission(sinr, alloc, torch.tensor([2]))
+        res1_m2 = la1.retransmission(sinr, alloc, torch.tensor([2]))
+        res2_m2 = la2.retransmission(sinr, alloc, torch.tensor([2]))
+        self.assertEqual(res1_m2.tbler.item(), res0_m2.tbler.item())
+        self.assertEqual(res2_m2.tbler.item(), res0_m2.tbler.item())
+        self.assertLess(res2_m2.tbler.item(), 0.4)
+
+        for bad_mcs in (-1, 29, True, False, 1.5, "1"):
+            with self.subTest(bad_mcs=bad_mcs), self.assertRaises(ValueError):
+                LinkAdapter(SimpleNamespace(num_prbs=13, re_per_prb=156, bler_target=0.1, min_mcs=bad_mcs))
+        for bad_target in (float("nan"), float("inf"), float("-inf"), 0.0, 1.0, True):
+            with self.subTest(bad_target=bad_target), self.assertRaises(ValueError):
+                LinkAdapter(SimpleNamespace(num_prbs=13, re_per_prb=156, bler_target=bad_target, min_mcs=0))
+            with self.subTest(olla_target=bad_target), self.assertRaises(ValueError):
+                OuterLoop(SimpleNamespace(num_users=2, bler_target=bad_target, olla_step_db=0.5))
+        for bad_step in (float("nan"), float("inf"), float("-inf"), 0.0, -0.5, True):
+            with self.subTest(bad_step=bad_step), self.assertRaises(ValueError):
+                OuterLoop(SimpleNamespace(num_users=2, bler_target=0.1, olla_step_db=bad_step))
+
+    def test_measured_grant_lookup_guards_out_of_range_indices(self):
+        la0 = LinkAdapter(SimpleNamespace(num_prbs=13, re_per_prb=156, bler_target=0.1, min_mcs=0))
+        la3 = LinkAdapter(SimpleNamespace(num_prbs=13, re_per_prb=156, bler_target=0.1, min_mcs=3))
+        base = torch.tensor([0.5])
+        eff = torch.tensor([10.0])
+        for lookup, mcs, units, layers in (
+            (la0.measured_grants, -1, 13, 1),
+            (la0.measured_grants, 29, 13, 1),
+            (la3.measured_grants, 2, 13, 1),
+            (la3.measured_grants, -1, 13, 1),
+            (la0.measured_grants, 10, 0, 1),
+            (la0.measured_grants, 10, -1, 1),
+            (la0.measured_grants, 10, 99, 1),
+            (la0.measured_grants, 10, 13, 0),
+            (la0.measured_grants, 10, 13, 5),
+        ):
+            got = lookup.apply(base, torch.tensor([mcs]), torch.tensor([units]), eff, torch.tensor([layers]))
+            self.assertEqual(got.item(), 0.5)

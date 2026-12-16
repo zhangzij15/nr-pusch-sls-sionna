@@ -174,6 +174,30 @@ class SoftQamTest(unittest.TestCase):
         ).item()
         self.assertAlmostEqual(q4, 43.537, places=2)
 
+    def test_real_inputs_and_nonfinite_guards(self):
+        for real_dt, cplx_dt in ((torch.float32, torch.complex64), (torch.float64, torch.complex128)):
+            wanted = torch.tensor([1.0, 2.5, -1.0, 1e-6], dtype=real_dt)
+            assumed = torch.tensor([1.1, 2.0, 1.0, 1.2e-6], dtype=real_dt)
+            var = torch.tensor([1.0, 0.5, 1.0, 1.0], dtype=real_dt)
+            for order in (2, 4, 6):
+                got = soft_decision_sinr(wanted, assumed, var, order)
+                ref = soft_decision_sinr(wanted.to(cplx_dt), assumed.to(cplx_dt), var, order)
+                torch.testing.assert_close(got, ref)
+                self.assertEqual(got.dtype, real_dt)
+                self.assertEqual(got[2].item(), 0.0)
+
+        for wanted, assumed, var, mvar in (
+            (torch.tensor([1.0 + 0j]), torch.tensor([1.1 + 0j]), torch.tensor([float("inf")]), None),
+            (torch.tensor([1.0 + 0j]), torch.tensor([1.1 + 0j]), torch.tensor([1.0]), torch.tensor([float("inf")])),
+            (torch.tensor([complex(float("inf"), 0.0)]), torch.tensor([1.0 + 0j]), torch.tensor([1.0]), None),
+            (torch.tensor([1.0 + 0j]), torch.tensor([complex(float("inf"), 0.0)]), torch.tensor([1.0]), None),
+            (torch.tensor([complex(float("nan"), 0.0)]), torch.tensor([1.0 + 0j]), torch.tensor([1.0]), None),
+            (torch.tensor([1.0]), torch.tensor([1.1]), torch.tensor([float("nan")]), None),
+        ):
+            out = soft_decision_sinr(wanted, assumed, var, 4, metric_variance=mvar)
+            self.assertTrue(torch.isfinite(out).all())
+            self.assertEqual(out.item(), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

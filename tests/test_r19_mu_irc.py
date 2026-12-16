@@ -306,6 +306,47 @@ class MultiuserIrcTest(unittest.TestCase):
         self.assertEqual(out64.dtype, torch.float64)
         self.assertTrue(torch.isfinite(out64).all())
 
+    def test_covariance_from_snapshots_validates_sample_count_and_strata(self):
+        for shape, strata in (
+            ((2, 4, 1), 1),
+            ((2, 4, 2), 2),
+            ((2, 4, 3), 2),
+            ((2, 4, 0), 1),
+            ((4,), 1),
+            ((0, 4), 1),
+        ):
+            with self.subTest(shape=shape, strata=strata), self.assertRaises(ValueError):
+                covariance_from_snapshots(torch.ones(shape, dtype=torch.complex64), strata=strata)
+        for bad_strata in (0, -1, True, False, 1.5):
+            with self.subTest(strata=bad_strata), self.assertRaises(ValueError):
+                covariance_from_snapshots(torch.ones((4, 4), dtype=torch.complex64), strata=bad_strata)
+        for n, strata in ((2, 1), (4, 2)):
+            cov, wt = covariance_from_snapshots(torch.randn((2, 4, n), dtype=torch.complex64), strata=strata)
+            self.assertTrue(torch.isfinite(cov.real).all() and torch.isfinite(cov.imag).all())
+            self.assertTrue(torch.isfinite(wt).all())
+
+    def test_mu_pusch_sinr_secondary_data_masks_inactive_ports(self):
+        rng = torch.Generator().manual_seed(404)
+        local = torch.randn((1, 2, 8, 4), dtype=torch.complex64, generator=rng)
+        local2 = torch.randn((1, 2, 8, 4), dtype=torch.complex64, generator=rng)
+        ext = torch.zeros_like(local)
+        mask = torch.tensor([[True, True, False, False]])
+        local = local * mask[:, None, None]
+        ports2 = torch.ones((1, 1, 4), dtype=torch.bool)
+        secondary = [(torch.tensor([0]), local2, ext, ports2)]
+        kw = dict(band_prbs=(9,), slot=4, seed=11, dmrs_csi="rce", num_cells=1,
+                  secondary_data=secondary, return_diagnostics=True)
+        sinr, diag = mu_pusch_sinr(local, ext, mask, [0], [0], **kw)
+        self.assertTrue(torch.equal(sinr[0, :, 2:], torch.zeros((2, 2))))
+        self.assertTrue(torch.equal(diag["matched_ice_sinr"][0, :, 2:], torch.zeros((2, 2))))
+        self.assertTrue(torch.equal(diag["matched_rce_sinr"][0, :, 2:], torch.zeros((2, 2))))
+
+        sinr_multi, diag_multi = mu_pusch_sinr(local, ext, mask, [0], [0],
+                                               additional_data=[(local, ext)], **kw)
+        self.assertTrue(torch.equal(sinr_multi[0, :, 2:, :], torch.zeros((2, 2, 2))))
+        self.assertTrue(torch.equal(diag_multi["matched_ice_sinr"][0, :, 2:, :], torch.zeros((2, 2, 2))))
+        self.assertTrue(torch.equal(diag_multi["matched_rce_sinr"][0, :, 2:, :], torch.zeros((2, 2, 2))))
+
 
 if __name__ == "__main__":
     unittest.main()

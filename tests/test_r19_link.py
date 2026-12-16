@@ -25,7 +25,10 @@ class R19BandLinkTest(unittest.TestCase):
 
         raw = json.loads((DATA.parent / "r19_edge_awgn.json").read_text(encoding="utf8"))
         script = Path(__file__).resolve().parents[1] / "tools" / "calibrate_r19_edge_bler.py"
-        self.assertEqual(raw["settings"]["source_sha256"], hashlib.sha256(script.read_bytes()).hexdigest())
+        self.assertEqual(
+            raw["settings"]["source_sha256"],
+            hashlib.sha256(script.read_bytes().replace(b"\r\n", b"\n")).hexdigest(),
+        )
         self.assertEqual(len(raw["curves"]), 76)
         for re in (144, 156):
             for rank in (1, 2, 3, 4):
@@ -409,3 +412,46 @@ class R19FullTableTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 MeasuredGrantLookup(0, adapter52.mcs, adapter52.cb_size, adapter52.num_cb,
                                     adapter52.tbs, coded, re_per_prb=156, max_layers=bad_layers)
+
+    def test_low_mcs_helpers_reject_bool_and_float_and_extreme_offset_db_has_no_warning(self):
+        import warnings
+        from sls.r19_low_mcs import bg2_lifted_size, low_mcs_beta, low_mcs_curve, low_mcs_source_grant, low_mcs_source_sizes
+
+        # Warm the cache first so bool/float cannot bypass validation via True == 1 == 1.0.
+        self.assertEqual(low_mcs_source_grant(1, 40, 200), low_mcs_source_grant(np.int64(1), np.int64(40), np.int64(200)))
+        self.assertEqual(bg2_lifted_size(40), bg2_lifted_size(np.int64(40)))
+        for bad in (True, False, np.bool_(True), 40.0, 1.0, 1.5, "1"):
+            with self.assertRaises(ValueError):
+                bg2_lifted_size(bad)
+            with self.assertRaises(ValueError):
+                low_mcs_beta(bad)
+            with self.assertRaises(ValueError):
+                low_mcs_source_sizes(bad)
+            with self.assertRaises(ValueError):
+                low_mcs_source_grant(bad, 40, 200)
+            with self.assertRaises(ValueError):
+                low_mcs_source_grant(1, bad, 200)
+            with self.assertRaises(ValueError):
+                low_mcs_source_grant(1, 40, bad)
+            with self.assertRaises(ValueError):
+                low_mcs_curve(bad, 40, 200)
+
+        pred = np.full((2, 2, 4), 1.0)
+        bands = np.array([0, 0])
+        ranks = np.array([1, 1])
+        extreme_offsets = np.array([5000.0, -5000.0])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            mcs, used_floor, prob = self.link.select_with_prob(pred, bands, ranks, extreme_offsets)
+        self.assertEqual(mcs[0], 28)
+        self.assertEqual(mcs[1], 0)
+        self.assertTrue(bool(used_floor[1]))
+        self.assertTrue(np.isfinite(prob).all())
+
+        slow = BandLink((13,))
+        slow.tbler = slow.tbler.copy()  # force non-fast path
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            mcs_slow, _, prob_slow = slow.select_with_prob(pred, bands, ranks, extreme_offsets)
+        np.testing.assert_array_equal(mcs_slow, mcs)
+        self.assertTrue(np.isfinite(prob_slow).all())

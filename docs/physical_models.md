@@ -107,7 +107,7 @@ $$
 
 其中基站 256 端口按“极化优先”（`[2 pol, 8 col, 16 row]`）排布。基站 2D 正交 DFT 波束空间变换直接作用于 128 维导向矢量 $`\mathbf{a}_{c,u,r}`$ 的行列分离 1D FFT，在保持与阵元域数值等价的同时避免物化庞大的 `[link, tone, 256, 4]` 中间张量：
 
-- **`beamspace_dmrs`**：在 DM-RS 符号（symbol 2）对每个导频 RE 分别计算全路径复相位，忠实保留跨站几何时延引发的 PRB 内频选相位滚转。
+- **`beamspace_dmrs`**：在 DM-RS 符号（单符号 `symbol=2`、双符号融合 `symbol=(2, 3)`，亦支持单独 `symbol=3`）对每个导频 RE 分别计算全路径复相位，忠实保留跨站几何时延引发的 PRB 内频选相位滚转。
 - **`srs_projected_links`**：沿全跳频率音直接与接收端投影矩阵作线性缩并，高效完成全带宽物理 SRS 接收。
 - **`R19Channel`（`channel_model="four-group"`）**：保留全部服务链路与直射径的逐路径多普勒，仅将非服务漫散射路径多普勒按功率加权聚类为 4 组以加速大尺度扫参。
 
@@ -288,7 +288,7 @@ $$
 \mathbf{\Delta} = \widehat{\mathbf{H}}_C - \frac{1}{2}(\widehat{\mathbf{H}}_L + \widehat{\mathbf{H}}_R)
 $$
 
-利用同梳齿正交补空间测得的平均扰动总功率 $`\widehat{P}_{\perp, c}`$，对每端口计算曲率噪声能量 $`\widehat{E}_{\text{noise}, p} = 1.5 \cdot \frac{1}{12} \cdot \widehat{P}_{\perp, c(p)}`$ 与自适应收缩系数：
+利用同梳齿正交补空间测得的平均扰动总功率 $`\widehat{P}_{\perp, c}`$，按前置 DM-RS 符号数 $`N_{\text{sym}} \in \{1, 2\}`$（`dmrs_symbols`）对每端口计算曲率噪声能量 $`\widehat{E}_{\text{noise}, p} = \frac{1.5}{12\,N_{\text{sym}}} \cdot \widehat{P}_{\perp, c(p)}`$ 与自适应收缩系数：
 
 $$
 \eta_p = \min\left(1,\enspace \frac{\widehat{E}_{\text{noise}, p}}{\lVert \mathbf{\Delta}_{:, p} \rVert_2^2}\right), \qquad \widehat{\mathbf{H}}_{\text{DMRS}, :, p} = \widehat{\mathbf{H}}_{C, :, p} - \frac{2}{3} \eta_p \mathbf{\Delta}_{:, p}
@@ -345,13 +345,12 @@ $$
 
 ### 4.2 整时隙三时域分层与双精度 EESM 聚合
 
-> 通俗理解：一个数据包横跨多个频率块、空间流以及整时隙里的 13 个数据符号——手机车速快时，离 DMRS 导频越靠后的符号相位漂移越严重。如果直接对所有位置的信噪比取简单算术平均，就会忽略“一颗差频点或尾段漂移拖垮整包译码”的短板效应；因此本节先按距离导频远近分成 3 个时间层，再用下面的 EESM 指数加权公式把所有维度汇总成单个整包等效信噪比 $`\gamma_{\text{eff}}`$。
+> 通俗理解：一个数据包横跨多个频率块、空间流以及整时隙里的 13 个（单符号 DM-RS）或 12 个（双符号 DM-RS）数据符号——手机车速快时，离 DM-RS 导频越靠后的符号相位漂移越严重。如果直接对所有位置的信噪比取简单算术平均，就会忽略“一颗差频点或尾段漂移拖垮整包译码”的短板效应；因此本节先按距离导频远近分成 3 个时间层，再用下面的 EESM 指数加权公式把所有维度汇总成单个整包等效信噪比 $`\gamma_{\text{eff}}`$。
 
-为在单符号 DM-RS（symbol 2）基础上准确刻画 $`30\ \text{km/h}`$ 移动终端在单时隙 13 个数据符号间的多普勒相位漂移，仿真将全部 13 个数据符号划分为 3 个固定时域分层：
+为在单/双符号 DM-RS 基础上准确刻画 $`30\ \text{km/h}`$ 移动终端在单时隙全部数据符号间的多普勒相位漂移，仿真通过 `slot_data_layout(dmrs_symbols)` 将数据符号划分为 3 个固定时域分层：
 
-- **代表数据符号**：`SLOT_DATA_SYMBOLS = (3, 7, 11)`；
-- **对应符号区间**：`{0, 1, 3, 4, 5}`、`{6, 7, 8, 9}`、`{10, 11, 12, 13}`；
-- **精确符号权重**：`SLOT_DATA_WEIGHTS = (5/13, 4/13, 4/13)`。
+- **单符号 DM-RS（symbol 2，13 个数据符号）**：代表符号 `SLOT_DATA_SYMBOLS = (3, 7, 11)`，对应符号区间 `{0, 1, 3, 4, 5}`、`{6, 7, 8, 9}`、`{10, 11, 12, 13}`，精确权重 `SLOT_DATA_WEIGHTS = (5/13, 4/13, 4/13)`；
+- **双符号 DM-RS（symbols 2, 3，12 个数据符号）**：代表符号 `DOUBLE_SLOT_DATA_SYMBOLS = (4, 7, 11)`，对应符号区间 `{0, 1, 4, 5}`、`{6, 7, 8, 9}`、`{10, 11, 12, 13}`，精确权重 `DOUBLE_SLOT_DATA_WEIGHTS = (4/12, 4/12, 4/12)`（即等权 $`1/3`$）。
 
 对跨越 2 个半带频率采样（半带权重 $`w_f / (w_1 + w_2)`$）、$`r`$ 个空间流（均权 $`1/r`$）与 3 个时域分层的传输块，执行双精度有效指数信干噪比映射（EESM）：
 
@@ -429,7 +428,7 @@ $$
 
 单用户可使用一至四层。单符号调度评估双用户配对；双符号调度还评估三层加一层，以及三至四个用户合计不超过四层的组合。接收预测分三步进行。
 1. 按与物理接收机完全一致的 `select_directions` 规则选出 8 方向并查冻结因果协方差；
-2. 经双精度 Cholesky 白化求解联合 MMSE 预测 SINR；在 `dmrs_csi="rce"` 模式下额外计入单 PRB 最小二乘估计失配保守方差 $`\frac{L}{12}\mathbf{w}_l^{\mathsf{H}}\widehat{\mathbf{R}}_{uu}\mathbf{w}_l`$；
+2. 经双精度 Cholesky 白化求解联合 MMSE 预测 SINR；在 `dmrs_csi="rce"` 模式下额外计入单 PRB 最小二乘估计失配保守方差 $`\frac{L}{12\,N_{\text{sym}}}\mathbf{w}_l^{\mathsf{H}}\widehat{\mathbf{R}}_{uu}\mathbf{w}_l`$（其中 $`N_{\text{sym}} \in \{1, 2\}`$ 为前置 DM-RS 符号数 `dmrs_symbols`）；
 3. 结合最新与历史两套状态按 $`\rho_u(\Delta t)`$ 对每层 $`\log(1+\text{SINR})`$ 加权插值，提前感知高速移动带来的信道老化损失。
 
 ---

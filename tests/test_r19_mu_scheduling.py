@@ -112,6 +112,76 @@ class MuSchedulingTest(unittest.TestCase):
         self.assertEqual(state.counts["mu_shared_cell_band_slots"],6)
         self.assertEqual(state.counts["used_prb_slots"],6*65)
 
+    def test_allocate_mu_empty_band_falls_back_to_single_paired_ue_when_solo_infeasible(self):
+        # 1) Single-UE sector: solo fails, paired passes -> must schedule rank-2 on port 0.
+        solo_ok = np.zeros((1, 5), dtype=bool)
+        pair_ok = np.zeros((1, 5), dtype=bool)
+        pair_ok[0, 0] = True
+        solo = (solo_ok, np.full((1, 5), 4), np.full((1, 5), 10.))
+        paired = (pair_ok, np.full((1, 5), 2), np.full((1, 5), 4.))
+        bands, ranks, ports = allocate_mu(solo, paired, np.ones(1), np.ones(1, bool),
+                                          np.zeros((1, 5), bool), np.array([[0]]),
+                                          np.zeros(1, int), np.zeros(1, int))
+        np.testing.assert_array_equal(bands, [0])
+        np.testing.assert_array_equal(ranks, [2])
+        np.testing.assert_array_equal(ports, [0])
+
+        # 2) Multi-UE sector: solo fails for all UEs, only UE 1 passes paired -> schedule UE 1.
+        solo_ok2 = np.zeros((2, 5), dtype=bool)
+        pair_ok2 = np.zeros((2, 5), dtype=bool)
+        pair_ok2[1, 0] = True
+        solo2 = (solo_ok2, np.full((2, 5), 4), np.full((2, 5), 10.))
+        paired2 = (pair_ok2, np.full((2, 5), 2), np.full((2, 5), 4.))
+        bands2, ranks2, ports2 = allocate_mu(solo2, paired2, np.ones(2), np.ones(2, bool),
+                                             np.zeros((2, 5), bool), np.array([[0, 1]]),
+                                             np.zeros(2, int), np.zeros(2, int))
+        np.testing.assert_array_equal(bands2, [-1, 0])
+        np.testing.assert_array_equal(ranks2, [0, 2])
+        np.testing.assert_array_equal(ports2, [0, 0])
+
+    def test_traffic_case_mu_empty_band_fallback_matches_admissible_slots(self):
+        torch.set_num_threads(2)
+        link = BandLink()
+        cfg = replace(NETWORK, num_rings=0, users_per_sector=1)
+        state = TrafficCase("full_buffer", 42, np.arange(3), 0, 10, cfg,
+                            pf_admission=True, rank1_rescue=False, mu_irc=True, matched_mu=False)
+        state.offset[:] = -5.0
+        pred = np.full((3, 5, 4, 2, 4), 1e-6, dtype=np.float32)
+        pred[:, 0, 1, :, :2] = 5.0
+        available = np.zeros((3, 5), dtype=bool)
+        available[:, 0] = True
+
+        class Radio:
+            rates = np.ones((3, 5))
+            rank = np.full((3, 5), 4, dtype=int)
+            power_dbm = np.full((3, 5), 10.)
+            last_report = np.zeros((3, 5), dtype=int)
+            rank_policy = "capacity"
+
+            def __init__(self):
+                self.pred = pred
+                self.available = available
+                self.sent = []
+
+            def estimate(self, bands, rank_override):
+                out = np.zeros((3, 2, 4), dtype=np.float32)
+                for u, (b, r) in enumerate(zip(bands, rank_override)):
+                    if b >= 0:
+                        out[u] = self.pred[u, b, r - 1]
+                return out, rank_override
+
+            def physical(self, slot, bands, ranks, airtime_mask, **kwargs):
+                self.sent.append((bands.copy(), ranks.copy(), airtime_mask.copy()))
+                return np.full((3, 2, 4, 3), 5.0, dtype=np.float32)
+
+        rx = Radio()
+        state.transmit(4, 0, rx, link)
+        res = state.result()
+        self.assertEqual(res["ue_admissible_slots"], [1, 1, 1])
+        self.assertEqual(res["measurement_counts"]["first_attempts"], 3)
+        np.testing.assert_array_equal(rx.sent[0][0], [0, 0, 0])
+        np.testing.assert_array_equal(rx.sent[0][1], [2, 2, 2])
+
 
 if __name__ == "__main__":
     unittest.main()

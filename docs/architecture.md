@@ -242,7 +242,8 @@ flowchart TD
 
     subgraph L1["1. 物理信道与标准导频/码本层"]
         CH["r19_channel.py / r19_exact.py (6.7 GHz UMa 256Rx4T 精确信道)"]
-        DMRS["r19_dmrs.py / r19_enhanced_mu_policy.py (TS 38.211/212 DMRS)"]
+        DMRS["r19_dmrs.py (TS 38.211/212 Type-1 单/双符号 DMRS)"]
+        EMUP["r19_enhanced_mu_policy.py (独立 Rel-18/19 Type-2 端口策略工具，非运行期依赖)"]
         SRSP["r19_srs_pilots.py / r19_ul_codebook.py (SRS 导频与 4 端口 TPMI 码本)"]
     end
 

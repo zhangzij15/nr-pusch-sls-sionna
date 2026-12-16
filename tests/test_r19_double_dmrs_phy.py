@@ -308,3 +308,82 @@ def test_srs_cache_hit_publishes_cpu_h_directly_with_bit_exact_parity():
         assert torch.equal(rx_hit.mu_prediction.response, rx_miss.mu_prediction.response)
     finally:
         torch.set_num_threads(prior)
+
+
+def test_exact_channel_negative_indices_and_slot_observations_validation():
+    ch = R19ExactChannel(42, device="cpu", users_per_sector=1)
+    s1 = int(ch.serving[1])
+    # Uncached sparse home path must normalize band=-1 to band=9 for UE 1 (never UE 0).
+    got_home = ch.links(s1, 1, -1, 0)
+    # Uncached sparse non-home path must normalize negative indices too.
+    other_cell = (s1 + 1) % 21
+    got_other = ch.links(other_cell, 1, -1, 0)
+    got_all_neg = ch.links(-1, -1, -1, 0)
+
+    cfr0 = ch.cfr(0)
+    torch.testing.assert_close(got_home, cfr0[s1, 1, -1], rtol=1e-5, atol=1e-7)
+    torch.testing.assert_close(got_other, cfr0[other_cell, 1, -1], rtol=1e-5, atol=1e-7)
+    torch.testing.assert_close(got_all_neg, cfr0[-1, -1, -1], rtol=1e-5, atol=1e-7)
+
+    # Out-of-bounds indices raise IndexError cleanly on a fresh uncached slot.
+    for s, u, b in ((21, 0, 0), (-22, 0, 0), (0, ch.users, 0), (0, -ch.users - 1, 0), (0, 0, 10), (0, 0, -11)):
+        with pytest.raises(IndexError):
+            ch.links(s, u, b, 1)
+
+    # beamspace_slot_observations validates dmrs_symbols and ue_pilots.shape.
+    dirs = torch.arange(8).unsqueeze(0)
+    good_pilots = torch.zeros((1, 2, 1, 4, 12), dtype=torch.complex64)
+    for bad_dmrs in (0, 3, -1, True, False, 1.0):
+        with pytest.raises(ValueError):
+            ch.beamspace_slot_observations([0], [0], [0], dirs, 0, (3,), good_pilots, [0], dmrs_symbols=bad_dmrs)
+    for bad_shape in ((1, 2, 1, 4, 24), (1, 2, 2, 4, 12), (1, 1, 1, 4, 12), (0, 2, 1, 4, 12)):
+        with pytest.raises(ValueError):
+            ch.beamspace_slot_observations([0], [0], [0], dirs, 0, (3,),
+                                           torch.zeros(bad_shape, dtype=torch.complex64), [0], dmrs_symbols=1)
+
+
+def test_r19_channel_keep_diffuse_bank_false_and_links_indices():
+    from sls.r19_channel import R19Channel
+
+    ch_nobank = R19Channel(42, device="cpu", users_per_sector=1, keep_diffuse_bank=False)
+    with pytest.raises(RuntimeError, match="keep_diffuse_bank"):
+        ch_nobank.home(0)
+    with pytest.raises(RuntimeError, match="keep_diffuse_bank"):
+        ch_nobank.links(0, 0, 0, 0)
+    with pytest.raises(RuntimeError, match="keep_diffuse_bank"):
+        ch_nobank.cfr(0)
+
+    ch = R19Channel(42, device="cpu", users_per_sector=1)
+    got_list = ch.links([0, 1], [0, 1], [0, 1], 0)
+    ref = ch.cfr(0)[[0, 1], [0, 1], [0, 1]]
+    torch.testing.assert_close(got_list, ref)
+
+    if torch.cuda.is_available():
+        ch_gpu = R19Channel(42, device="cuda:0", users_per_sector=1)
+        got_np = ch_gpu.links(np.array([0, 1]), np.array([0, 1]), np.array([0, 1]), 0)
+        assert got_np.device.type == "cuda"
+        assert got_np.shape == (2, 256, 4)
+
+
+def test_dmrs_helpers_guard_empty_prbs_bool_and_float_truncation():
+    from sls.r19_dmrs import representative_prbs
+
+    empty1 = type1_pilot_grids([], 2, 0, dmrs_symbols=1)
+    assert empty1.shape == (0, 2, 4, 12) and empty1.dtype == np.complex64
+    empty2 = type1_pilot_grids([], 2, 0, dmrs_symbols=2)
+    assert empty2.shape == (0, 2, 8, 24) and empty2.dtype == np.complex64
+
+    with pytest.raises(ValueError):
+        type1_pilot_grids([0], 2, True)
+    with pytest.raises(ValueError):
+        type1_pilot_grids([0], True, 0)
+    with pytest.raises(ValueError):
+        type1_pilot_grids([1.5], 2, 0)
+    with pytest.raises(ValueError):
+        type1_pilot_grids([-1], 2, 0)
+    with pytest.raises(ValueError):
+        type1_pilot_grids([0], 2, 0, dmrs_symbols=True)
+    with pytest.raises(ValueError):
+        representative_prbs([13.7, 13.7])
+    with pytest.raises(ValueError):
+        representative_prbs([True, True])

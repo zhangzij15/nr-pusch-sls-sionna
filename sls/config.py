@@ -66,6 +66,12 @@ class SimConfig:
             raise ValueError("expected FR1 SCS and 1..156 data RE per PRB")
         if not 0 <= self.alpha <= 1 or not 0 < self.bler_target < 1:
             raise ValueError("alpha must be in [0, 1] and BLER target in (0, 1)")
+        if not 0.0 <= self.noise_figure_db <= 50.0:
+            raise ValueError("noise_figure_db must be in [0, 50] dB")
+        if not -40.0 <= self.max_power_dbm <= 60.0:
+            raise ValueError("max_power_dbm must be in [-40, 60] dBm")
+        if not -200.0 <= self.p0_dbm <= 40.0:
+            raise ValueError("p0_dbm must be in [-200, 40] dBm")
         if not 0 <= self.seed < 2**64 or self.speed_kmh < 0 or self.carrier_hz <= 0:
             raise ValueError("seed must be uint64, speed nonnegative and carrier frequency positive")
         if self.traffic not in ("ftp3", "full_buffer") or self.scheduler not in ("rr", "pf"):
@@ -78,8 +84,8 @@ class SimConfig:
             raise ValueError("min_mcs must be 0 (full table) or 3 (legacy)")
         if self.ftp_lambda_per_ue < 0 or self.ftp_file_bytes < 1:
             raise ValueError("FTP arrival rate must be finite and nonnegative, and file size positive")
-        if not 0 < self.pf_beta < 1 or self.olla_step_db <= 0:
-            raise ValueError("PF beta must be in (0,1) and OLLA step finite and positive")
+        if not 0 < self.pf_beta < 1 or not 0.0 < self.olla_step_db <= 20.0:
+            raise ValueError("PF beta must be in (0,1) and OLLA step finite in (0, 20] dB")
         if min(self.harq_processes, self.harq_max_attempts, self.harq_rtt_ul_slots) < 1:
             raise ValueError("HARQ processes, maximum attempts and RTT must be positive")
 

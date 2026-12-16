@@ -49,7 +49,18 @@ def covariance_from_snapshots(samples, *, strata=1, return_sample=False):
     finite-sample complex Ledoit-Wolf moment estimate; no true covariance
     or true channel is required. Unit thermal noise sets the loading floor.
     """
+    if samples.ndim < 2:
+        raise ValueError("samples must have at least two dimensions [..., d, n]")
+    if isinstance(strata, (bool, np.bool_)) or not isinstance(strata, (int, np.integer)) or int(strata) < 1:
+        raise ValueError("strata must be a positive integer")
+    strata = int(strata)
     d, n = samples.shape[-2:]
+    if d < 1:
+        raise ValueError("snapshot dimension d must be at least 1")
+    if n < 2 or n % strata != 0 or (n // strata) < 2:
+        raise ValueError(
+            f"need at least two snapshots per stratum and n divisible by strata (got n={n}, strata={strata})"
+        )
     work_dtype = torch.complex128 if samples.is_complex() else torch.float64
     s = samples.to(work_dtype)
     eye = torch.eye(d, device=samples.device, dtype=work_dtype)
@@ -331,7 +342,8 @@ def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
                 else:
                     w2, gain2 = joint_weights(local2, cov[groups]), None
                 alternate = data_sinr(w2, local2, external2, gain2, q[groups], covariance_estimate=cov[groups])
-                sinr[groups] = torch.where(ports2, alternate, sinr[groups])
+                ports2_mask = torch.as_tensor(ports2, dtype=torch.bool, device=device) & active[groups]
+                sinr[groups] = torch.where(ports2_mask, alternate, sinr[groups])
             result = torch.stack((sinr, *batched[1:].unbind(0)), dim=-1)
         else:
             result = batched.movedim(0, -1)
@@ -350,7 +362,8 @@ def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
             else:
                 w2, gain2 = joint_weights(local2, cov[groups]), None
             alternate = data_sinr(w2, local2, external2, gain2, q[groups], covariance_estimate=cov[groups])
-            sinr[groups] = torch.where(ports2, alternate, sinr[groups])
+            ports2_mask = torch.as_tensor(ports2, dtype=torch.bool, device=device) & active[groups]
+            sinr[groups] = torch.where(ports2_mask, alternate, sinr[groups])
         result = sinr
     if covariance_observer is not None:
         covariance_observer(raw_cov)
@@ -379,7 +392,8 @@ def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
                 alternate_gain = alternate_estimate if dmrs_csi == "ice" else None
                 control = data_sinr(joint_weights(alternate_estimate, cov[groups]), local2, external2,
                                     alternate_gain, q[groups], covariance_estimate=cov[groups])
-                alt_sinr0[groups] = torch.where(ports2, control, alt_sinr0[groups])
+                ports2_mask = torch.as_tensor(ports2, dtype=torch.bool, device=device) & active[groups]
+                alt_sinr0[groups] = torch.where(ports2_mask, control, alt_sinr0[groups])
             alt_sinr = torch.stack((alt_sinr0, *alt_batched[1:].unbind(0)), dim=-1)
         else:
             alt_sinr = alt_batched.movedim(0, -1)
@@ -392,7 +406,8 @@ def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
             alternate_gain = alternate_estimate if dmrs_csi == "ice" else None
             control = data_sinr(joint_weights(alternate_estimate, cov[groups]), local2, external2,
                                 alternate_gain, q[groups], covariance_estimate=cov[groups])
-            alt_sinr[groups] = torch.where(ports2, control, alt_sinr[groups])
+            ports2_mask = torch.as_tensor(ports2, dtype=torch.bool, device=device) & active[groups]
+            alt_sinr[groups] = torch.where(ports2_mask, control, alt_sinr[groups])
     ice, rce = (result, alt_sinr) if dmrs_csi == "ice" else (alt_sinr, result)
     return result, dict(covariance_nmse=nmse(cov, ref), shrinkage=shrinkage,
                       ls_nmse=nmse(estimated, local),

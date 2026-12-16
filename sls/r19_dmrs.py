@@ -65,7 +65,7 @@ def double_grant_ports(ranks, tags):
 
 def slot_data_layout(dmrs_symbols):
     """Representative data symbols and their shares of the data REs."""
-    if isinstance(dmrs_symbols, bool) or not isinstance(dmrs_symbols, (int, np.integer)):
+    if isinstance(dmrs_symbols, (bool, np.bool_)) or not isinstance(dmrs_symbols, (int, np.integer)):
         raise ValueError("DMRS length must be one or two symbols")
     if dmrs_symbols == 1:
         return SLOT_DATA_SYMBOLS, SLOT_DATA_WEIGHTS
@@ -76,18 +76,38 @@ def slot_data_layout(dmrs_symbols):
 
 def representative_prbs(band_prbs):
     """Central common PRB of each frequency sample (lower of two central PRBs)."""
-    widths = np.asarray(band_prbs, dtype=int)
-    if widths.ndim != 1 or not widths.size or (widths < 2).any():
+    if _has_bool_item(band_prbs):
         raise ValueError("Each scheduling band must contain at least two PRBs")
+    widths = np.asarray(band_prbs)
+    if widths.ndim != 1 or not widths.size or widths.dtype.kind not in "iu" or (widths < 2).any():
+        raise ValueError("Each scheduling band must contain at least two PRBs")
+    widths = widths.astype(int, copy=False)
     halves = np.stack((widths // 2, widths - widths // 2), axis=1).ravel()
     return np.cumsum(halves) - halves + (halves - 1) // 2
 
 
 def type1_pilot_grids(prbs, cells, slot_in_frame, dmrs_symbols=1):
     """Sionna Type-1 pilot ports with observations packed by symbol then RE."""
-    if not 0 <= slot_in_frame < 20 or not 1 <= cells <= 1008:
+    if (isinstance(slot_in_frame, (bool, np.bool_)) or not isinstance(slot_in_frame, (int, np.integer))
+            or isinstance(cells, (bool, np.bool_)) or not isinstance(cells, (int, np.integer))
+            or not 0 <= int(slot_in_frame) < 20 or not 1 <= int(cells) <= 1008):
         raise ValueError("Expected a 30-kHz slot within one frame and PCIs starting at zero")
-    prbs = np.asarray(prbs, dtype=int)
+    slot_in_frame = int(slot_in_frame)
+    cells = int(cells)
+    slot_data_layout(dmrs_symbols)
+    dmrs_symbols = int(dmrs_symbols)
+    if _has_bool_item(prbs):
+        raise ValueError("PRB indices must be non-negative integers")
+    if isinstance(prbs, np.ndarray) and prbs.dtype.kind not in "iu":
+        raise ValueError("PRB indices must be non-negative integers")
+    prbs_arr = np.asarray(prbs)
+    if prbs_arr.ndim != 1:
+        raise ValueError("PRB indices must be a 1-D sequence of non-negative integers")
+    if prbs_arr.size == 0:
+        return np.zeros((0, cells, 4 * dmrs_symbols, dmrs_symbols * 12), dtype=np.complex64)
+    if prbs_arr.dtype.kind not in "iu" or (prbs_arr < 0).any():
+        raise ValueError("PRB indices must be non-negative integers")
+    prbs = prbs_arr.astype(int, copy=False)
     gold_indices = DMRS_PILOT_RE * prbs[:, None] + np.arange(DMRS_PILOT_RE)
     # Use native DM-RS configuration while materializing only the requested PRBs.
     config = PUSCHConfig()

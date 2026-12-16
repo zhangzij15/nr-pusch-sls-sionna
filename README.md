@@ -3,12 +3,13 @@
 <img src="docs/assets/hero_banner.svg" alt="nr-pusch-sls-sionna" width="100%" />
 
 <p>
-  <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+" />
-  <img src="https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.2+" />
-  <img src="https://img.shields.io/badge/Sionna-2.2-0D9488?style=flat-square&logo=nvidia&logoColor=white" alt="Sionna 2.2" />
+  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/PyTorch-2.9%2B-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.9+" />
+  <img src="https://img.shields.io/badge/Sionna-2.2%2B-0D9488?style=flat-square&logo=nvidia&logoColor=white" alt="Sionna 2.2+" />
   <img src="https://img.shields.io/badge/3GPP%20Rel--19-6.7%20GHz%20UMa-1D4ED8?style=flat-square" alt="3GPP Rel-19 6.7 GHz UMa" />
   <img src="https://img.shields.io/badge/Array-256R%20%C3%97%204T%20MU--IRC-0284C7?style=flat-square" alt="256R x 4T MU-IRC" />
-  <img src="https://img.shields.io/badge/Tests-260%20Passing-059669?style=flat-square" alt="260 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-297%20Passing-059669?style=flat-square" alt="297 Tests Passing" />
+  <img src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square" alt="MIT License" />
   <img src="https://img.shields.io/badge/Compute-CUDA%20%26%20CPU-475569?style=flat-square" alt="CUDA and CPU" />
 </p>
 
@@ -86,7 +87,7 @@
 
 ### 1. 安装环境
 
-要求 **Python >= 3.10**、**PyTorch >= 2.2**、**Sionna >= 2.0**（已在 Sionna 2.2 + PyTorch CUDA/CPU 环境下完整验证）。先按本地硬件安装对应版本 PyTorch，再执行可编辑安装：
+要求 **Python >= 3.11**、**PyTorch >= 2.9.1**、**Sionna >= 2.2**（与 Sionna 2.2 依赖一致，已在 PyTorch CUDA/CPU 环境下完整验证）。先按本地硬件安装对应版本 PyTorch，再执行可编辑安装：
 
 ```bash
 pip install -e ".[dev]"
@@ -120,16 +121,17 @@ python run_pusch_sls.py --preset high_fidelity --seeds 10 --csi-sweep --workers 
 ```python
 from sls import preset_config, run_simulation, run_csi_sweep
 
-# 单工况纯内存运行（不落盘，适合脚本调参或快速实验）
-cfg = preset_config("smoke", srs_csi="rce", dmrs_csi="rce", device="auto")
-res = run_simulation(cfg, output_dir=None, verbose=False)
-print(
-    f"UE P50 = {res['summary']['quantiles_mbps']['p50']:.3f} Mbps, "
-    f"System = {res['summary']['system_mbps']:.2f} Mbps"
-)
 
-# 4 工况成对 CSI 扫描（自动断点续跑与出图；Windows 下使用 workers > 1 请放入 __main__ 保护块）
 if __name__ == "__main__":
+    # 单工况纯内存运行（不落盘，适合脚本调参或快速实验）
+    cfg = preset_config("smoke", srs_csi="rce", dmrs_csi="rce", device="auto")
+    res = run_simulation(cfg, output_dir=None, verbose=False)
+    print(
+        f"UE P50 = {res['summary']['quantiles_mbps']['p50']:.3f} Mbps, "
+        f"System = {res['summary']['system_mbps']:.2f} Mbps"
+    )
+
+    # 4 工况成对 CSI 扫描（自动断点续跑与出图；workers > 1 采用 spawn 多进程，所有顶层调用请放入 __main__ 保护块）
     sweep_cfg = preset_config("quick", device="auto")
     sweep = run_csi_sweep(
         sweep_cfg,
@@ -284,6 +286,7 @@ if __name__ == "__main__":
 
 ```text
 nr-pusch-sls-sionna/
+├── LICENSE                      # MIT 开源许可证
 ├── README.md                    # 项目简介、快速上手、仿真基准图表与文档导航
 ├── pyproject.toml               # 依赖声明、pytest 配置与 pusch-sls 入口
 ├── run_pusch_sls.py             # 独立命令行入口脚本
@@ -329,15 +332,18 @@ nr-pusch-sls-sionna/
 │   ├── api_and_cli.md           # 常用命令速查、核心开关白话解释、CLI 参数、API 与输出规范
 │   ├── physical_models.md       # 带通俗导读的完整物理层、码本、色散 R_uu 与调度数学说明书
 │   └── assets/                  # hero_banner.svg · simulation_scenario.png · architecture_overview.svg · ue_thp_cdf.png · benchmark_dashboard.png · hifi_vs_baseline.png
-└── tests/                       # 37 个测试模块（260 passed, 432 subtests passed）
+└── tests/                       # 37 个测试模块（297 passed, 592 subtests passed）
 ```
 
 </details>
 
 ### 运行测试
 
-运行本仓库完整测试套件（共 **260 项用例、432 个子测试**，覆盖物理模型不变量、3GPP 4T 码本、双符号 DM-RS、线性色散 `R_uu`、因果调度逻辑、并发一致性及 CLI/API）：
+运行本仓库完整测试套件（含 295 项核心测试与 2 项跨仓等价性测试，共 **297 项用例、592 个子测试**，覆盖物理模型不变量、3GPP 4T 码本、双符号 DM-RS、线性色散 `R_uu`、因果调度逻辑、并发一致性及 CLI/API）：
 
 ```bash
 pytest
 ```
+
+> [!NOTE]
+> 在不含同级参考仓库的独立克隆环境中会自动运行 **295 项核心测试**（2 项跨仓等价性测试自动跳过）；在纯 CPU 机器上，16 项 CUDA 专项测试会自动跳过。

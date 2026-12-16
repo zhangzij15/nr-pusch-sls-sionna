@@ -16,8 +16,19 @@ def estimate_sounding(observations, ls_variance):
     statistic has unit thermal variance. Magnitudes and disturbance powers
     are pooled over polarization. CFRs retain complex phase at each frequency.
     """
-    n = len(observations)
-    angular = torch.fft.fft2(observations.reshape(n, 2, 8, 16, -1), dim=(2, 3), norm="ortho")
+    if observations.ndim != 3 or observations.shape[1] != 256 or observations.shape[2] < 8:
+        raise ValueError(f"expected observations [n, 256, >=8], got {tuple(observations.shape)}")
+    n, _, n_stat = observations.shape
+    if n == 0:
+        ls_var = ls_variance[:, None, :] if ls_variance.ndim == 2 else ls_variance
+        torch.broadcast_shapes((0, 128, 2), tuple(ls_var.shape))
+        var_dtype = torch.result_type(observations.real, ls_var)
+        out_dtype = torch.result_type(observations, ls_var)
+        return (
+            torch.empty((0, 2, 256, 4), dtype=out_dtype, device=observations.device),
+            torch.empty((0, 2, 128), dtype=var_dtype, device=observations.device),
+        )
+    angular = torch.fft.fft2(observations.reshape(n, 2, 8, 16, n_stat), dim=(2, 3), norm="ortho")
     angular = angular.flatten(2, 3)
     raw = angular[..., :8].unflatten(-1, (2, 4))
     residual = angular[..., 8:]

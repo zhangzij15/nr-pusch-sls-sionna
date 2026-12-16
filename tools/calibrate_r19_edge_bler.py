@@ -2,6 +2,9 @@
 import argparse
 import hashlib
 import json
+import os
+import re
+import tempfile
 from importlib.metadata import version
 from pathlib import Path
 
@@ -125,36 +128,125 @@ def measure(re_per_prb, rank, mcs, device, blocks):
                 logit_slope_per_db=slope, holdout=[threshold, holdout_errors, holdout_n])
 
 
+def _reject_nonfinite(token: str):
+    raise ValueError(f"Non-finite JSON constant in calibration file: {token}")
+
+
+def _resolve_device(device: str) -> str:
+    if not isinstance(device, str) or not device.strip():
+        raise ValueError("device must be a non-empty string")
+    value = device.strip()
+    if value == "auto":
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    if value == "cpu":
+        return "cpu"
+    if value == "cuda":
+        value = "cuda:0"
+    elif not re.fullmatch(r"cuda:(?:0|[1-9][0-9]*)", value, re.ASCII):
+        raise ValueError(f"Unsupported device {device!r}; expected 'auto', 'cpu', 'cuda', or 'cuda:<index>'")
+    idx = int(value.split(":", 1)[1])
+    if idx > 127:
+        raise ValueError(f"CUDA device index {idx} out of valid range")
+    if torch.cuda.is_available():
+        count = torch.cuda.device_count()
+        if idx >= count:
+            raise ValueError(f"CUDA device index {idx} out of range (available: {count})")
+    return value
+
+
+def _validate_output_path(raw_output: str | Path) -> Path:
+    if isinstance(raw_output, Path):
+        raw_str = str(raw_output)
+    elif isinstance(raw_output, str):
+        raw_str = raw_output
+    else:
+        raise ValueError("--output must be a file path")
+    if not raw_str or not raw_str.strip():
+        raise ValueError("--output must be a non-empty file path")
+    if raw_str.endswith(("/", "\\")):
+        raise ValueError(f"--output must be a file path, not a directory: {raw_str}")
+    path = Path(raw_str)
+    if path.exists() and path.is_dir():
+        raise ValueError(f"--output path is a directory, not a file: {path}")
+    return path
+
+
+def _source_sha256(path: Path | None = None) -> str:
+    target = Path(__file__) if path is None else Path(path)
+    return hashlib.sha256(target.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
+def _write_json_atomic(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, indent=2, allow_nan=False) + "\n"
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _load_existing_calibration(path: Path) -> dict:
+    try:
+        raw_text = path.read_text(encoding="utf8")
+    except OSError as exc:
+        raise ValueError(f"Unable to read existing calibration file {path}: {exc}") from exc
+    try:
+        data = json.loads(raw_text, parse_constant=_reject_nonfinite)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed JSON in existing calibration file {path}: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("settings"), dict) or not isinstance(data.get("curves"), list):
+        raise ValueError(
+            f"Malformed calibration file {path}: expected a JSON object with 'settings' dict and 'curves' list"
+        )
+    for row in data["curves"]:
+        if not isinstance(row, dict) or not all(k in row for k in ("re_per_prb", "rank", "mcs")):
+            raise ValueError(f"Malformed curve entry in existing calibration file {path}")
+    return data
+
+
 @torch.inference_mode()
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=str, required=True)
     parser.add_argument("--blocks", type=int, default=192)
     parser.add_argument("--device", default="cuda:0")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.blocks < 24:
         parser.error("--blocks must be at least 24")
+    device = _resolve_device(args.device)
+    output_path = _validate_output_path(args.output)
     torch.set_num_threads(2)
-    settings = dict(prbs=13, blocks_per_point=args.blocks, device=args.device, iterations=20,
+    settings = dict(prbs=13, blocks_per_point=args.blocks, device=device, iterations=20,
                     sionna=version("sionna"), torch=str(torch.__version__),
-                    source_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                    source_sha256=_source_sha256(),
                     procedure="PUSCH RV0 TB CRC, APP QAM, boxplus-phi BP; 5-point probit boundary fit; disjoint pilot, fit and holdout seeds.")
-    data = json.loads(args.output.read_text(encoding="utf8")) if args.output.exists() else dict(settings=settings, curves=[])
+    data = _load_existing_calibration(output_path) if output_path.exists() else dict(settings=settings, curves=[])
     if data["settings"] != settings:
         raise ValueError("Existing calibration has different settings")
     done = {(r["re_per_prb"], r["rank"], r["mcs"]) for r in data["curves"]}
     for rank, mcs in EDGE_CASES:
-        for re in (144, 156):
-            if (re, rank, mcs) in done:
+        for re_prb in (144, 156):
+            if (re_prb, rank, mcs) in done:
                 continue
-            row = measure(re, rank, mcs, args.device, args.blocks)
+            row = measure(re_prb, rank, mcs, device, args.blocks)
             if row is not None:
                 data["curves"].append(row)
-                args.output.parent.mkdir(parents=True, exist_ok=True)
-                temp = args.output.with_suffix(".tmp")
-                temp.write_text(json.dumps(data, indent=2, allow_nan=False)+"\n", encoding="utf8")
-                temp.replace(args.output)
-                print(re, rank, mcs, row["holdout"], flush=True)
+                _write_json_atomic(output_path, data)
+                print(re_prb, rank, mcs, row["holdout"], flush=True)
 
 
 if __name__ == "__main__":

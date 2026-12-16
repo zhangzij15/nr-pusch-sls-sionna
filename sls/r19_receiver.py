@@ -1,13 +1,80 @@
 """Wideband-hopping SRS, RI selection, and joint multi-cell uplink MMSE-IRC."""
 from contextlib import contextmanager
+import hashlib
+import itertools
+import math
+import numbers
 import threading
+import weakref
 
 import numpy as np
 import torch
 
 
 _SRS_CACHE_TLS = threading.local()
-_SRS_CACHE_LOCK = threading.Lock()
+_SRS_CACHE_LOCK = threading.RLock()
+_CHANNEL_TOKEN_SEQ = itertools.count(1)
+_CHANNEL_TOKENS = {}
+
+
+def _channel_cache_key(channel, users, cells, serving, pathloss):
+    """Build a GC-safe, zero-GPU-sync cache key for a channel instance."""
+    cid = id(channel)
+    with _SRS_CACHE_LOCK:
+        rec = _CHANNEL_TOKENS.get(cid)
+        if rec is not None and rec[0]() is channel:
+            token = rec[1]
+        else:
+            token = next(_CHANNEL_TOKEN_SEQ)
+            try:
+                def _cleanup(_ref, _cid=cid, _tok=token):
+                    with _SRS_CACHE_LOCK:
+                        cur = _CHANNEL_TOKENS.get(_cid)
+                        if cur is not None and cur[1] == _tok:
+                            _CHANNEL_TOKENS.pop(_cid, None)
+                ref = weakref.ref(channel, _cleanup)
+                _CHANNEL_TOKENS[cid] = (ref, token)
+            except TypeError:
+                return None
+    meta = getattr(channel, "meta", None)
+    if isinstance(meta, dict):
+        subbands = meta.get("subband_prbs")
+        meta_key = (
+            meta.get("outdoor_only"),
+            meta.get("outdoor_mixed_speeds"),
+            meta.get("users_per_sector"),
+            meta.get("indoor"),
+            meta.get("outdoor"),
+            meta.get("high_loss"),
+            meta.get("carrier_ghz"),
+            tuple(subbands) if isinstance(subbands, (list, tuple)) else subbands,
+            meta.get("doppler_diffuse_groups"),
+        )
+    else:
+        meta_key = None
+    digest = hashlib.sha256(
+        np.ascontiguousarray(serving, dtype=np.int64).tobytes()
+        + np.ascontiguousarray(pathloss, dtype=np.float64).tobytes()
+    ).hexdigest()
+    return (
+        token,
+        type(channel).__module__,
+        type(channel).__qualname__,
+        getattr(channel, "seed", None),
+        int(users),
+        int(cells),
+        meta_key,
+        digest,
+    )
+
+
+def _finite_real(value, name):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a finite real number")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be a finite real number")
+    return val
 
 
 @contextmanager
@@ -54,6 +121,51 @@ def _as_int_index_array(x, name):
     raise ValueError(f"{name} must contain integers")
 
 
+def _mmse_sinr_from_gram(gram_r):
+    """Post-MMSE per-layer SINR from Hermitian PSD gram_r = H^H H, with SPD eigh fallback."""
+    r = gram_r.shape[-1]
+    eye = torch.eye(r, dtype=gram_r.dtype, device=gram_r.device)
+    block = gram_r + eye
+    inverse, info = torch.linalg.inv_ex(block)
+    diag_inv = inverse.diagonal(dim1=-2, dim2=-1).real
+    trace = gram_r.diagonal(dim1=-2, dim2=-1).real.sum(dim=-1)
+    bad = (info != 0) | (~torch.isfinite(diag_inv).all(dim=-1)) | (diag_inv <= 0).any(dim=-1) | (trace > 1e13)
+    if not bad.any():
+        response = (gram_r @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.)
+        return response / diag_inv
+    response = (gram_r @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.)
+    sinr = response / diag_inv.clamp_min(torch.finfo(diag_inv.dtype).tiny)
+    g_bad = gram_r[bad]
+    herm = 0.5 * (g_bad + g_bad.mH)
+    eigvals, eigvecs = torch.linalg.eigh(herm)
+    eigvals = eigvals.clamp_min(0.0)
+    inv_eig = 1.0 / (1.0 + eigvals)
+    gain_eig = torch.where(torch.isinf(eigvals), torch.ones_like(eigvals), eigvals * inv_eig)
+    weights = eigvecs.abs().square()
+    resp_bad = (weights * gain_eig.unsqueeze(-2)).sum(dim=-1)
+    mse_bad = (weights * inv_eig.unsqueeze(-2)).sum(dim=-1).clamp_min(torch.finfo(eigvals.dtype).tiny)
+    sinr[bad] = resp_bad / mse_bad
+    return sinr
+
+
+def _svd_stream_weights(streams, desired):
+    """Exact SVD fallback for H (I + H^H H)^{-1} and MSE on extreme-SNR/rank-deficient streams."""
+    precise = streams.to(torch.complex128)
+    u, s, vh = torch.linalg.svd(precise, full_matrices=True)
+    m = s.shape[-1]
+    k = precise.shape[-1]
+    big = s > 1.0
+    inv_s = torch.where(big, 1.0 / s.clamp_min(1.0), s)
+    s_over = torch.where(big, inv_s / (1.0 + inv_s * inv_s), s / (1.0 + s * s))
+    inv_eig_m = torch.where(big, (inv_s * inv_s) / (1.0 + inv_s * inv_s), 1.0 / (1.0 + s * s))
+    inv_eig = torch.ones((*precise.shape[:-2], k), dtype=torch.float64, device=precise.device)
+    inv_eig[..., :m] = inv_eig_m
+    vh_d = vh[..., -desired:]
+    weights = u[..., :m] @ (s_over.unsqueeze(-1) * vh_d[..., :m, :])
+    mse = (vh_d.abs().square() * inv_eig.unsqueeze(-1)).sum(dim=-2).clamp_min(torch.finfo(torch.float64).tiny)
+    return weights, mse
+
+
 def _stream_cholesky(streams):
     """Factor I + H^H H, preserving unit noise when a strong stream dominates."""
     gram = streams.mH @ streams
@@ -71,18 +183,63 @@ def _stream_cholesky(streams):
         retry = precise.mH @ precise
         retry.diagonal(dim1=-2, dim2=-1).add_(1.)
         chol = chol.to(precise.dtype)
-        chol[bad] = torch.linalg.cholesky(retry)
+        chol_retry, info_retry = torch.linalg.cholesky_ex(retry)
+        if (info_retry != 0).any():
+            failed = info_retry != 0
+            raw_gram = precise[failed].mH @ precise[failed]
+            raw_gram = 0.5 * (raw_gram + raw_gram.mH)
+            eigvals, eigvecs = torch.linalg.eigh(raw_gram)
+            root = (1.0 + eigvals.clamp_min(0.0)).sqrt()
+            _, r_mat = torch.linalg.qr(root.unsqueeze(-1) * eigvecs.mH)
+            diag = r_mat.diagonal(dim1=-2, dim2=-1)
+            sign = torch.where(diag.abs() > 0, diag / diag.abs().clamp_min(1e-300), torch.ones_like(diag))
+            chol_retry[failed] = (r_mat * sign.conj().unsqueeze(-1)).mH
+        chol[bad] = chol_retry
     return chol
 
 
 def _stream_weights(streams, desired):
     """Solve for the desired columns of H (I + HᴴH)⁻¹ and their MMSEs."""
-    chol = _stream_cholesky(streams)
+    gram = streams.mH @ streams
+    gram.diagonal(dim1=-2, dim2=-1).add_(1.)
+    chol, info = torch.linalg.cholesky_ex(gram)
+    bound = gram.diagonal(dim1=-2, dim2=-1).real.sum(-1)
+    if streams.dtype == torch.complex64:
+        bad = (info != 0) | (bound * torch.finfo(torch.float32).eps > .001)
+        extreme = torch.zeros_like(bad)
+    else:
+        bad = torch.zeros_like(info, dtype=torch.bool)
+        extreme = (info != 0) | (bound > 1e13)
+    if bad.any():
+        precise = streams[bad].to(torch.complex128)
+        retry = precise.mH @ precise
+        retry.diagonal(dim1=-2, dim2=-1).add_(1.)
+        chol = chol.to(precise.dtype)
+        chol_retry, info_retry = torch.linalg.cholesky_ex(retry)
+        retry_bound = retry.diagonal(dim1=-2, dim2=-1).real.sum(-1)
+        retry_ext = (info_retry != 0) | (retry_bound > 1e13)
+        if retry_ext.any():
+            extreme = torch.zeros_like(bad)
+            extreme[bad] = retry_ext
+            eye_k = torch.eye(retry.size(-1), dtype=retry.dtype, device=retry.device)
+            chol_retry[retry_ext] = eye_k
+        chol[bad] = chol_retry
+    elif extreme.any():
+        chol = chol.to(torch.complex128)
+        eye_k = torch.eye(gram.size(-1), dtype=chol.dtype, device=chol.device)
+        chol[extreme] = eye_k
     select = torch.zeros((streams.size(-1), desired), dtype=chol.dtype, device=streams.device)
     select[-desired:].diagonal().fill_(1)
     columns = torch.cholesky_solve(select.expand(*chol.shape[:-2], -1, -1), chol)
     mse = columns[..., -desired:, :].diagonal(dim1=-2, dim2=-1).real
-    return streams.to(chol.dtype) @ columns, mse
+    weights = streams.to(chol.dtype) @ columns
+    if extreme.any():
+        weights = weights.to(torch.complex128)
+        mse = mse.to(torch.float64)
+        w_ext, mse_ext = _svd_stream_weights(streams[extreme], desired)
+        weights[extreme] = w_ext
+        mse[extreme] = mse_ext
+    return weights, mse
 
 
 def _irc(streams, desired):
@@ -130,6 +287,12 @@ class Receiver:
                  dmrs_pilot_re=6, dmrs_model="nr_ls", mu_irc=False, srs_model=None, matched_mu=False,
                  dmrs_symbols=1, precoding="svd", codebook_subset="fullyAndPartialAndNonCoherent",
                  full_power_mode="full", ruu_mode="flat", srs_cache=None):
+        p0_dbm = _finite_real(p0_dbm, "p0_dbm")
+        alpha = _finite_real(alpha, "alpha")
+        max_dbm = _finite_real(max_dbm, "max_dbm")
+        noise_figure_db = _finite_real(noise_figure_db, "noise_figure_db")
+        if nmse_db is not None:
+            nmse_db = _finite_real(nmse_db, "nmse_db")
         self.channel = channel
         self.device = torch.device(device)
         self.band_prbs = np.asarray(band_prbs, dtype=np.int64)
@@ -139,7 +302,8 @@ class Receiver:
         self.subwidth = np.stack((self.band_prbs//2, self.band_prbs-self.band_prbs//2), axis=-1)
         self.serving = _tensor(channel.serving, 'cpu', torch.long).numpy()
         self.users = len(self.serving)
-        self.cells = getattr(channel, "meta", {}).get("sectors", int(self.serving.max()) + 1)
+        default_cells = int(self.serving.max()) + 1 if self.users else 0
+        self.cells = getattr(channel, "meta", {}).get("sectors", default_cells)
         self.period = srs_period_slots
         if srs_model is None:
             srs_model = "pilot_ls" if mu_irc and hasattr(channel, "srs_projected_links") else "fixed_nmse"
@@ -269,35 +433,41 @@ class Receiver:
             self.error_scale = 0.
             self._sounding_symbol_offset = SRS_SYMBOL_CENTER
             self.sounding = PilotSounding(self, p0_dbm, alpha, max_dbm, fixed_power)
-            self.sounding_groups = self.sounding.groups
-            self.sounding_phases = self.sounding.phases
-            self.next_sound += 5 * self.sounding_phases[0]
+            if len(self.sounding.groups):
+                self.sounding_groups = self.sounding.groups
+                self.sounding_phases = self.sounding.phases
+                self.next_sound += 5 * int(self.sounding_phases[0])
         active_cache = srs_cache if srs_cache is not None else getattr(_SRS_CACHE_TLS, "cache", None)
         self._srs_cache = active_cache if (active_cache is not None and self.rank_policy == "capacity") else None
         self._deferred_rng_state = None
         if self._srs_cache is not None:
-            self._srs_cache_prefix = (
-                id(channel),
-                str(self.device),
-                int(seed),
-                tuple(self.band_prbs.tolist()),
-                int(points_per_band),
-                int(self.period),
-                int(self.next_sound),
-                int(self.delay),
-                self.srs_model,
-                self.srs_csi,
-                float(self.error_scale),
-                float(p0_dbm),
-                float(alpha),
-                float(max_dbm),
-                float(noise_figure_db),
-                bool(fixed_power),
-                bool(self.mu_irc),
-                self.precoding,
-                self.codebook_subset,
-                self.full_power_mode,
-            )
+            chan_key = _channel_cache_key(channel, self.users, self.cells, self.serving, pathloss)
+            if chan_key is None:
+                self._srs_cache = None
+                self._srs_cache_prefix = None
+            else:
+                self._srs_cache_prefix = (
+                    chan_key,
+                    str(self.device),
+                    int(seed),
+                    tuple(self.band_prbs.tolist()),
+                    int(points_per_band),
+                    int(self.period),
+                    int(self.next_sound),
+                    int(self.delay),
+                    self.srs_model,
+                    self.srs_csi,
+                    float(self.error_scale),
+                    float(p0_dbm),
+                    float(alpha),
+                    float(max_dbm),
+                    float(noise_figure_db),
+                    bool(fixed_power),
+                    bool(self.mu_irc),
+                    self.precoding,
+                    self.codebook_subset,
+                    self.full_power_mode,
+                )
         else:
             self._srs_cache_prefix = None
 
@@ -502,6 +672,13 @@ class Receiver:
         if calendar_slot < self._last_slot:
             raise ValueError("SRS time must be nondecreasing")
         self._last_slot = calendar_slot
+        if self.users == 0:
+            while self.next_sound + self.delay <= calendar_slot:
+                self.hop_round += 1
+                self.next_sound += self.period
+            if self.mu_prediction is not None:
+                self.mu_prediction.advance(calendar_slot)
+            return
         while self.next_sound + self.delay <= calendar_slot:
             slot = self.next_sound
             ids = self.sounding_groups[self._sounding_group]
@@ -583,7 +760,7 @@ class Receiver:
                     gram_eff = gram
                     if self.rank_policy != "capacity":
                         cells = self.serving[ids]
-                        age = (slot - self._loss_slot[cells,b]).clip(0)
+                        age = (calendar_slot - self._loss_slot[cells,b]).clip(0)
                         observed = (self._loss_slot[cells,b] >= 0) & (self._loss_slot[cells,b] < calendar_slot)
                         correction = self._loss_db[cells,b] * (np.exp(-age/40.) * observed)[:,None]
                         gram_eff = gram / _tensor(10**(correction/10),self.device)[:,:,None,None]
@@ -625,20 +802,17 @@ class Receiver:
                         # release slot. The driver publishes feedback and plans the next
                         # grant before observing its PUSCH. Decay stale dB loss over 8 UL slots.
                         cells = self.serving[ids]
-                        age = (slot - self._loss_slot[cells,b]).clip(0)
+                        age = (calendar_slot - self._loss_slot[cells,b]).clip(0)
                         observed = (self._loss_slot[cells,b] >= 0) & (self._loss_slot[cells,b] < calendar_slot)
                         correction = self._loss_db[cells,b] * (np.exp(-age/40.) * observed)[:,None]
                         gain /= _tensor(10**(correction/10),self.device)[:,:,None,None]
                     scores = []
                     for r in range(1,5):
                         gram_r = gain[..., :r, :r] / r
-                        block = gram_r + torch.eye(r,dtype=gain.dtype,device=self.device)
                         # Predicted post-MMSE SINR on the measured serving link, allowing
                         # interlayer leakage at either sampled frequency. Cross-cell
                         # loading is unknown at SRS time and absent from this forecast.
-                        inverse = torch.linalg.inv(block)
-                        response = (gram_r @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.)
-                        sinr = response / inverse.diagonal(dim1=-2, dim2=-1).real
+                        sinr = _mmse_sinr_from_gram(gram_r)
                         scores.append(((torch.log1p(sinr) / np.log(2.)).sum(-1)*weights).sum(-1))
                         self.pred[ids,b,r-1,:,:r] = sinr.float().cpu().numpy()
                     if self.rank_policy == "capacity":
@@ -689,7 +863,7 @@ class Receiver:
             self.mu_prediction.advance(calendar_slot)
 
     def estimate(self, band_by_ue, rank_override=None):
-        bands = np.asarray(band_by_ue,dtype=np.int64)
+        bands = _as_int_index_array(band_by_ue, "band_by_ue")
         if bands.shape != (self.users,) or ((bands < -1) | (bands >= self.band_count)).any():
             raise ValueError("provide a valid band per UE; -1 for idle")
         active = np.where(bands>=0)[0]
@@ -699,7 +873,7 @@ class Receiver:
         rank = np.zeros(self.users,dtype=np.int64)
         rank[active] = self.rank[active,b]
         if rank_override is not None:
-            original = np.asarray(rank_override)
+            original = _as_int_index_array(rank_override, "rank_override")
             if original.shape != rank.shape or ((original < 0) | (original > 4)).any():
                 raise ValueError("HARQ rank override must contain 0..4 per UE")
             rank[active] = np.where(original[active]>0,original[active],rank[active])
@@ -758,8 +932,8 @@ class Receiver:
     @torch.inference_mode()
     def physical(self, slot, band_by_ue, ranks, airtime_mask=None, dmrs_port_start=None, *,
                  modulation_order=2, sample_symbols=None, whole_slot=False):
-        bands = np.asarray(band_by_ue,dtype=np.int64)
-        ranks = np.asarray(ranks,dtype=np.int64)
+        bands = _as_int_index_array(band_by_ue, "band_by_ue")
+        ranks = _as_int_index_array(ranks, "ranks")
         if bands.shape != (self.users,) or ranks.shape != bands.shape:
             raise ValueError("Provide one band and rank per UE")
         if ((bands < -1) | (bands >= self.band_count)).any() or ((ranks < 0) | (ranks > 4)).any():
@@ -772,7 +946,7 @@ class Receiver:
             from .r19_mu_radio import receive_mu
             if dmrs_port_start is None:
                 raise ValueError("joint MU reception requires the scheduled DMRS port allocation")
-            return receive_mu(self, slot, bands, ranks, np.asarray(dmrs_port_start, dtype=int), act,
+            return receive_mu(self, slot, bands, ranks, _as_int_index_array(dmrs_port_start, "dmrs_port_start"), act,
                               modulation_order=modulation_order, sample_symbols=sample_symbols, whole_slot=whole_slot)
         from .r19_dmrs import SLOT_DATA_SYMBOLS, SLOT_DATA_WEIGHTS
         from .r19_mu_radio import symbols_for_grants
