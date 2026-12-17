@@ -76,6 +76,7 @@ class FullBufferSource(FullBufferTraffic):
         return token
 
     def confirm(self, token: Reservation, end_slot: int) -> None:
+        _require_nonneg_int(end_slot, "end_slot")
         self.release(token)
 
     def release(self, token: Reservation) -> None:
@@ -116,6 +117,15 @@ class FTP3Traffic:
         rate_per_slot = lam * slot_seconds
         if not math.isfinite(rate_per_slot) or rate_per_slot < 0.0:
             raise ValueError("FTP arrival rate per slot must be finite and non-negative")
+        seed = _require_nonneg_int(seed, "seed")
+        if cohort_slots is not None:
+            if not isinstance(cohort_slots, (tuple, list)) or len(cohort_slots) != 2:
+                raise ValueError("cohort_slots must be a 2-tuple of ordered non-negative integers")
+            c_start = _require_nonneg_int(cohort_slots[0], "cohort_slots[0]")
+            c_end = _require_nonneg_int(cohort_slots[1], "cohort_slots[1]")
+            if c_end < c_start:
+                raise ValueError("cohort_slots end must be >= start")
+            cohort_slots = (c_start, c_end)
         self._rng = np.random.default_rng(seed)
         self._slot_seconds = slot_seconds
         self._rate_per_slot = rate_per_slot
@@ -133,6 +143,7 @@ class FTP3Traffic:
         self.cohort: list[list[int | None]] = []
 
     def step_arrivals(self, slot: int) -> None:
+        slot = _require_nonneg_int(slot, "slot")
         counts = self._rng.poisson(self._rate_per_slot, size=len(self._queues))
         nonzero = counts.nonzero()[0]
         for ue in nonzero:
@@ -187,6 +198,7 @@ class FTP3Traffic:
         return token
 
     def confirm(self, token: Reservation, end_slot: int) -> None:
+        end_slot = _require_nonneg_int(end_slot, "end_slot")
         if not token.bits:
             return
         fragments = self._in_flight.get(token)

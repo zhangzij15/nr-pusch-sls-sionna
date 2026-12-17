@@ -21,6 +21,25 @@ def _require_nonneg_int(value, name="value") -> int:
     return val
 
 
+def _serving_sector_array(serving, num_users: int, num_sectors: int) -> np.ndarray:
+    if isinstance(serving, torch.Tensor):
+        if serving.dtype == torch.bool or serving.is_floating_point() or serving.is_complex():
+            raise ValueError("serving must contain integer sector indices")
+        sector = serving.detach().cpu().numpy().astype(np.int64, copy=True)
+    else:
+        if isinstance(serving, (bool, np.bool_)):
+            raise ValueError("serving must contain integer sector indices")
+        if isinstance(serving, (list, tuple)) and any(isinstance(x, (bool, np.bool_)) for x in serving):
+            raise ValueError("serving must contain integer sector indices")
+        raw = np.asarray(serving)
+        if raw.dtype.kind not in "iu":
+            raise ValueError("serving must contain integer sector indices")
+        sector = raw.astype(np.int64, copy=True)
+    if sector.shape != (num_users,) or (sector.size and ((sector < 0) | (sector >= num_sectors)).any()):
+        raise ValueError("serving must provide one valid sector index in 0..num_sectors-1 per UE")
+    return sector
+
+
 @dataclass
 class SchedulingForecast:
     """Pre-grant Chase quality retained for PF after a NACK, separate from decoder state."""
@@ -58,7 +77,7 @@ class HarqManager:
 
     def __init__(self, cfg, serving: torch.Tensor):
         self.cfg = cfg
-        self.sector = serving.numpy()
+        self.sector = _serving_sector_array(serving, cfg.num_users, cfg.num_sectors)
         self.available_at = np.zeros((cfg.num_users, cfg.harq_processes), dtype=np.int64)
         self.pending: dict[tuple[int, int], PendingTB] = {}
         self.awaiting_release = deque()
@@ -95,20 +114,30 @@ class HarqManager:
 
     def advance(self, ul_index, traffic):
         """Publish final NACK feedback and make its payload schedulable again."""
+        ul_index = _require_nonneg_int(ul_index, "ul_index")
         while self.awaiting_release and self.awaiting_release[0][0] <= ul_index:
             _, token = self.awaiting_release.popleft()
             traffic.release(token)
 
     def plan(self, ul_index, active_unreserved, *, retry_allowed=None, spatial_retries=False, fd_occ=False):
+        ul_index = _require_nonneg_int(ul_index, "ul_index")
         if self._slot is not None:
             raise RuntimeError("Finish the previous HARQ scheduling decision before planning again")
         retries = {}
         cfg = self.cfg
+        if isinstance(active_unreserved, torch.Tensor):
+            if active_unreserved.dtype != torch.bool or active_unreserved.shape != (cfg.num_users,):
+                raise ValueError("active_unreserved must be a per-UE boolean mask")
+            active_np = active_unreserved.detach().cpu().numpy()
+        else:
+            active_np = np.asarray(active_unreserved)
+            if active_np.dtype != np.bool_ or active_np.shape != (cfg.num_users,):
+                raise ValueError("active_unreserved must be a per-UE boolean mask")
         busy = np.zeros((cfg.num_sectors, cfg.num_prbs), dtype=np.uint8)
         retry = np.zeros((cfg.num_users, cfg.num_prbs), dtype=bool)
         idle_pid = self.available_at <= ul_index
         fresh_pid = idle_pid.argmax(axis=1)
-        eligible = active_unreserved.numpy() & idle_pid.any(axis=1)
+        eligible = active_np & idle_pid.any(axis=1)
         # Sorting by due time gives a previously blocked retry priority over
         # newly eligible retries on the same PRBs. Each UE sends at most one TB.
         due = sorted((tb for tb in self.pending.values() if tb.retry_at <= ul_index),
@@ -172,6 +201,8 @@ class HarqManager:
     def finish(self, ul_index, slot_end, allocation, sinr, fresh, retry, traffic, *, data_symbols=None, ranks=None,
                dmrs_port_start=None, sample_symbols=None, scheduling_forecasts=None):
         """Commit outcomes and return uniquely delivered payload per UE [bits]."""
+        ul_index = _require_nonneg_int(ul_index, "ul_index")
+        slot_end = _require_nonneg_int(slot_end, "slot_end")
         if self._slot != ul_index:
             raise RuntimeError("HARQ outcomes must match the planned UL opportunity")
         future = ul_index + self.cfg.harq_rtt_ul_slots
@@ -232,7 +263,12 @@ class HarqManager:
                     if ack or self.cfg.harq_max_attempts <= 1:
                         fresh_plan.append((ue, pid, ack, mcs, tbs, None))
                     else:
-                        prbs = np.flatnonzero(allocation[ue].numpy())
+                        alloc_row = (
+                            allocation[ue].detach().cpu().numpy()
+                            if isinstance(allocation, torch.Tensor)
+                            else np.asarray(allocation[ue])
+                        )
+                        prbs = np.flatnonzero(alloc_row)
                         if prbs.size == 0:
                             raise ValueError("A fresh NACK must specify at least one allocated PRB")
                         pending_args = (

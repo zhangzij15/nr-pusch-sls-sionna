@@ -442,3 +442,23 @@ class PairSchedulerTest(unittest.TestCase):
         for bad_nack_off in (np.array([np.nan]), np.array([True]), [False], np.zeros((1, 6)), np.zeros(2)):
             with self.subTest(bad_nack_off=bad_nack_off), self.assertRaises(ValueError):
                 s.nack_forecasts(u, old, np.array([0]), np.array([1]), np.array([10]), bad_nack_off)
+
+        # Torch tensor offset_db and floor_probe (CPU & CUDA) work cleanly while rejecting torch.bool offsets.
+        t_args = list(args)
+        t_args[6] = torch.zeros((2, 6), dtype=torch.float32)
+        t_args[7] = torch.zeros(2, dtype=torch.bool)
+        g_cpu = s.allocate(*t_args)
+        if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+            t_args_gpu = list(args)
+            t_args_gpu[6] = torch.zeros((2, 6), dtype=torch.float32, device="cuda:0")
+            t_args_gpu[7] = torch.zeros(2, dtype=torch.bool, device="cuda:0")
+            g_gpu = s.allocate(*t_args_gpu)
+            np.testing.assert_array_equal(g_cpu.mcs, g_gpu.mcs)
+        bad_t_off = list(cold_args)
+        bad_t_off[6] = torch.tensor([True, False])
+        with self.assertRaises(ValueError):
+            s_cold.allocate(*bad_t_off)
+        bad_t_probe = list(cold_args)
+        bad_t_probe[7] = torch.tensor([1, 0])
+        with self.assertRaises(ValueError):
+            s_cold.allocate(*bad_t_probe)

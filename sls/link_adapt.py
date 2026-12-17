@@ -64,8 +64,15 @@ class OuterLoop:
         self.offset_db = torch.zeros(cfg.num_users)
 
     def update(self, ack: torch.Tensor) -> None:
-        if ack.shape != self.offset_db.shape or not torch.all((ack == -1) | (ack == 0) | (ack == 1)):
-            raise ValueError("Expected first-transmission ACK feedback in {-1, 0, 1} for each UE")
+        if (
+            not isinstance(ack, torch.Tensor)
+            or ack.dtype == torch.bool
+            or ack.is_floating_point()
+            or ack.is_complex()
+            or ack.shape != self.offset_db.shape
+            or not torch.all((ack == -1) | (ack == 0) | (ack == 1))
+        ):
+            raise ValueError("Expected integer first-transmission ACK feedback in {-1, 0, 1} for each UE")
         self.offset_db += (ack == 1) * self.ack_step_db - (ack == 0) * self.nack_step_db
         self.offset_db.clamp_(-20, 20)
 
@@ -202,6 +209,8 @@ class LinkAdapter:
     def _first_transmission(self, sinr, allocation, offset_db, measure, admitted):
         selected, baseline, counts = self._select_first(sinr, allocation, offset_db)
         if admitted is not None:
+            if not isinstance(admitted, torch.Tensor) or admitted.dtype != torch.bool or admitted.shape != counts.shape:
+                raise ValueError("Expected one boolean admission flag per UE")
             selected = torch.where(admitted, selected, -1)
         ue = torch.arange(len(counts))
         col = (selected - self.min_mcs).clamp_min(0).long()

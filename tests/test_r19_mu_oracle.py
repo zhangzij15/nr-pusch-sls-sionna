@@ -116,7 +116,7 @@ class SameGrantOracleTest(unittest.TestCase):
     def test_oracle_sinr_and_check_mu_oracle_collinear_1e10_channels_cpu_and_cuda(self):
         from sls.r19_mu_reference import oracle_sinr
 
-        devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+        devices = ["cpu", "cuda:0"] if (torch.cuda.is_available() and torch.cuda.device_count() > 0) else ["cpu"]
         for dev in devices:
             u = torch.tensor([0.3, 0.5, 0.7, 0.4, 0.1, 0.2, 0.6, 0.8], dtype=torch.complex128, device=dev)
             u = u / u.norm()

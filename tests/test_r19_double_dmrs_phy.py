@@ -267,7 +267,7 @@ def test_srs_cache_hit_publishes_cpu_h_directly_with_bit_exact_parity():
     prior = torch.get_num_threads()
     try:
         torch.set_num_threads(3)
-        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        device = "cuda:0" if (torch.cuda.is_available() and torch.cuda.device_count() > 0) else "cpu"
         channel = R19ExactChannel(42, device=device, users_per_sector=2, outdoor_only=True)
         cache = {}
         common = dict(
@@ -358,7 +358,7 @@ def test_r19_channel_keep_diffuse_bank_false_and_links_indices():
     ref = ch.cfr(0)[[0, 1], [0, 1], [0, 1]]
     torch.testing.assert_close(got_list, ref)
 
-    if torch.cuda.is_available():
+    if torch.cuda.is_available() and torch.cuda.device_count() > 0:
         ch_gpu = R19Channel(42, device="cuda:0", users_per_sector=1)
         got_np = ch_gpu.links(np.array([0, 1]), np.array([0, 1]), np.array([0, 1]), 0)
         assert got_np.device.type == "cuda"
@@ -390,7 +390,7 @@ def test_dmrs_helpers_guard_empty_prbs_bool_and_float_truncation():
 
 
 def test_beamspace_dmrs_and_slot_observations_accept_gpu_tx_pos_and_active_comb():
-    devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+    devices = ["cpu", "cuda:0"] if (torch.cuda.is_available() and torch.cuda.device_count() > 0) else ["cpu"]
     for dev in devices:
         ch = R19ExactChannel(42, device=dev, users_per_sector=1, outdoor_only=True)
         dirs = torch.arange(8, device=dev).unsqueeze(0).expand(2, 8).contiguous()

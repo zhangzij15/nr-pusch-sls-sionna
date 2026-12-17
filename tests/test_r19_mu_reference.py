@@ -63,7 +63,7 @@ class SameGrantTest(unittest.TestCase):
                 other = 1 - j
                 cov = torch.eye(16, dtype=torch.complex128) + g[f, :, other:other + 1] @ g[f, :, other:other + 1].mH
                 expected[f, j] = torch.vdot(g[f, :, j], torch.linalg.solve(cov, g[f, :, j])).real.item()
-        devices = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
+        devices = ["cpu"] + (["cuda:0"] if (torch.cuda.is_available() and torch.cuda.device_count() > 0) else [])
         for dev in devices:
             actual = oracle_sinr(g.to(dev), [0, 1]).cpu().numpy()
             np.testing.assert_allclose(actual, expected, atol=1e-10, rtol=1e-10)

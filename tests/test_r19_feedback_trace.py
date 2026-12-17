@@ -193,3 +193,20 @@ class FeedbackTraceTests(unittest.TestCase):
                     bands=bad_bands, widths=(65, 13), mcs=bad_mcs, ack=np.array([1, 1]),
                     is_retry=np.array([False, False]), floor=None, delivered=np.array([0, 0]), offset=offset,
                 )
+
+        # Reject NaN/float window_slots/start/end/slot and bool/non-finite offsets.
+        for bad_init in (
+            (2, 0, 10, float("nan"), .0005),
+            (2, 1.5, 10, 5, .0005),
+            (2, 0, 10.5, 5, .0005),
+            (2, 0, 10, 2.5, .0005),
+        ):
+            with self.subTest(bad_init=bad_init), self.assertRaises(ValueError):
+                FeedbackTrace(*bad_init)
+        for bad_slot in (float("nan"), float("inf"), 4.5, True):
+            with self.subTest(bad_slot=bad_slot), self.assertRaises(ValueError):
+                trace.begin(bad_slot, offset)
+        for bad_off in ([True, False], np.array([float("nan"), 0.0]), np.zeros(3)):
+            with self.subTest(bad_off=str(bad_off)), self.assertRaises(ValueError):
+                trace.begin(5, bad_off)
+        trace.begin(5, [0.0, 0.0])

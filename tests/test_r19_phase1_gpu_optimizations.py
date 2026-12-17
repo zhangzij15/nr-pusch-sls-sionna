@@ -21,7 +21,7 @@ from sls.r19_receiver import Receiver
 from sls.r19_soft_qam import DECODER_LLR_MAX, _constants, _integrate_loss, soft_decision_sinr
 
 
-CUDA_AVAILABLE = torch.cuda.is_available()
+CUDA_AVAILABLE = torch.cuda.is_available() and torch.cuda.device_count() > 0
 
 
 class _UnfusedBeamspaceChannel:

@@ -6,7 +6,7 @@ import json
 import math
 from numbers import Integral, Real
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import tempfile
 
@@ -20,6 +20,19 @@ from matplotlib.ticker import FixedFormatter, FixedLocator, PercentFormatter
 CSI_MODES = (("ice", "ice"), ("ice", "rce"), ("rce", "ice"), ("rce", "rce"))
 _ECDF_HEADERS = ("srs_csi", "dmrs_csi", "ue_goodput_mbps", "ues_at_or_below", "ues_total", "cdf")
 _SEED_FILENAME_RE = re.compile(r"seed_(0|[1-9][0-9]*)\.json", re.ASCII)
+_WIN_RESERVED_DEVICE_RE = re.compile(
+    r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\xb9\xb2\xb3]|LPT[1-9\xb9\xb2\xb3])",
+    re.IGNORECASE,
+)
+_ENUM_CHOICES: dict[str, tuple[str, ...]] = {
+    "srs_csi": ("ice", "rce"),
+    "dmrs_csi": ("ice", "rce"),
+    "srs_model": ("pilot_ls", "fixed_nmse"),
+    "precoding": ("svd", "codebook"),
+    "codebook_subset": ("fullyAndPartialAndNonCoherent", "partialAndNonCoherent", "nonCoherent"),
+    "full_power_mode": ("full", "mode1"),
+    "ruu_mode": ("flat", "linear"),
+}
 _STYLES = (
     ("#0072B2", "-", "o"),
     ("#D55E00", "--", "s"),
@@ -75,6 +88,37 @@ def _load_optional_config(directory: Path) -> dict:
     return cfg
 
 
+def _validate_path_syntax(raw: str, label: str = "output_dir") -> None:
+    if "\x00" in raw:
+        raise ValueError(f"{label} must not contain NUL bytes")
+    if os.name == "nt":
+        if any(ord(ch) < 32 for ch in raw):
+            raise ValueError(f"{label} must not contain ASCII control characters")
+        win_path = PureWindowsPath(raw)
+        components = win_path.parts[1:] if (win_path.drive or win_path.root) else win_path.parts
+        for comp in components:
+            if comp in ("", ".", ".."):
+                continue
+            if any(ch in '<>:"|?*' for ch in comp):
+                raise ValueError(f"Invalid Windows path component {comp!r} in {label}")
+            if comp[-1] in (" ", "."):
+                raise ValueError(f"Windows path component {comp!r} must not end with a space or period")
+            stem = comp.split(".", 1)[0].rstrip(" .")
+            if _WIN_RESERVED_DEVICE_RE.fullmatch(stem):
+                raise ValueError(f"Reserved Windows device name {comp!r} is not allowed in {label}")
+
+
+def _validate_enum_value(key: str, val, context: str) -> str:
+    if not isinstance(val, str):
+        raise ValueError(f"{context} {key} must be a string")
+    allowed = _ENUM_CHOICES.get(key)
+    if allowed is not None and val not in allowed:
+        if key in ("srs_csi", "dmrs_csi"):
+            raise ValueError(f"Unsupported CSI mode {key}={val!r} in {context}; expected one of {allowed}")
+        raise ValueError(f"Unsupported {key}={val!r} in {context}; expected one of {allowed}")
+    return val
+
+
 def _validate_output_dir(output_dir: str | Path) -> Path:
     if isinstance(output_dir, os.PathLike):
         raw = os.fspath(output_dir)
@@ -84,8 +128,7 @@ def _validate_output_dir(output_dir: str | Path) -> Path:
         raise ValueError("output_dir must be a non-empty path")
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("output_dir must be a non-empty path")
-    if "\x00" in raw:
-        raise ValueError("output_dir must not contain NUL bytes")
+    _validate_path_syntax(raw, "output_dir")
     return Path(raw)
 
 
@@ -345,8 +388,8 @@ def load_seed_records(directory: str | Path) -> list[dict]:
             _require_positive_int(config["measurement_slots"], "configuration.json measurement_slots")
         cfg_dmrs_symbols = _require_dmrs_symbols(config.get("dmrs_symbols", 1), "configuration.json dmrs_symbols")
         for key in ("srs_csi", "dmrs_csi", "srs_model", "precoding", "codebook_subset", "full_power_mode", "ruu_mode"):
-            if key in config and not isinstance(config[key], str):
-                raise ValueError(f"configuration.json {key} must be a string")
+            if key in config:
+                _validate_enum_value(key, config[key], "configuration.json")
     else:
         cfg_dmrs_symbols = 1
 
@@ -389,8 +432,8 @@ def load_seed_records(directory: str | Path) -> list[dict]:
         )
         dmrs_sym = _require_dmrs_symbols(row.get("dmrs_symbols", 1), f"dmrs_symbols (seed {seed_val})")
         for key in ("srs_csi", "dmrs_csi", "srs_model", "precoding", "codebook_subset", "full_power_mode", "ruu_mode"):
-            if key in row and not isinstance(row[key], str):
-                raise ValueError(f"{key} must be a string (seed {seed_val})")
+            if key in row:
+                _validate_enum_value(key, row[key], f"seed {seed_val}")
 
         cases = row.get("cases")
         if not isinstance(cases, dict) or not cases:
@@ -469,9 +512,32 @@ def _fmt(val: float | None, spec: str = ".3f") -> str:
     return "—" if val is None else format(val, spec)
 
 
+def _has_bool_nested(value) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.bool_:
+            return True
+        if value.dtype == object:
+            return _has_bool_nested(value.tolist())
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(_has_bool_nested(item) for item in value)
+    return False
+
+
+def _as_numeric_float_array(values, label: str) -> np.ndarray:
+    if _has_bool_nested(values):
+        raise ValueError(f"{label} must contain real numbers, not booleans")
+    try:
+        return np.asarray(values, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must contain real numbers: {exc}") from exc
+
+
 def step_points(rates) -> tuple[np.ndarray, np.ndarray]:
     """Return unique sorted values and cumulative sample counts for an ECDF."""
-    arr = np.asarray(rates, dtype=float).ravel()
+    arr = _as_numeric_float_array(rates, "ECDF rates").ravel()
     if arr.size == 0:
         return np.empty(0, dtype=float), np.empty(0, dtype=np.int64)
     if not np.isfinite(arr).all():
@@ -482,13 +548,20 @@ def step_points(rates) -> tuple[np.ndarray, np.ndarray]:
 
 def ecdf_quantiles(rates, probs=(0.05, 0.25, 0.50, 0.75, 0.95)) -> dict[str, float | None]:
     """Return step-function ECDF quantiles using inverted_cdf."""
-    arr = np.asarray(rates, dtype=float).ravel()
-    labels = [f"p{int(round(100 * p))}" for p in probs]
+    arr = _as_numeric_float_array(rates, "ECDF rates").ravel()
+    prob_arr = _as_numeric_float_array(probs, "Quantiles")
+    if prob_arr.ndim != 1 or prob_arr.size == 0:
+        raise ValueError("Quantiles must be a non-empty 1D sequence in [0, 1]")
+    if not np.isfinite(prob_arr).all() or np.any((prob_arr < 0.0) | (prob_arr > 1.0)):
+        raise ValueError("Quantiles must be in the range [0, 1]")
+    labels = [f"p{int(round(100 * float(p)))}" for p in prob_arr]
+    if len(set(labels)) != len(labels):
+        raise ValueError("Quantile probabilities map to duplicate percentile labels")
     if arr.size == 0:
         return {label: None for label in labels}
     if not np.isfinite(arr).all():
         raise ValueError("ECDF rates must be finite")
-    qs = np.quantile(arr, probs, method="inverted_cdf")
+    qs = np.quantile(arr, prob_arr, method="inverted_cdf")
     return {label: float(q) for label, q in zip(labels, qs, strict=True)}
 
 
@@ -812,18 +885,14 @@ def _resolve_run_csi_modes(ordered_rows: list[dict], config: dict | None) -> tup
         row_vals = set()
         for r in ordered_rows:
             if key in r:
-                val = r[key]
-                if not isinstance(val, str):
-                    raise ValueError(f"{key} must be a string (seed {r.get('seed')})")
+                val = _validate_enum_value(key, r[key], f"seed {r.get('seed')}")
                 row_vals.add(val)
         if len(row_vals) > 1:
             raise ValueError(f"Inconsistent {key} across seeds: {sorted(row_vals)}")
         row_val = next(iter(row_vals), None)
         cfg_val = None
         if config is not None and key in config:
-            cfg_val = config[key]
-            if not isinstance(cfg_val, str):
-                raise ValueError(f"config[{key!r}] must be a string")
+            cfg_val = _validate_enum_value(key, config[key], "config")
             if row_val is not None and cfg_val != row_val:
                 raise ValueError(f"Configuration {key}={cfg_val!r} disagrees with seed records {key}={row_val!r}")
         resolved[key] = cfg_val if cfg_val is not None else row_val
@@ -836,8 +905,12 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
         raise ValueError("Expected at least one seed record")
     if config is not None and not isinstance(config, dict):
         raise ValueError("config must be a dict or None")
-    if config is not None and "dmrs_symbols" in config:
-        _require_dmrs_symbols(config["dmrs_symbols"], "config.dmrs_symbols")
+    if config is not None:
+        if "dmrs_symbols" in config:
+            _require_dmrs_symbols(config["dmrs_symbols"], "config.dmrs_symbols")
+        for enum_key in ("srs_model", "precoding", "codebook_subset", "full_power_mode", "ruu_mode"):
+            if enum_key in config:
+                _validate_enum_value(enum_key, config[enum_key], "config")
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("Each seed record must be a dict")
@@ -846,6 +919,9 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
             _require_nonneg_finite(row["warmup_seconds"], f"warmup_seconds (seed {seed_val})")
         if "dmrs_symbols" in row:
             _require_dmrs_symbols(row["dmrs_symbols"], f"dmrs_symbols (seed {seed_val})")
+        for enum_key in ("srs_model", "precoding", "codebook_subset", "full_power_mode", "ruu_mode"):
+            if enum_key in row:
+                _validate_enum_value(enum_key, row[enum_key], f"seed {seed_val}")
     ordered = sorted(rows, key=lambda r: int(r["seed"]))
     seeds = [int(r["seed"]) for r in ordered]
     if len(set(seeds)) != len(seeds):
@@ -954,25 +1030,42 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
         "per_seed": per_seed,
         **_optional_diagnostics(ordered, traffic),
     }
-    if srs_csi is not None or dmrs_csi is not None:
+    if srs_csi is not None:
         summary["srs_csi"] = srs_csi
+    if dmrs_csi is not None:
         summary["dmrs_csi"] = dmrs_csi
     return summary
+
+
+def _validate_seed_labels(seeds, expected_len: int) -> list:
+    if seeds is None:
+        return list(range(expected_len))
+    if isinstance(seeds, (str, bytes)):
+        raise ValueError("seeds must be a sequence of unique seed identifiers")
+    seed_list = list(seeds)
+    if len(seed_list) != expected_len:
+        raise ValueError("Length of seeds must match paired array length")
+    for item in seed_list:
+        if isinstance(item, (bool, np.bool_)):
+            raise ValueError("seeds must not contain booleans")
+    keys = [str(s) for s in seed_list]
+    if len(set(keys)) != len(keys):
+        raise ValueError("seeds must contain unique identifiers")
+    return seed_list
 
 
 def paired_bootstrap_change(base, variant, seeds=None, *, draws: int = 4000, rng_seed: int = 41803) -> dict:
     """Compute paired relative/absolute system throughput change and 95% drop-level bootstrap CI."""
     draws = _require_positive_int(draws, "draws")
-    base = np.asarray(base, dtype=float)
-    variant = np.asarray(variant, dtype=float)
+    rng_seed = _require_nonneg_int(rng_seed, "rng_seed")
+    base = _as_numeric_float_array(base, "base")
+    variant = _as_numeric_float_array(variant, "variant")
     if base.ndim != 1 or base.size == 0 or variant.shape != base.shape:
         raise ValueError("Expected nonempty 1D paired arrays of equal length")
     if not (np.isfinite(base).all() and np.isfinite(variant).all()):
         raise ValueError("Paired throughput arrays must be finite")
     n = base.size
-    seed_list = list(range(n)) if seeds is None else list(seeds)
-    if len(seed_list) != n:
-        raise ValueError("Length of seeds must match paired array length")
+    seed_list = _validate_seed_labels(seeds, n)
     delta = float(variant.mean() - base.mean())
     base_mean = float(base.mean())
     change = float(variant.mean() / base_mean - 1.0) if base_mean > 0 else None
@@ -1008,10 +1101,11 @@ def paired_bootstrap_change(base, variant, seeds=None, *, draws: int = 4000, rng
 def srs_quantile_changes(curves: dict, seeds=None, *, draws: int = 4000, rng_seed: int = 41803) -> dict:
     """Compute paired drop-resampled P5/P50/P95 shifts when switching SRS ICE -> RCE."""
     draws = _require_positive_int(draws, "draws")
+    rng_seed = _require_nonneg_int(rng_seed, "rng_seed")
     result = {}
     for dmrs in ("ice", "rce"):
-        ice = np.asarray(curves[case_name("ice", dmrs)], dtype=float)
-        rce = np.asarray(curves[case_name("rce", dmrs)], dtype=float)
+        ice = _as_numeric_float_array(curves[case_name("ice", dmrs)], f"curves[srs_ice_dmrs_{dmrs}]")
+        rce = _as_numeric_float_array(curves[case_name("rce", dmrs)], f"curves[srs_rce_dmrs_{dmrs}]")
         if ice.ndim == 1:
             ice = ice[None, :]
         if rce.ndim == 1:
@@ -1021,8 +1115,8 @@ def srs_quantile_changes(curves: dict, seeds=None, *, draws: int = 4000, rng_see
         if not (np.isfinite(ice).all() and np.isfinite(rce).all()):
             raise ValueError("SRS quantile comparison arrays must be finite")
         n_seeds = ice.shape[0]
-        if seeds is not None and len(list(seeds)) != n_seeds:
-            raise ValueError("Length of seeds must match curve seed axis")
+        if seeds is not None:
+            _validate_seed_labels(seeds, n_seeds)
         base = np.quantile(ice, [0.05, 0.50, 0.95], method="inverted_cdf")
         variant = np.quantile(rce, [0.05, 0.50, 0.95], method="inverted_cdf")
         if n_seeds == 1:
@@ -1291,8 +1385,14 @@ def _verify_ecdf_csv(csv_path: Path, curves: dict) -> int:
     modes = [m for m in CSI_MODES if case_name(*m) in curves]
     if not modes:
         raise ValueError("curves must contain at least one srs_<mode>_dmrs_<mode> entry")
-    if csv_path.exists() and csv_path.is_dir():
+    try:
+        csv_exists = csv_path.exists()
+    except OSError as exc:
+        raise ValueError(f"Invalid ECDF CSV path {csv_path}: {exc}") from exc
+    if csv_exists and csv_path.is_dir():
         raise ValueError(f"ECDF CSV path is a directory, not a file: {csv_path}")
+    if csv_exists and not csv_path.is_file():
+        raise ValueError(f"ECDF CSV path is not a regular file: {csv_path}")
     with csv_path.open(encoding="utf8", newline="") as stream:
         reader = csv.DictReader(stream)
         if reader.fieldnames is None or tuple(reader.fieldnames) != _ECDF_HEADERS:
@@ -1301,7 +1401,7 @@ def _verify_ecdf_csv(csv_path: Path, curves: dict) -> int:
             )
         checked = 0
         for srs, dmrs in modes:
-            ordered = np.sort(np.asarray(curves[case_name(srs, dmrs)], dtype=float).ravel())
+            ordered = np.sort(_as_numeric_float_array(curves[case_name(srs, dmrs)], f"curves[{srs}/{dmrs}]").ravel())
             if ordered.size == 0 or not np.isfinite(ordered).all():
                 raise ValueError(f"Invalid curve values for {srs}/{dmrs}")
             count = 0
@@ -1396,6 +1496,9 @@ def summarize_csi_sweep_records(
             raise ValueError(f"Expected configuration dict for mode {key}")
         if "dmrs_symbols" in cfg:
             _require_dmrs_symbols(cfg["dmrs_symbols"], f"{key}/configuration.json dmrs_symbols")
+        for enum_key in ("srs_model", "precoding", "codebook_subset", "full_power_mode", "ruu_mode"):
+            if enum_key in cfg:
+                _validate_enum_value(enum_key, cfg[enum_key], f"{key}/configuration.json")
         if "srs_csi" in cfg and (not isinstance(cfg["srs_csi"], str) or cfg["srs_csi"] != srs):
             raise ValueError(f"Configuration srs_csi mismatch in {key}: expected {srs!r}, got {cfg['srs_csi']!r}")
         if "dmrs_csi" in cfg and (not isinstance(cfg["dmrs_csi"], str) or cfg["dmrs_csi"] != dmrs):
@@ -1447,8 +1550,8 @@ def summarize_csi_sweep_records(
             )
             dmrs_sym = _require_dmrs_symbols(row.get("dmrs_symbols", 1), f"dmrs_symbols ({key}, seed {s_key})")
             for field in ("srs_model", "precoding", "codebook_subset", "full_power_mode", "ruu_mode"):
-                if field in row and not isinstance(row[field], str):
-                    raise ValueError(f"{field} must be a string in {key} at seed {s_key}")
+                if field in row:
+                    _validate_enum_value(field, row[field], f"{key} seed {s_key}")
             seed_core = (
                 row.get("srs_model"),
                 dmrs_sym,
@@ -1562,18 +1665,14 @@ def _effective_report_meta(cfg: dict, seed_row: dict | None) -> dict:
 def _config_badge_line(cfg: dict) -> str:
     dmrs_sym = _require_dmrs_symbols(cfg.get("dmrs_symbols", 1), "dmrs_symbols")
     re_prb = 12 * (14 - dmrs_sym)
-    ruu_mode = cfg.get("ruu_mode", "flat")
-    precoding = cfg.get("precoding", "svd")
-    codebook_subset = cfg.get("codebook_subset", "fullyAndPartialAndNonCoherent")
-    full_power_mode = cfg.get("full_power_mode", "full")
-    for label, val in (
-        ("ruu_mode", ruu_mode),
-        ("precoding", precoding),
-        ("codebook_subset", codebook_subset),
-        ("full_power_mode", full_power_mode),
-    ):
-        if not isinstance(val, str) or not val.strip():
-            raise ValueError(f"{label} must be a non-empty string")
+    if "srs_model" in cfg:
+        _validate_enum_value("srs_model", cfg["srs_model"], "report metadata")
+    ruu_mode = _validate_enum_value("ruu_mode", cfg.get("ruu_mode", "flat"), "report metadata")
+    precoding = _validate_enum_value("precoding", cfg.get("precoding", "svd"), "report metadata")
+    codebook_subset = _validate_enum_value(
+        "codebook_subset", cfg.get("codebook_subset", "fullyAndPartialAndNonCoherent"), "report metadata"
+    )
+    full_power_mode = _validate_enum_value("full_power_mode", cfg.get("full_power_mode", "full"), "report metadata")
     prec_txt = (
         f"codebook (`{codebook_subset}`, `{full_power_mode}`)"
         if precoding == "codebook"
@@ -1740,8 +1839,8 @@ def save_single_report(output_dir: str | Path, rows: list[dict] | None = None, *
     cfg = _load_optional_config(out)
     summary = summarize_single_run(rows, traffic=traffic, config=cfg or None)
     ordered_rows = sorted(rows, key=lambda r: int(r["seed"]))
-    raw_srs = summary["srs_csi"] if "srs_csi" in summary else "rce"
-    raw_dmrs = summary["dmrs_csi"] if "dmrs_csi" in summary else "ice"
+    raw_srs = summary["srs_csi"] if summary.get("srs_csi") is not None else "rce"
+    raw_dmrs = summary["dmrs_csi"] if summary.get("dmrs_csi") is not None else "ice"
     if not isinstance(raw_srs, str) or not isinstance(raw_dmrs, str) or (raw_srs, raw_dmrs) not in CSI_MODES:
         raise ValueError(f"Unsupported CSI mode ({raw_srs!r}, {raw_dmrs!r}); expected one of {CSI_MODES}")
     srs, dmrs = raw_srs, raw_dmrs

@@ -199,7 +199,7 @@ class SoftQamTest(unittest.TestCase):
             self.assertEqual(out.item(), 0.0)
 
     def test_extreme_snr_tiny_variance_overflow_stays_finite_cpu_and_cuda(self):
-        devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+        devices = ["cpu", "cuda:0"] if (torch.cuda.is_available() and torch.cuda.device_count() > 0) else ["cpu"]
         cases = (
             ("c64_amp", torch.complex64, 1e25 + 0j, 1.5e25 + 0j, 1e-30),
             ("c64_phase", torch.complex64, 1e25 + 0j, 1e25 * (math.cos(0.3) + 1j * math.sin(0.3)), 1e-30),

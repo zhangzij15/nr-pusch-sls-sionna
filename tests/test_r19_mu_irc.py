@@ -348,7 +348,7 @@ class MultiuserIrcTest(unittest.TestCase):
         self.assertTrue(torch.equal(diag_multi["matched_rce_sinr"][0, :, 2:, :], torch.zeros((2, 2, 2))))
 
     def test_covariance_from_snapshots_rejects_nonfinite_and_handles_c64_1e20_overflow(self):
-        devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+        devices = ["cpu", "cuda:0"] if (torch.cuda.is_available() and torch.cuda.device_count() > 0) else ["cpu"]
         for dev in devices:
             for bad in (float("nan"), float("inf"), float("-inf")):
                 s_bad = torch.ones((2, 4, 8), dtype=torch.complex64, device=dev)

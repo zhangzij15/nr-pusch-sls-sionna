@@ -215,6 +215,35 @@ def _inv_hermitian_4x4(g):
     return inv, mse, bad
 
 
+def _strict_int_slot(slot, name: str = "slot") -> int:
+    if isinstance(slot, (bool, np.bool_)) or not isinstance(slot, (int, np.integer)) or int(slot) < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return int(slot)
+
+
+def _strict_index_1d(values, upper: int, name: str) -> np.ndarray:
+    if isinstance(values, torch.Tensor):
+        if values.dtype == torch.bool or values.is_floating_point() or values.is_complex():
+            raise ValueError(f"{name} must contain integer indices")
+        raw = values.detach().cpu().numpy()
+    else:
+        if isinstance(values, (bool, np.bool_)):
+            raise ValueError(f"{name} must contain integer indices")
+        if isinstance(values, (list, tuple)) and any(isinstance(x, (bool, np.bool_)) for x in values):
+            raise ValueError(f"{name} must contain integer indices")
+        raw = np.asarray(values)
+        if raw.size > 0 and raw.dtype.kind not in "iu":
+            raise ValueError(f"{name} must contain integer indices")
+        if raw.size == 0 and raw.dtype.kind == "b":
+            raise ValueError(f"{name} must contain integer indices")
+    arr = raw.astype(np.int64, copy=False)
+    if arr.ndim != 1:
+        raise ValueError(f"{name} must be a 1-D integer array")
+    if arr.size and ((arr < 0) | (arr >= upper)).any():
+        raise ValueError(f"{name} index out of range 0..{upper - 1}")
+    return arr
+
+
 class MatchedPrediction:
     """Hold the latest reported channel per UE/band for pre-grant joint MMSE scoring.
 
@@ -224,9 +253,32 @@ class MatchedPrediction:
     """
     def __init__(self, serving, band_prbs, device, *, dmrs_csi="ice", speed_kmh=None, carrier_hz=6.7e9,
                  dmrs_symbols=1):
-        self.serving = np.asarray(serving, dtype=int).copy()
+        if isinstance(serving, torch.Tensor):
+            if serving.dtype == torch.bool or serving.is_complex():
+                raise ValueError("serving must contain non-negative integer sector indices")
+            serv_raw = serving.detach().cpu().numpy()
+        else:
+            if isinstance(serving, (list, tuple)) and any(isinstance(x, (bool, np.bool_)) for x in serving):
+                raise ValueError("serving must contain non-negative integer sector indices")
+            serv_raw = np.asarray(serving)
+            if serv_raw.dtype.kind == "b" or (serv_raw.size and serv_raw.dtype.kind not in "iuf"):
+                raise ValueError("serving must contain non-negative integer sector indices")
+        if (serv_raw.ndim != 1
+                or (serv_raw.size and (
+                    not np.isfinite(serv_raw).all()
+                    or (np.floor(serv_raw) != serv_raw).any()
+                    or (serv_raw < 0).any()
+                ))):
+            raise ValueError("serving must be a 1-D sequence of non-negative integer sector indices")
+        self.serving = serv_raw.astype(int, copy=True)
+        bands_raw = np.asarray(band_prbs)
+        if (isinstance(band_prbs, (bool, np.bool_))
+                or (isinstance(band_prbs, (list, tuple)) and any(isinstance(x, (bool, np.bool_)) for x in band_prbs))
+                or bands_raw.ndim != 1 or bands_raw.size == 0
+                or bands_raw.dtype.kind not in "iu" or (bands_raw < 1).any()):
+            raise ValueError("band_prbs must be a non-empty 1-D sequence of positive integers")
         self.device = torch.device(device)
-        shape = (len(serving), len(band_prbs))
+        shape = (len(self.serving), len(bands_raw))
         self.last_report = np.full(shape, -1, dtype=np.int64)
         self.user_epoch = np.zeros(shape, dtype=np.int64)
         self.power = np.zeros((*shape, 128), dtype=np.float32)
@@ -243,9 +295,21 @@ class MatchedPrediction:
         self.rank_response = None
         self.alternate_rank_response = None
         self._rank_mode = None
-        speed = np.zeros(len(serving)) if speed_kmh is None else np.broadcast_to(speed_kmh, (len(serving),))
-        if not np.isfinite(speed).all() or (speed < 0).any() or not np.isfinite(carrier_hz) or carrier_hz <= 0:
+        if speed_kmh is not None:
+            raw_speed = speed_kmh.detach().cpu().numpy() if isinstance(speed_kmh, torch.Tensor) else np.asarray(speed_kmh)
+            if raw_speed.dtype.kind == "b" or (
+                isinstance(speed_kmh, (list, tuple)) and any(isinstance(x, (bool, np.bool_)) for x in speed_kmh)
+            ):
+                raise ValueError("A finite nonnegative UE speed and positive carrier are required")
+            speed = np.broadcast_to(np.asarray(raw_speed, dtype=float), (len(self.serving),))
+        else:
+            speed = np.zeros(len(self.serving))
+        if (isinstance(carrier_hz, (bool, np.bool_))
+                or not isinstance(carrier_hz, (int, float, np.number))
+                or not np.isfinite(speed).all() or (speed < 0).any()
+                or not np.isfinite(float(carrier_hz)) or float(carrier_hz) <= 0):
             raise ValueError("A finite nonnegative UE speed and positive carrier are required")
+        carrier_hz = float(carrier_hz)
         self.doppler_hz = speed * (carrier_hz / (3.6 * 299792458.))
         self.use_aging = bool(np.any(self.doppler_hz > 0))
         self.coherence = np.ones(shape, dtype=np.float32)
@@ -258,8 +322,11 @@ class MatchedPrediction:
         self.covariance = None
         if dmrs_csi not in ("ice", "rce"):
             raise ValueError("DMRS CSI must be ice or rce")
-        if dmrs_symbols not in (1, 2):
+        if (isinstance(dmrs_symbols, (bool, np.bool_))
+                or not isinstance(dmrs_symbols, (int, np.integer))
+                or int(dmrs_symbols) not in (1, 2)):
             raise ValueError("DMRS must use one or two symbols")
+        dmrs_symbols = int(dmrs_symbols)
         from .r19_dmrs import DMRS_NOISE_VARIANCE
         # The adaptive receiver can use just its central PRB (six pilots,
         # twice data EPRE). Use that conservative variance before seeing this grant. The
@@ -283,18 +350,20 @@ class MatchedPrediction:
         in thermal-noise units, with polarization 0's eight directions preceding
         polarization 1's.
         """
-        ids, bands = np.asarray(ids, dtype=int), np.asarray(bands, dtype=int)
-        if ids.ndim != 1 or ids.shape != bands.shape or h.shape != (len(ids), 2, 256, 4):
+        slot = _strict_int_slot(slot, "slot")
+        n_users, n_bands = self.last_report.shape
+        ids = _strict_index_1d(ids, n_users, "ids")
+        bands = _strict_index_1d(bands, n_bands, "bands")
+        if ids.shape != bands.shape or h.shape != (len(ids), 2, 256, 4):
             raise ValueError("provide two local 256-by-4 channel estimates for every report")
         if covariance is None:
             raise ValueError("publishing a forecast requires a frozen pre-grant covariance")
         if np.any(self.last_report[ids, bands] > slot):
             raise ValueError("cannot overwrite a released SRS with an older one")
         uses_rank_beams = rank_beams is not None
-        if self._rank_mode is None:
-            self._rank_mode = uses_rank_beams
-        elif self._rank_mode != uses_rank_beams:
+        if self._rank_mode is not None and self._rank_mode != uses_rank_beams:
             raise ValueError("MatchedPrediction cannot mix rank-independent beams and per-rank rank_beams")
+        rb = None
         if uses_rank_beams:
             rb = (rank_beams.detach().to(device="cpu", dtype=torch.complex64)
                   if isinstance(rank_beams, torch.Tensor)
@@ -306,6 +375,7 @@ class MatchedPrediction:
                 self.rank_response = torch.empty((*shape, 4, 128, 2, 2, 4), dtype=torch.complex64)
                 if self.use_aging:
                     self.alternate_rank_response = torch.empty_like(self.rank_response)
+        self._rank_mode = uses_rank_beams
         if len(ids) == 0:
             self.covariance = covariance
             self.epoch += 1
@@ -398,6 +468,7 @@ class MatchedPrediction:
         changes by a meaningful amount. Neither report nor RF state is read
         from the current physical PUSCH.
         """
+        slot = _strict_int_slot(slot, "slot")
         if not self.use_aging:
             return
         elapsed = np.maximum(0., slot + .5 - self.last_report - SRS_SYMBOL_CENTER) * .0005

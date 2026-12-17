@@ -1133,6 +1133,79 @@ class ReportingTest(unittest.TestCase):
             self.assertIn("`partialAndNonCoherent`", sweep_md)
             self.assertIn("`mode1`", sweep_md)
 
+    def test_round4_partial_csi_modes_strict_enums_and_bootstrap_quantile_guards(self):
+        # 1. Partial CSI metadata (only srs_csi or only dmrs_csi) must summarize and save_single_report cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for partial_fields, expected_srs, expected_dmrs in (
+                ({"srs_csi": "ice"}, "ice", "ice"),
+                ({"dmrs_csi": "rce"}, "rce", "rce"),
+                ({}, "rce", "ice"),
+            ):
+                pdir = root / f"partial_{expected_srs}_{expected_dmrs}_{len(partial_fields)}"
+                row = {
+                    "seed": 42,
+                    "measurement_seconds": 1.0,
+                    **partial_fields,
+                    "cases": {"full_buffer": {"ue_bits": [1_000_000, 2_000_000]}},
+                }
+                row["payload_sha256"] = seed_payload_sha256(row)
+                save_json(pdir / "seeds" / "seed_42.json", row)
+                rep_out = save_single_report(pdir)
+                self.assertEqual(rep_out["ecdf_steps_verified"], 2)
+                self.assertNotIn(None, (rep_out.get("srs_csi", "ok"), rep_out.get("dmrs_csi", "ok")))
+                md = (pdir / "README.md").read_text(encoding="utf8")
+                self.assertIn(f"SRS `{expected_srs.upper()}` / DMRS `{expected_dmrs.upper()}`", md)
+
+            # 2. Invalid enum values in _config_badge_line, summarize_single_run, and load_seed_records must fail.
+            for key, bad_val in (
+                ("precoding", "bogus"),
+                ("ruu_mode", "bogus"),
+                ("srs_model", "bogus"),
+                ("codebook_subset", "bogus"),
+                ("full_power_mode", "bogus"),
+            ):
+                with self.subTest(badge_enum=key), self.assertRaises(ValueError):
+                    _config_badge_line({key: bad_val})
+                bad_row = _make_seed_record(42, [1_000_000, 2_000_000])
+                bad_row[key] = bad_val
+                bad_row["payload_sha256"] = seed_payload_sha256(bad_row)
+                with self.subTest(summary_enum=key), self.assertRaises(ValueError):
+                    summarize_single_run([bad_row])
+                edir = root / f"bad_enum_{key}"
+                save_json(edir / "seeds" / "seed_42.json", bad_row)
+                with self.subTest(load_enum=key), self.assertRaises(ValueError):
+                    load_seed_records(edir)
+
+        # 3. step_points, ecdf_quantiles, paired_bootstrap_change, and srs_quantile_changes reject booleans/duplicates.
+        with self.assertRaises(ValueError):
+            step_points([True, False])
+        with self.assertRaises(ValueError):
+            ecdf_quantiles([True, False])
+        for bad_probs in ((-0.5, 1.5), (0.05, 0.054), (True, False), ()):
+            with self.subTest(bad_probs=bad_probs):
+                with self.assertRaises(ValueError):
+                    ecdf_quantiles([], probs=bad_probs)
+                with self.assertRaises(ValueError):
+                    ecdf_quantiles([1.0, 2.0], probs=bad_probs)
+        with self.assertRaises(ValueError):
+            paired_bootstrap_change([True, False], [False, True], [0, 1])
+        with self.assertRaises(ValueError):
+            paired_bootstrap_change([1.0, 2.0], [2.0, 4.0], [42, 42])
+        with self.assertRaises(ValueError):
+            paired_bootstrap_change([1.0, 2.0], [2.0, 4.0], [True, False])
+        with self.assertRaises(ValueError):
+            paired_bootstrap_change([1.0, 2.0], [2.0, 4.0], [0, 1], rng_seed=True)
+        curves = {case_name(s, d): np.array([[1.0, 2.0], [2.0, 3.0]]) for s, d in CSI_MODES}
+        with self.assertRaises(ValueError):
+            srs_quantile_changes(curves, seeds=[42, 42])
+        with self.assertRaises(ValueError):
+            srs_quantile_changes(curves, rng_seed=False)
+        bool_curves = dict(curves)
+        bool_curves[case_name("ice", "ice")] = np.array([[True, False], [False, True]])
+        with self.assertRaises(ValueError):
+            srs_quantile_changes(bool_curves)
+
 
 if __name__ == "__main__":
     unittest.main()

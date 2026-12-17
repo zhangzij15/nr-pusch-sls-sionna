@@ -254,7 +254,7 @@ class SoundingReceiverTest(unittest.TestCase):
             overlapping_noise_roots((65, 65, 65, 65, 13), 3, 4, True, 1, "cpu")
 
     def test_estimate_sounding_c64_1e20_avoids_inf_times_zero_nan(self):
-        devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+        devices = ["cpu", "cuda:0"] if (torch.cuda.is_available() and torch.cuda.device_count() > 0) else ["cpu"]
         for dev in devices:
             rng = torch.Generator(device=dev).manual_seed(2026)
             for n_stat in (8, 20):

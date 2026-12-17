@@ -1012,6 +1012,127 @@ class ApiAndCliTest(unittest.TestCase):
                     cli_main(bad_argv)
                 self.assertEqual(ctx.exception.code, 2)
 
+    def test_round4_zero_visible_gpus_windows_paths_cli_cascades_and_traffic_case_hardening(self):
+        import importlib.util
+        import numpy as np
+        from sls.config import SimConfig
+        from sls.engine import TrafficCase
+
+        script_path = REPO_ROOT / "tools" / "calibrate_r19_edge_bler.py"
+        spec = importlib.util.spec_from_file_location("calibrate_r19_edge_bler_r4", script_path)
+        cal_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cal_mod)
+
+        # 1. CUDA_VISIBLE_DEVICES="" on Windows + PyTorch reports is_available()==True and device_count()==0.
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "device_count", return_value=0),
+        ):
+            self.assertEqual(resolve_device("auto"), "cpu")
+            self.assertEqual(cal_mod._resolve_device("auto"), "cpu")
+            self.assertEqual(preset_config("smoke").device, "cpu")
+            with self.assertRaisesRegex(ValueError, "out of range"):
+                resolve_device("cuda:0")
+            with self.assertRaisesRegex(ValueError, "out of range"):
+                cal_mod._resolve_device("cuda:0")
+            captured_zero_gpu = []
+            with (
+                tempfile.TemporaryDirectory() as tmp_dev,
+                patch("sls.api.run_simulation", side_effect=lambda c, o, **_k: captured_zero_gpu.append(c) or {}),
+            ):
+                self.assertEqual(cli_main(["--preset", "smoke", "--output", str(Path(tmp_dev) / "out")]), 0)
+            self.assertEqual(captured_zero_gpu[0].device, "cpu")
+
+        # 2. CLI single-flag downward/upward auto-cascades + strict contradiction rejection.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_cli = root / "cli_r4"
+            captured = []
+
+            def fake_run(c, output_dir, **_kwargs):
+                captured.append(c)
+                return {"configuration": {}, "records": [], "summary": {}}
+
+            with patch("sls.api.run_simulation", side_effect=fake_run):
+                for argv in (
+                    ["--preset", "smoke", "--no-pf-admission", "--output", str(out_cli)],
+                    ["--preset", "smoke", "--no-rank1-rescue", "--output", str(out_cli)],
+                    ["--preset", "smoke", "--dmrs-model", "legacy_ls", "--output", str(out_cli)],
+                    ["--preset", "smoke", "--rank-policy", "goodput", "--output", str(out_cli)],
+                    ["--preset", "smoke", "--rank-policy", "headroom", "--output", str(out_cli)],
+                    ["--preset", "high_fidelity", "--no-pf-admission", "--output", str(out_cli)],
+                    ["--preset", "high_fidelity", "--no-rank1-rescue", "--output", str(out_cli)],
+                    ["--preset", "high_fidelity", "--dmrs-model", "legacy_ls", "--output", str(out_cli)],
+                    ["--preset", "high_fidelity", "--rank-policy", "goodput", "--output", str(out_cli)],
+                    ["--preset", "smoke", "--codebook-subset", "partialAndNonCoherent", "--output", str(out_cli)],
+                ):
+                    with self.subTest(argv=argv):
+                        self.assertEqual(cli_main(argv), 0)
+
+            self.assertEqual(
+                (captured[0].pf_admission, captured[0].rank1_rescue, captured[0].mu_irc, captured[0].mu_prediction),
+                (False, False, False, "single_user"),
+            )
+            self.assertEqual(
+                (captured[1].pf_admission, captured[1].rank1_rescue, captured[1].mu_irc, captured[1].mu_prediction),
+                (True, False, False, "single_user"),
+            )
+            self.assertEqual((captured[2].dmrs_model, captured[2].mu_irc), ("legacy_ls", False))
+            self.assertEqual((captured[3].rank_policy, captured[3].mu_irc), ("goodput", False))
+            self.assertEqual((captured[4].rank_policy, captured[4].mu_irc), ("headroom", False))
+            self.assertEqual(
+                (captured[5].pf_admission, captured[5].rank1_rescue, captured[5].mu_irc, captured[5].dmrs_symbols, captured[5].ruu_mode),
+                (False, False, False, 1, "flat"),
+            )
+            self.assertEqual(
+                (captured[9].precoding, captured[9].codebook_subset, captured[9].full_power_mode),
+                ("codebook", "partialAndNonCoherent", "full"),
+            )
+
+            for bad_argv in (
+                ["--preset", "smoke", "--no-pf-admission", "--rank1-rescue"],
+                ["--preset", "smoke", "--no-rank1-rescue", "--mu-irc"],
+                ["--preset", "smoke", "--dmrs-model", "legacy_ls", "--mu-irc"],
+                ["--preset", "smoke", "--rank-policy", "goodput", "--mu-irc"],
+                ["--preset", "smoke", "--precoding", "svd", "--codebook-subset", "nonCoherent"],
+            ):
+                with self.subTest(contradiction=bad_argv), self.assertRaises(SystemExit) as ctx:
+                    cli_main(bad_argv)
+                self.assertEqual(ctx.exception.code, 2)
+
+            # 3. Windows reserved device names & illegal path syntax rejected during preflight BEFORE simulation/read.
+            if os.name == "nt":
+                cfg_cpu = preset_config("smoke", device="cpu", users_per_sector=1, warmup_slots=5, measurement_slots=5)
+                bad_paths = ("CON", "NUL", "AUX", "PRN", "COM1", "LPT1", str(root / "CON.json"), str(root / "bad?name"), "C::bad")
+                with (
+                    patch("sls.api.draw_channel", side_effect=AssertionError("must not draw_channel on invalid path")),
+                    patch("sls.api.simulate", side_effect=AssertionError("must not simulate on invalid path")),
+                ):
+                    for bp in bad_paths:
+                        with self.subTest(api_bad_path=bp), self.assertRaises(ValueError):
+                            run_simulation(cfg_cpu, bp, verbose=False)
+                        with self.subTest(cal_bad_path=bp), self.assertRaises(ValueError):
+                            cal_mod._validate_output_path(bp)
+
+        # 4. TrafficCase accepts CPU/CUDA torch.Tensor and list serving, and rejects bad window or serving range.
+        net = SimConfig(num_rings=0, users_per_sector=1)
+        tc_tensor = TrafficCase("full_buffer", 42, torch.tensor([0, 1, 2]), 0, 5, network=net)
+        tc_list = TrafficCase("full_buffer", 42, [0, 1, 2], 0, 5, network=net)
+        np.testing.assert_array_equal(tc_tensor.mac.sector, tc_list.mac.sector)
+        if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+            tc_cuda = TrafficCase("full_buffer", 42, torch.tensor([0, 1, 2], device="cuda:0"), 0, 5, network=net)
+            np.testing.assert_array_equal(tc_cuda.mac.sector, np.array([0, 1, 2]))
+        for bad_tc in (
+            dict(serving=np.array([0, 1, 2]), start=5, end=5),
+            dict(serving=np.array([0, 1, 2]), start=10, end=5),
+            dict(serving=np.array([0, 1, 2]), start=-1, end=5),
+            dict(serving=np.array([0, 1, 2]), start=True, end=5),
+            dict(serving=np.array([0, 1, 99]), start=0, end=5),
+            dict(serving=[True, False, True], start=0, end=5),
+        ):
+            with self.subTest(bad_tc=bad_tc), self.assertRaises(ValueError):
+                TrafficCase("full_buffer", 42, bad_tc["serving"], bad_tc["start"], bad_tc["end"], network=net)
+
 
 if __name__ == "__main__":
     unittest.main()

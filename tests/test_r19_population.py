@@ -58,7 +58,7 @@ class PopulationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires outdoor_only"):
             R19ExactChannel(43, outdoor_mixed_speeds=True)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "large 256R exact-drop check uses CUDA")
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.device_count() > 0, "large 256R exact-drop check uses CUDA")
     def test_210_user_drop_and_cross_cell_indexing(self):
         device = "cuda:0"
         channel = R19ExactChannel(43, device=device, users_per_sector=10)

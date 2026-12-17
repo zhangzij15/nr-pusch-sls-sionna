@@ -286,7 +286,7 @@ class Phase2CovarianceTest(unittest.TestCase):
         self.assertTrue(torch.equal(ext_excess, ext_clone))
         self.assertNotEqual(s3.cb_version[1, 2], s4.cb_version[1, 2])
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.device_count() > 0, "CUDA required")
     def test_zero_cuda_vram_allocation(self):
         torch.cuda.synchronize()
         before = torch.cuda.memory_allocated()

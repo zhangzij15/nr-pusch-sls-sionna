@@ -8,7 +8,7 @@ import os
 import re
 import tempfile
 from importlib.metadata import version
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import numpy as np
 import torch
@@ -166,7 +166,7 @@ def _resolve_device(device: str) -> str:
         raise ValueError("device must be a non-empty string")
     value = device.strip()
     if value == "auto":
-        return "cuda:0" if torch.cuda.is_available() else "cpu"
+        return "cuda:0" if (torch.cuda.is_available() and torch.cuda.device_count() > 0) else "cpu"
     if value == "cpu":
         return "cpu"
     if value == "cuda":
@@ -182,6 +182,12 @@ def _resolve_device(device: str) -> str:
     if idx >= count:
         raise ValueError(f"CUDA device index {idx} out of range (available: {count})")
     return value
+
+
+_WIN_RESERVED_DEVICE_RE = re.compile(
+    r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\xb9\xb2\xb3]|LPT[1-9\xb9\xb2\xb3])",
+    re.IGNORECASE,
+)
 
 
 def _validate_output_path(raw_output: str | Path) -> Path:
@@ -200,6 +206,21 @@ def _validate_output_path(raw_output: str | Path) -> Path:
     tail = re.split(r"[/\\]", raw_str)[-1]
     if tail in ("", ".", ".."):
         raise ValueError(f"--output must be a file path, not a directory: {raw_str}")
+    if os.name == "nt":
+        if any(ord(ch) < 32 for ch in raw_str):
+            raise ValueError("--output must not contain ASCII control characters")
+        win_path = PureWindowsPath(raw_str)
+        components = win_path.parts[1:] if (win_path.drive or win_path.root) else win_path.parts
+        for comp in components:
+            if comp in ("", ".", ".."):
+                continue
+            if any(ch in '<>:"|?*' for ch in comp):
+                raise ValueError(f"Invalid Windows path component {comp!r} in --output: {raw_str!r}")
+            if comp[-1] in (" ", "."):
+                raise ValueError(f"Windows path component {comp!r} must not end with a space or period")
+            stem = comp.split(".", 1)[0].rstrip(" .")
+            if _WIN_RESERVED_DEVICE_RE.fullmatch(stem):
+                raise ValueError(f"Reserved Windows device name {comp!r} is not allowed in --output: {raw_str!r}")
     path = Path(raw_str)
     try:
         exists = path.exists()
@@ -207,6 +228,8 @@ def _validate_output_path(raw_output: str | Path) -> Path:
         raise ValueError(f"Invalid --output path {raw_str!r}: {exc}") from exc
     if exists and path.is_dir():
         raise ValueError(f"--output path is a directory, not a file: {path}")
+    if exists and not path.is_file():
+        raise ValueError(f"--output path exists and is not a regular file: {path}")
     for parent in path.parents:
         try:
             p_exists = parent.exists()

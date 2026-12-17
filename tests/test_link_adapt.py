@@ -240,3 +240,25 @@ class LinkAdaptationTests(unittest.TestCase):
             la.select_first(sinr, alloc, torch.tensor([True, False]))
         with self.assertRaises(ValueError):
             la.retransmission(sinr, alloc, torch.tensor([5, 5]), previous_tbler=torch.tensor([True, True]))
+
+        # OuterLoop.update rejects torch.bool and floating-point ACK tensors.
+        from sls.config import SimConfig
+        from sls.link_adapt import OuterLoop
+
+        ol = OuterLoop(SimConfig(num_rings=0, users_per_sector=1))
+        for bad_ack in (
+            torch.tensor([True, False, True]),
+            torch.tensor([1.0, 0.0, -1.0]),
+            [1, 0, -1],
+        ):
+            with self.subTest(bad_ack=type(bad_ack).__name__), self.assertRaises(ValueError):
+                ol.update(bad_ack)
+
+        # LinkAdapter.first_transmission rejects non-1D or non-boolean admitted masks (no silent (N, N) broadcast).
+        for bad_adm in (
+            torch.tensor([[True], [False]]),
+            torch.tensor([1, 0]),
+            [True, False],
+        ):
+            with self.subTest(bad_adm=str(bad_adm)), self.assertRaises(ValueError):
+                la.first_transmission(sinr, alloc, admitted=bad_adm)

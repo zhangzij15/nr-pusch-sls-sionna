@@ -17,7 +17,7 @@ from sls.r19_srs import estimate_sounding
 from sls.r19_srs_pilots import full_hop_filters
 
 
-CUDA_AVAILABLE = torch.cuda.is_available()
+CUDA_AVAILABLE = torch.cuda.is_available() and torch.cuda.device_count() > 0
 
 
 def _dense_dmrs_reference(ch, cells, users, bands, beams, slot, pilots, sym_tuple):

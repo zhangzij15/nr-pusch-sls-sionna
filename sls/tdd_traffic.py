@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from numbers import Integral
 from typing import Protocol, runtime_checkable
 
+import numpy as np
 import torch
 
 
@@ -37,10 +38,16 @@ class TrafficModel(Protocol):
 
 class FullBufferTraffic:
     def __init__(self, num_users: int):
-        self._active = torch.ones(num_users, dtype=torch.bool)
+        if isinstance(num_users, (bool, np.bool_)) or not isinstance(num_users, (int, np.integer, Integral)):
+            raise ValueError("num_users must be a non-negative integer")
+        n = int(num_users)
+        if n < 0:
+            raise ValueError("num_users must be a non-negative integer")
+        self._active = torch.ones(n, dtype=torch.bool)
 
     def step_arrivals(self, slot: int) -> None:
-        pass  # Every UE always has a transport block's worth of data.
+        if isinstance(slot, (bool, np.bool_)) or not isinstance(slot, (int, np.integer, Integral)) or int(slot) < 0:
+            raise ValueError("slot must be a non-negative integer")
 
     def active_mask(self):
         return self._active

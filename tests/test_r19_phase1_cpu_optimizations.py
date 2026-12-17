@@ -453,7 +453,7 @@ class Phase1CausalCovarianceTest(unittest.TestCase):
     def test_covariance_cache_0ulp_cpu(self):
         self._run_device_check("cpu")
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.device_count() > 0, "CUDA required")
     def test_covariance_cache_0ulp_cuda(self):
         self._run_device_check("cuda:0")
 
@@ -780,7 +780,7 @@ class Phase1MatchedPredictionTest(unittest.TestCase):
             sched._refresh(rx)
             self.assertEqual(len(sched.owner), 0)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.device_count() > 0, "CUDA required")
     def test_evaluate_groups_and_states_0ulp_cuda(self):
         self._check_evaluate_groups_and_states("cuda:0")
 
@@ -964,7 +964,7 @@ class Phase1FDOCCSchedulerTest(unittest.TestCase):
     def test_fdocc_scheduler_0ulp_cpu(self):
         self._run_fdocc_parity("cpu")
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.device_count() > 0, "CUDA required")
     def test_fdocc_scheduler_0ulp_cuda(self):
         self._run_fdocc_parity("cuda:0")
 

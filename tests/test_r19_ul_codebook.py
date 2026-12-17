@@ -599,7 +599,7 @@ def test_select_tpmi_finite_validation_and_rank_deficient_high_snr_fallback():
 
     from sls.r19_ul_codebook import _mmse_sinr_from_gram
 
-    devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+    devices = ["cpu", "cuda:0"] if (torch.cuda.is_available() and torch.cuda.device_count() > 0) else ["cpu"]
     for dev in devices:
         v_all = torch.full((4,), 0.5, dtype=torch.complex128, device=dev)
         g_all = torch.outer(v_all, v_all.conj()).expand(2, 2, 4, 4).contiguous()
@@ -653,7 +653,7 @@ def test_select_tpmi_finite_validation_and_rank_deficient_high_snr_fallback():
 def test_mmse_sinr_from_gram_c64_overflow_nonfinite_and_rank1_non_pow2():
     from sls.r19_ul_codebook import _mmse_sinr_from_gram
 
-    devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+    devices = ["cpu", "cuda:0"] if (torch.cuda.is_available() and torch.cuda.device_count() > 0) else ["cpu"]
     for dev in devices:
         # 1) complex64 with trace ~ 1e8 preserves +I accuracy instead of becoming singular.
         g_c64 = torch.full((1, 2, 2), 1e8, dtype=torch.complex64, device=dev)

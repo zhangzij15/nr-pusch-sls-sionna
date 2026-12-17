@@ -3,6 +3,30 @@
 import numpy as np
 
 
+def _strict_int(value, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"Trace {name} must be an integer")
+    return int(value)
+
+
+def _offset_array(offset, users: int) -> np.ndarray:
+    if isinstance(offset, (bool, np.bool_)):
+        raise ValueError("Trace OLLA offset must be finite real numbers")
+    if isinstance(offset, (list, tuple)) and any(isinstance(x, (bool, np.bool_)) for x in np.asarray(offset, dtype=object).ravel()):
+        raise ValueError("Trace OLLA offset must be finite real numbers")
+    if hasattr(offset, "detach") and hasattr(offset, "cpu"):
+        raw = offset.detach().cpu().numpy()
+    else:
+        raw = np.asarray(offset)
+    if raw.dtype.kind == "b":
+        raise ValueError("Trace OLLA offset must be finite real numbers")
+    arr = np.asarray(raw, dtype=float)
+    valid_shape = (arr.ndim == 1 and arr.shape == (users,)) or (arr.ndim == 2 and arr.shape[0] == users and arr.shape[1] >= 1)
+    if not valid_shape or not np.isfinite(arr).all():
+        raise ValueError("Trace OLLA offset must be finite per-UE real numbers")
+    return arr
+
+
 class FeedbackTrace:
     def __init__(self, users, start, end, window_slots, slot_seconds, min_mcs=3, *, initial_offset=None):
         if (isinstance(users, (bool, np.bool_)) or not isinstance(users, (int, np.integer))
@@ -12,9 +36,10 @@ class FeedbackTrace:
                 or not isinstance(slot_seconds, (int, float, np.number))
                 or not np.isfinite(float(slot_seconds)) or float(slot_seconds) <= 0.0):
             raise ValueError("Trace requires a positive finite slot duration in seconds")
-        if (isinstance(window_slots, (bool, np.bool_)) or isinstance(start, (bool, np.bool_))
-                or isinstance(end, (bool, np.bool_))
-                or window_slots <= 0 or not 0 <= start < end):
+        start = _strict_int(start, "start")
+        end = _strict_int(end, "end")
+        window_slots = _strict_int(window_slots, "window_slots")
+        if window_slots <= 0 or not 0 <= start < end:
             raise ValueError("Trace requires positive window length and ordered calendar boundaries")
         self.start = start
         self.end = end
@@ -25,7 +50,8 @@ class FeedbackTrace:
         self.windows = []
         self.current = None
         self._last_slot = -1
-        self.offset_state = self._offset_state(np.zeros(users) if initial_offset is None else initial_offset)
+        init_arr = np.zeros(self.users) if initial_offset is None else _offset_array(initial_offset, self.users)
+        self.offset_state = self._offset_state(init_arr)
 
     @staticmethod
     def _offset_state(offset):
@@ -51,13 +77,15 @@ class FeedbackTrace:
             left = right
 
     def begin(self, slot, offset):
-        if isinstance(slot, (bool, np.bool_)) or slot < 0 or slot >= self.end:
+        slot = _strict_int(slot, "slot")
+        if slot < 0 or slot >= self.end:
             raise ValueError(f"Trace slot {slot} out of calendar range [0, {self.end})")
         if slot < self._last_slot:
             raise ValueError(f"Trace slots must be non-decreasing ({slot} < {self._last_slot})")
+        offset_arr = _offset_array(offset, self.users)
         self._last_slot = slot
         if self.current is None or slot >= self.current["end_slot"]:
-            self.offset_state = self._offset_state(offset)
+            self.offset_state = self._offset_state(offset_arr)
             for window in self._new_windows(slot):
                 self.windows.append(window)
                 self.current = window
@@ -105,7 +133,8 @@ class FeedbackTrace:
             counts = w["widths"].setdefault(str(width), np.zeros(3, dtype=np.int64))
             candidate = has_band & (allocated == width)
             counts += [int((candidate & mask).sum()) for mask in (first, bad, rejected)]
-        self.offset_state = self._offset_state(offset)
+        offset_arr = _offset_array(offset, self.users)
+        self.offset_state = self._offset_state(offset_arr)
         w.update(self.offset_state)
 
     def result(self):

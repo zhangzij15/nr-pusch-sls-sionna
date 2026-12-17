@@ -100,7 +100,7 @@ class CausalCovarianceTest(unittest.TestCase):
         self.assertGreaterEqual(torch.linalg.eigvalsh(covariance).min().item(), 1. - 2e-7)
         torch.linalg.cholesky(covariance)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA covariance replay")
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.device_count() > 0, "CUDA covariance replay")
     def test_partial_beam_covariance_cuda_matches_cpu_in_repeated_batches(self):
         directions = np.arange(8)[None]
         # Overlapping beam sets produce equal powers on unseen directions,
@@ -145,9 +145,24 @@ class CausalCovarianceTest(unittest.TestCase):
         history = CausalMuCovariance(1, 1, "cpu")
         dirs = np.arange(8)[None]
         cov = torch.eye(16).expand(1, 2, 16, 16)
-        for bad_slot in (-1, -10):
+        for bad_slot in (-1, -10, float("nan"), float("inf"), 1.5, True, False):
             with self.subTest(bad_slot=bad_slot), self.assertRaises(ValueError):
                 history.observe(bad_slot, [0], [0], dirs, cov)
+        for bad_snap_slot in (float("nan"), float("inf"), 1.5, True, False, -1):
+            with self.subTest(bad_snap_slot=bad_snap_slot), self.assertRaises(ValueError):
+                history.snapshot(bad_snap_slot)
+        for bad_ctor in (
+            (True, 1, "cpu", 160),
+            (1, True, "cpu", 160),
+            (1.5, 1, "cpu", 160),
+            (1, 1, "cpu", True),
+            (1, 1, "cpu", float("nan")),
+        ):
+            with self.subTest(bad_ctor=bad_ctor), self.assertRaises(ValueError):
+                CausalMuCovariance(bad_ctor[0], bad_ctor[1], bad_ctor[2], half_life_slots=bad_ctor[3])
+        nan_cov = torch.full((1, 2, 16, 16), float("nan"), dtype=torch.complex64)
+        with self.assertRaises(ValueError):
+            history.observe(0, [0], [0], dirs, nan_cov)
         self.assertEqual(history.stats()["observed_cell_bands"], 0)
         history.observe(0, [0], [0], dirs, cov)
         self.assertEqual(history.stats()["observed_cell_bands"], 1)

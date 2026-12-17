@@ -6,7 +6,7 @@
     "iterations": 20,
     "sionna": "2.2.1",
     "torch": "2.9.1+cu126",
-    "source_sha256": "8f738aaf419548610ffc5ac8b9fbcf7481b2a1284008eaecaead6ba390609316",
+    "source_sha256": "0cf998565c0a540ef2c1f3b3749530f06f8afa030abed71724589709f1bf994b",
     "procedure": "PUSCH RV0 TB CRC, APP QAM, boxplus-phi BP; 5-point probit boundary fit; disjoint pilot, fit and holdout seeds."
   },
   "curves": [

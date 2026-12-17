@@ -50,13 +50,17 @@ from sls.reporting import (
 )
 
 
+def _cuda_usable() -> bool:
+    return bool(torch.cuda.is_available() and torch.cuda.device_count() > 0)
+
+
 def resolve_device(device: str) -> str:
     """Normalize device strings ('auto', 'cuda', 'cuda:<idx>', 'cpu')."""
     if not isinstance(device, str) or not device.strip():
         raise ValueError("device must be a non-empty string")
     value = device.strip()
     if value == "auto":
-        return "cuda:0" if torch.cuda.is_available() else "cpu"
+        return "cuda:0" if _cuda_usable() else "cpu"
     if value == "cpu":
         return "cpu"
     if value == "cuda":
@@ -388,6 +392,7 @@ def preset_config(name: str, **overrides) -> SimulationConfig:
     if name not in PRESETS:
         raise ValueError(f"Unknown preset {name!r}; available presets: {', '.join(PRESETS)}")
     updates = dict(overrides)
+    updates.setdefault("device", "auto")
     if "only_full" in updates:
         only_full = _require_bool(updates.pop("only_full"), "only_full")
         if "traffic_modes" in updates:
@@ -1681,6 +1686,8 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
     for key, val in mapping.items():
         if val is not None:
             overrides[key] = val
+    if args.device is None:
+        overrides["device"] = "auto"
     if args.no_floor_probe and args.floor_probe_ms is not None:
         parser.error("cannot pass both --floor-probe-ms and --no-floor-probe")
     if args.no_floor_probe:
@@ -1689,11 +1696,18 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
         overrides["floor_probe_ms"] = args.floor_probe_ms
     if args.only_full is not None:
         overrides["traffic_modes"] = ("full_buffer",) if args.only_full else ("full_buffer", "ftp3")
-    if args.channel_model == "four-group":
-        if args.mu_irc is None:
-            overrides["mu_irc"] = False
-        if args.srs_model is None:
-            overrides["srs_model"] = "fixed_nmse"
+    if args.pf_admission is False and args.rank1_rescue is None:
+        overrides["rank1_rescue"] = False
+    if (
+        args.channel_model == "four-group"
+        or args.pf_admission is False
+        or overrides.get("rank1_rescue") is False
+        or args.dmrs_model == "legacy_ls"
+        or (args.rank_policy is not None and args.rank_policy != "capacity")
+    ) and args.mu_irc is None:
+        overrides["mu_irc"] = False
+    if args.channel_model == "four-group" and args.srs_model is None:
+        overrides["srs_model"] = "fixed_nmse"
     eff_mu_irc = overrides.get("mu_irc")
     eff_srs_model = overrides.get("srs_model")
     if (eff_mu_irc is False or eff_srs_model == "fixed_nmse") and args.mu_prediction is None:
@@ -1711,8 +1725,11 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
             overrides["codebook_subset"] = "fullyAndPartialAndNonCoherent"
         if args.full_power_mode is None:
             overrides["full_power_mode"] = "full"
-    elif args.codebook_subset == "fullyAndPartialAndNonCoherent" and args.full_power_mode is None:
-        overrides["full_power_mode"] = "full"
+    else:
+        if args.codebook_subset in ("partialAndNonCoherent", "nonCoherent") and args.precoding is None:
+            overrides["precoding"] = "codebook"
+        if args.codebook_subset == "fullyAndPartialAndNonCoherent" and args.full_power_mode is None:
+            overrides["full_power_mode"] = "full"
     if args.outdoor_only is False and args.outdoor_mixed_speeds is None:
         overrides["outdoor_mixed_speeds"] = False
 

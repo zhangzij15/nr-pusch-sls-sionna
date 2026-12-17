@@ -796,8 +796,11 @@ class Receiver:
     @torch.inference_mode()
     def update_srs(self, calendar_slot):
         """Release reports after their configured delay; advance the absolute 80 ms clock."""
-        if calendar_slot < self._last_slot:
-            raise ValueError("SRS time must be nondecreasing")
+        if isinstance(calendar_slot, (bool, np.bool_)) or not isinstance(calendar_slot, (int, np.integer)):
+            raise ValueError("calendar_slot must be a non-negative integer")
+        calendar_slot = int(calendar_slot)
+        if calendar_slot < 0 or calendar_slot < self._last_slot:
+            raise ValueError("SRS time must be a non-negative, nondecreasing integer")
         self._last_slot = calendar_slot
         if self.users == 0:
             while self.next_sound + self.delay <= calendar_slot:
@@ -1059,6 +1062,9 @@ class Receiver:
     @torch.inference_mode()
     def physical(self, slot, band_by_ue, ranks, airtime_mask=None, dmrs_port_start=None, *,
                  modulation_order=2, sample_symbols=None, whole_slot=False):
+        if isinstance(slot, (bool, np.bool_)) or not isinstance(slot, (int, np.integer)) or int(slot) < 0:
+            raise ValueError("slot must be a non-negative integer")
+        slot = int(slot)
         bands = _as_int_index_array(band_by_ue, "band_by_ue")
         ranks = _as_int_index_array(ranks, "ranks")
         if bands.shape != (self.users,) or ranks.shape != bands.shape:
@@ -1067,7 +1073,19 @@ class Receiver:
             raise ValueError("Expected a valid band (-1 for idle) and rank 0 through 4")
         scheduled = (bands >= 0) & (ranks > 0)
         if airtime_mask is not None:
-            scheduled &= np.asarray(airtime_mask,dtype=bool)
+            if isinstance(airtime_mask, torch.Tensor):
+                if airtime_mask.dtype != torch.bool or airtime_mask.shape != (self.users,):
+                    raise ValueError("airtime_mask must be a per-UE boolean mask")
+                mask_np = airtime_mask.detach().cpu().numpy()
+            else:
+                if isinstance(airtime_mask, (list, tuple)) and not all(
+                    isinstance(x, (bool, np.bool_)) for x in airtime_mask
+                ):
+                    raise ValueError("airtime_mask must be a per-UE boolean mask")
+                mask_np = np.asarray(airtime_mask)
+                if mask_np.dtype.kind != "b" or mask_np.shape != (self.users,):
+                    raise ValueError("airtime_mask must be a per-UE boolean mask")
+            scheduled &= mask_np
         act = np.where(scheduled)[0]
         if self.mu_irc:
             from .r19_mu_radio import receive_mu

@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from sls.config import SimConfig
-from sls.harq import HarqManager
+from sls.harq import HarqManager, _serving_sector_array
 from sls.link_adapt import LinkResult
 from sls.traffic import FTP3Traffic, FullBufferSource
 
@@ -293,7 +293,11 @@ class TrafficCase:
     ):
         from sls.r19_dmrs import slot_data_layout
 
+        if not _is_strict_int(start) or not _is_strict_int(end) or int(start) < 0 or int(end) <= int(start):
+            raise ValueError("measurement window requires integer boundaries with 0 <= start < end")
+        start, end = int(start), int(end)
         cfg = replace(network, traffic=name, seed=seed)
+        serving_np = _serving_sector_array(serving, cfg.num_users, cfg.num_sectors)
         self.data_symbols, _ = slot_data_layout(dmrs_symbols)
         self.dmrs_symbols = dmrs_symbols
         if dmrs_symbols == 2 and not (mu_irc and matched_mu and cfg.re_per_prb == 144):
@@ -305,9 +309,9 @@ class TrafficCase:
             else FullBufferSource(cfg.num_users)
         )
         # A MAC resource index addresses a full scheduling band, not a PRB.
-        self.mac = HarqManager(replace(cfg, num_prbs=len(BANDS)), torch.from_numpy(serving.copy()))
-        groups = [np.flatnonzero(serving == s) for s in range(cfg.num_sectors)]
-        self.members = np.full((len(groups), max(map(len, groups))), -1, dtype=int)
+        self.mac = HarqManager(replace(cfg, num_prbs=len(BANDS)), torch.from_numpy(serving_np))
+        groups = [np.flatnonzero(serving_np == s) for s in range(cfg.num_sectors)]
+        self.members = np.full((len(groups), max(map(len, groups), default=0)), -1, dtype=int)
         for cell, group in enumerate(groups):
             self.members[cell, : len(group)] = group
         self.present = (self.members >= 0)[:, :, None]

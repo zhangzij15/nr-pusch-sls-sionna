@@ -266,7 +266,7 @@ class ReceiverTest(unittest.TestCase):
                 rx.physical(809, [0, 1, 2], bad_r)
 
         # estimate_sounding empty batch (n = 0) works on CPU (and CUDA if available).
-        for dev in (["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]):
+        for dev in (["cpu", "cuda:0"] if (torch.cuda.is_available() and torch.cuda.device_count() > 0) else ["cpu"]):
             h_empty, u_empty = estimate_sounding(
                 torch.zeros((0, 256, 20), dtype=torch.complex64, device=dev),
                 torch.ones((0, 2), dtype=torch.float32, device=dev),
@@ -279,7 +279,7 @@ class ReceiverTest(unittest.TestCase):
     def test_mmse_gram_stream_cholesky_and_irc_extreme_rank_deficient_cpu_and_cuda(self):
         from sls.r19_receiver import _mmse_sinr_from_gram, _stream_cholesky
 
-        devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+        devices = ["cpu", "cuda:0"] if (torch.cuda.is_available() and torch.cuda.device_count() > 0) else ["cpu"]
         for dev in devices:
             # 1) _mmse_sinr_from_gram: c64 +I retention, 1e308 sym, NaN/Inf guard, rank-1 non-pow2.
             g_c64 = torch.full((1, 2, 2), 1e8, dtype=torch.complex64, device=dev)
@@ -368,6 +368,32 @@ class ReceiverTest(unittest.TestCase):
             bad_radio.pathloss_db = torch.tensor([110.0, bad_pl, 110.0])
             with self.subTest(bad_pl=bad_pl), self.assertRaises(ValueError):
                 Receiver(bad_radio, device="cpu")
+
+        # update_srs and physical reject NaN/bool/negative slots and non-bool/wrong-shape airtime_mask,
+        # while accepting CPU/CUDA boolean torch.Tensor airtime_mask.
+        rx_guard = Receiver(radio, device="cpu")
+        for bad_slot in (float("nan"), float("inf"), True, False, -1, 1.5):
+            with self.subTest(update_srs_slot=bad_slot), self.assertRaises(ValueError):
+                rx_guard.update_srs(bad_slot)
+        rx_guard.update_srs(10)
+        idle_bands = np.full(rx_guard.users, -1, dtype=int)
+        zero_ranks = np.zeros(rx_guard.users, dtype=int)
+        for bad_phys_slot in (float("nan"), True, False, -5, 2.5):
+            with self.subTest(phys_slot=bad_phys_slot), self.assertRaises(ValueError):
+                rx_guard.physical(bad_phys_slot, idle_bands, zero_ranks)
+        for bad_mask in (
+            np.ones((rx_guard.users, 1), dtype=bool),
+            np.ones(rx_guard.users, dtype=float),
+            [1, 0, 1][:rx_guard.users],
+            torch.ones(rx_guard.users, dtype=torch.int64),
+        ):
+            with self.subTest(bad_mask=str(type(bad_mask))), self.assertRaises(ValueError):
+                rx_guard.physical(10, idle_bands, zero_ranks, airtime_mask=bad_mask)
+        cpu_mask = torch.ones(rx_guard.users, dtype=torch.bool)
+        self.assertEqual(rx_guard.physical(10, idle_bands, zero_ranks, airtime_mask=cpu_mask).shape, (rx_guard.users, 2, 4))
+        if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+            gpu_mask = torch.ones(rx_guard.users, dtype=torch.bool, device="cuda:0")
+            self.assertEqual(rx_guard.physical(10, idle_bands, zero_ranks, airtime_mask=gpu_mask).shape, (rx_guard.users, 2, 4))
 
 
 if __name__ == "__main__":

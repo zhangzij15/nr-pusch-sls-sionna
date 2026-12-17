@@ -18,9 +18,14 @@ def _has_bool_item(value):
 
 
 def _validate_olla_offsets(offsets, expected_rows, *, min_cols=6, allow_2d=True):
-    if _has_bool_item(offsets):
-        raise ValueError("pass finite OLLA offsets in dB")
-    raw = np.asarray(offsets)
+    if isinstance(offsets, torch.Tensor):
+        if offsets.dtype == torch.bool or offsets.is_complex():
+            raise ValueError("pass finite OLLA offsets in dB")
+        raw = offsets.detach().cpu().numpy()
+    else:
+        if _has_bool_item(offsets):
+            raise ValueError("pass finite OLLA offsets in dB")
+        raw = np.asarray(offsets)
     if raw.dtype.kind == "b":
         raise ValueError("pass finite OLLA offsets in dB")
     arr = np.asarray(raw, dtype=float)
@@ -34,6 +39,12 @@ def _validate_olla_offsets(offsets, expected_rows, *, min_cols=6, allow_2d=True)
 def _validate_floor_probe(probe, n_users):
     if probe is None:
         return None
+    if isinstance(probe, torch.Tensor):
+        if probe.dtype != torch.bool or probe.shape != (n_users,):
+            raise ValueError("pass one boolean floor_probe flag per UE")
+        return probe.detach().cpu().numpy()
+    if isinstance(probe, (list, tuple)) and not all(isinstance(x, (bool, np.bool_)) for x in probe):
+        raise ValueError("pass one boolean floor_probe flag per UE")
     arr = np.asarray(probe)
     if arr.shape != (n_users,) or arr.dtype.kind != "b":
         raise ValueError("pass one boolean floor_probe flag per UE")

@@ -341,6 +341,25 @@ class FrozenMuCovariance:
         return self._lookup_unchecked(cells_np, bands_np, dirs_np)
 
 
+def _strict_int_value(value, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer")
+    return int(value)
+
+
+def _strict_int_array(values, name: str) -> np.ndarray:
+    if isinstance(values, torch.Tensor):
+        if values.dtype == torch.bool or values.is_floating_point() or values.is_complex():
+            raise ValueError(f"{name} must contain integers")
+        return values.detach().cpu().numpy().astype(np.int64, copy=False)
+    if isinstance(values, (bool, np.bool_)):
+        raise ValueError(f"{name} must contain integers")
+    raw = np.asarray(values)
+    if raw.dtype.kind not in "iu":
+        raise ValueError(f"{name} must contain integers")
+    return raw.astype(np.int64, copy=False)
+
+
 class CausalMuCovariance:
     """Combine partial measured covariance matrices in common DFT coordinates.
 
@@ -352,9 +371,16 @@ class CausalMuCovariance:
     the mean observed excess power of the same sector, band and frequency.
     """
     def __init__(self, cells, bands, device, *, half_life_slots=160):
-        if cells < 1 or bands < 1 or not math.isfinite(half_life_slots) or half_life_slots <= 0:
+        cells = _strict_int_value(cells, "cells")
+        bands = _strict_int_value(bands, "bands")
+        if (isinstance(half_life_slots, (bool, np.bool_))
+                or not isinstance(half_life_slots, (int, float, np.number))
+                or not math.isfinite(float(half_life_slots))
+                or float(half_life_slots) <= 0):
             raise ValueError("A positive number of cells, bands and a positive covariance half-life are required")
-        self.cells, self.bands, self.device = int(cells), int(bands), torch.device(device)
+        if cells < 1 or bands < 1:
+            raise ValueError("A positive number of cells, bands and a positive covariance half-life are required")
+        self.cells, self.bands, self.device = cells, bands, torch.device(device)
         self.half_life_slots = float(half_life_slots)
         self._epoch = self._last_slot = self._forecast_slot = -1
         n_groups = self.cells * self.bands
@@ -390,14 +416,20 @@ class CausalMuCovariance:
     @torch.inference_mode()
     def observe(self, slot, cells, bands, directions, covariance):
         """Insert each completed cell/band once, including if physical reception is replayed."""
+        slot = _strict_int_value(slot, "slot")
         if slot < 0 or slot < self._last_slot or slot < self._forecast_slot:
             raise ValueError("PUSCH covariance observations must follow the radio calendar")
-        cells, bands, directions = (np.asarray(x, dtype=np.int64) for x in (cells, bands, directions))
+        cells, bands, directions = (
+            _strict_int_array(cells, "cells"),
+            _strict_int_array(bands, "bands"),
+            _strict_int_array(directions, "directions"),
+        )
         if (cells.ndim != 1 or bands.shape != cells.shape or directions.shape != (len(cells), 8)
                 or covariance.shape != (len(cells), 2, 16, 16)):
             raise ValueError("Expected one dual-frequency 16-dimensional estimate per occupied cell/band")
         group = cells * self.bands + bands
         if (np.any(bands < 0) or np.any(bands >= self.bands)
+                or np.any(cells < 0) or np.any(cells >= self.cells)
                 or np.any(group < 0) or np.any(group >= self._seen.size)
                 or np.any(directions < 0) or np.any(directions >= _DIRECTIONS)
                 or np.any(np.diff(np.sort(directions, axis=-1), axis=-1) == 0)
@@ -418,6 +450,8 @@ class CausalMuCovariance:
                 cov = covariance.detach().to(device="cpu", dtype=torch.complex64)
             else:
                 cov = torch.as_tensor(covariance, dtype=torch.complex64)
+        if not torch.isfinite(cov).all():
+            raise ValueError("PUSCH covariance observations must be finite")
         group_ids = torch.from_numpy(np.ascontiguousarray(group, dtype=np.int64))
         dirs = torch.from_numpy(np.ascontiguousarray(directions, dtype=np.int64))
         ports = _port_indices(dirs)
@@ -448,6 +482,7 @@ class CausalMuCovariance:
     @torch.inference_mode()
     def snapshot(self, slot):
         """Freeze causal history for a table refresh; the current grant cannot train itself."""
+        slot = _strict_int_value(slot, "slot")
         if slot <= self._last_slot or slot < self._forecast_slot:
             raise ValueError("Use only PUSCH measurements strictly earlier than the prediction time")
         self._forecast_slot = slot

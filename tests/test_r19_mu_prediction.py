@@ -332,6 +332,43 @@ class MatchedPredictionTest(unittest.TestCase):
                     self.assertTrue(torch.isfinite(got).all())
                     torch.testing.assert_close(got, expected_asym, rtol=1e-6, atol=1e-6)
 
+    def test_strict_constructor_publish_and_advance_guards(self):
+        for bad_kw in (
+            dict(dmrs_symbols=True),
+            dict(dmrs_symbols=1.0),
+            dict(carrier_hz=True),
+            dict(speed_kmh=[True, False, True]),
+        ):
+            with self.subTest(bad_kw=bad_kw), self.assertRaises(ValueError):
+                MatchedPrediction([0, 0, 0], [65, 13], "cpu", **bad_kw)
+        for bad_serv in ([True, False], [-1, 0]):
+            with self.subTest(bad_serv=bad_serv), self.assertRaises(ValueError):
+                MatchedPrediction(bad_serv, [65, 13], "cpu")
+        for bad_bands in ([True, True], [0, 13], []):
+            with self.subTest(bad_bands=bad_bands), self.assertRaises(ValueError):
+                MatchedPrediction([0, 0], bad_bands, "cpu")
+
+        pred = MatchedPrediction([0, 0, 0], [65, 13], "cpu", speed_kmh=30.0)
+        energy = sounding_beam_energy(self.h[:1]).numpy()
+        for bad_ids, bad_b, bad_slot in (
+            ([-1], [0], 0),
+            ([0], [-1], 0),
+            ([3], [0], 0),
+            ([0], [2], 0),
+            ([True], [0], 0),
+            ([0], [False], 0),
+            ([0], [0], -1),
+            ([0], [0], True),
+            ([0], [0], float("nan")),
+        ):
+            with self.subTest(ids=bad_ids, bands=bad_b, slot=bad_slot), self.assertRaises(ValueError):
+                pred.publish(bad_ids, bad_b, self.h[:1], self.beams[:1], energy, [5.0], bad_slot, covariance=self.r)
+        self.assertIsNone(pred._rank_mode)
+        self.assertFalse(pred._dirs_valid.any())
+        for bad_adv in (float("nan"), float("inf"), -1, True, 1.5):
+            with self.subTest(bad_adv=bad_adv), self.assertRaises(ValueError):
+                pred.advance(bad_adv)
+
 
 if __name__ == "__main__":
     unittest.main()

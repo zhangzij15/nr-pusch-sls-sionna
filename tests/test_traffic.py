@@ -179,6 +179,69 @@ class FTPModelTest(unittest.TestCase):
         self.assertEqual(TDDPattern.build("UUDDS", 3), TDDPattern(6, [0, 1, 5]))
         self.assertEqual(TDDPattern.build("UUDDS", 4), TDDPattern(10, [0, 1, 5, 6]))
 
+    def test_traffic_and_harq_nan_bool_and_serving_tensor_guards(self):
+        import torch
+        from sls.config import SimConfig
+        from sls.harq import HarqManager
+        from sls.tdd_traffic import FullBufferTraffic
+
+        for bad_users in (True, False, -1, 1.5, "3"):
+            with self.subTest(bad_users=bad_users):
+                with self.assertRaises(ValueError):
+                    FullBufferTraffic(bad_users)
+                with self.assertRaises(ValueError):
+                    FullBufferSource(bad_users)
+        self.assertEqual(tuple(FullBufferTraffic(0).active_mask().shape), (0,))
+
+        fb = FullBufferSource(2)
+        for bad_slot in (True, False, -1, 1.5, float("nan")):
+            with self.subTest(fb_bad_slot=bad_slot), self.assertRaises(ValueError):
+                fb.step_arrivals(bad_slot)
+        tok_fb = fb.reserve(0, 100)
+        for bad_end in (True, -1, float("nan")):
+            with self.subTest(fb_bad_end=bad_end), self.assertRaises(ValueError):
+                fb.confirm(tok_fb, bad_end)
+        fb.confirm(tok_fb, 1)
+
+        cfg = SimConfig(num_rings=0, users_per_sector=1, ftp_lambda_per_ue=10_000.0)
+        for bad_cohort in ((10, 5), (True, 5), (0, False), (-1, 5), (0, 5, 10), "05"):
+            with self.subTest(bad_cohort=bad_cohort), self.assertRaises(ValueError):
+                FTP3Traffic(cfg, seed=42, cohort_slots=bad_cohort)
+        with self.assertRaises(ValueError):
+            FTP3Traffic(cfg, seed=True)
+
+        ftp = FTP3Traffic(cfg, seed=42, cohort_slots=(0, 10))
+        for bad_slot in (True, False, -1, 1.5, float("nan")):
+            with self.subTest(ftp_bad_slot=bad_slot), self.assertRaises(ValueError):
+                ftp.step_arrivals(bad_slot)
+        ftp.step_arrivals(0)
+        ue = int(np.flatnonzero(ftp.available_bits > 0)[0])
+        tok = ftp.reserve(ue, 10**9)
+        for bad_end in (float("nan"), float("inf"), True, False, -1, 1.5):
+            with self.subTest(ftp_bad_end=bad_end), self.assertRaises(ValueError):
+                ftp.confirm(tok, bad_end)
+        self.assertEqual(ftp.report()["completed_files"], 0)
+        ftp.confirm(tok, 1)
+        self.assertGreater(ftp.report()["completed_files"], 0)
+
+        # HarqManager accepts CPU/CUDA torch.Tensor, ndarray, and list serving, and rejects NaN/bool ul_index.
+        hm_np = HarqManager(cfg, np.array([0, 1, 2]))
+        hm_list = HarqManager(cfg, [0, 1, 2])
+        np.testing.assert_array_equal(hm_np.sector, hm_list.sector)
+        if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+            hm_cuda = HarqManager(cfg, torch.tensor([0, 1, 2], device="cuda:0"))
+            np.testing.assert_array_equal(hm_cuda.sector, np.array([0, 1, 2]))
+        for bad_serv in ([0, 1, 99], [True, False, True], np.array([0.0, 1.0, 2.0]), [0, 1]):
+            with self.subTest(bad_serv=bad_serv), self.assertRaises(ValueError):
+                HarqManager(cfg, bad_serv)
+        active = torch.tensor([True, False, False])
+        for bad_ul in (True, False, -1, 1.5, float("nan")):
+            with self.subTest(harq_bad_ul=bad_ul):
+                with self.assertRaises(ValueError):
+                    hm_np.advance(bad_ul, fb)
+                with self.assertRaises(ValueError):
+                    hm_np.plan(bad_ul, active)
+
 
 if __name__ == "__main__":
     unittest.main()
