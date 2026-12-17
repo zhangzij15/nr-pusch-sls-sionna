@@ -347,6 +347,48 @@ class MultiuserIrcTest(unittest.TestCase):
         self.assertTrue(torch.equal(diag_multi["matched_ice_sinr"][0, :, 2:, :], torch.zeros((2, 2, 2))))
         self.assertTrue(torch.equal(diag_multi["matched_rce_sinr"][0, :, 2:, :], torch.zeros((2, 2, 2))))
 
+    def test_covariance_from_snapshots_rejects_nonfinite_and_handles_c64_1e20_overflow(self):
+        devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devices:
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                s_bad = torch.ones((2, 4, 8), dtype=torch.complex64, device=dev)
+                s_bad[0, 1, 2] = complex(bad, 0.0)
+                with self.subTest(dev=dev, bad_real=bad), self.assertRaises(ValueError):
+                    covariance_from_snapshots(s_bad, strata=2)
+                s_bad_i = torch.ones((2, 4, 8), dtype=torch.complex64, device=dev)
+                s_bad_i[0, 1, 2] = complex(0.0, bad)
+                with self.subTest(dev=dev, bad_imag=bad), self.assertRaises(ValueError):
+                    covariance_from_snapshots(s_bad_i, strata=2)
+
+            rng = torch.Generator(device=dev).manual_seed(71)
+            for strata in (1, 2):
+                s_huge = torch.randn((2, 4, 8), dtype=torch.complex64, device=dev, generator=rng) * 1e20
+                cov, wt, raw = covariance_from_snapshots(s_huge, strata=strata, return_sample=True)
+                self.assertTrue(torch.isfinite(cov.real).all() and torch.isfinite(cov.imag).all())
+                self.assertTrue(torch.isfinite(raw.real).all() and torch.isfinite(raw.imag).all())
+                self.assertTrue(torch.isfinite(wt).all() and (wt >= 0).all() and (wt <= 1).all())
+                self.assertTrue((torch.linalg.eigvalsh(cov)[..., 0] >= 1.0 - 1e-6).all())
+
+                s_100 = torch.randn((2, 4, 8), dtype=torch.complex128, device=dev, generator=rng) * 1e100
+                cov100, wt100 = covariance_from_snapshots(s_100, strata=strata)
+                self.assertTrue(torch.isfinite(cov100.real).all() and torch.isfinite(cov100.imag).all())
+                self.assertTrue(torch.isfinite(wt100).all())
+
+    def test_mu_pusch_sinr_empty_secondary_tuple_and_bool_dmrs_symbols(self):
+        rng = torch.Generator().manual_seed(505)
+        local = torch.randn((1, 2, 8, 4), dtype=torch.complex64, generator=rng)
+        ext = torch.zeros_like(local)
+        mask = torch.tensor([[True, True, False, False]])
+        base = mu_pusch_sinr(local, ext, mask, [0], [0], band_prbs=(9,), slot=4, seed=11,
+                             dmrs_csi="rce", num_cells=1, secondary_data=None)
+        empty_tup = mu_pusch_sinr(local, ext, mask, [0], [0], band_prbs=(9,), slot=4, seed=11,
+                                  dmrs_csi="rce", num_cells=1, secondary_data=())
+        torch.testing.assert_close(empty_tup, base)
+        for bad_dmrs in (True, False, 0, 3, 1.0):
+            with self.subTest(dmrs_symbols=bad_dmrs), self.assertRaises(ValueError):
+                mu_pusch_sinr(local, ext, mask, [0], [0], band_prbs=(9,), slot=4, seed=11,
+                              dmrs_csi="rce", num_cells=1, dmrs_symbols=bad_dmrs)
+
 
 if __name__ == "__main__":
     unittest.main()

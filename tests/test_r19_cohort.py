@@ -238,6 +238,91 @@ class MeasurementCohortTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PF admission"):
             TrafficCase("full_buffer", 42, np.arange(3), 0, 20, cfg,
                         pf_admission=False, mu_irc=True, matched_mu=True)
+        with self.assertRaisesRegex(ValueError, "MU-IRC"):
+            TrafficCase("full_buffer", 42, np.arange(3), 0, 20, cfg,
+                        pf_admission=True, mu_irc=False, matched_mu=True)
+
+    def test_resumable_seed_rejects_bool_poisoned_fields_and_ue_bits(self):
+        import copy
+        from pathlib import Path
+        import tempfile
+        from sls.engine import resumable_seed, save_json
+        from sls.reporting import seed_payload_sha256
+
+        sig = ["h" * 64, 0, 2000, "cpu", "exact", 1, -90.0, 0.8, "capacity", True, "nr_ls", "power=17,nf=5",
+               "srs-ice", "dmrs-ice"]
+        base_row = {
+            "seed": 1,
+            "signature": copy.deepcopy(sig),
+            "srs_csi": "ice",
+            "dmrs_csi": "ice",
+            "srs_model": "pilot_ls",
+            "dmrs_symbols": 1,
+            "warmup_seconds": 0.0,
+            "measurement_seconds": 1.0,
+            "device": "cpu",
+            "runtime_seconds": 0.5,
+            "drop_fingerprint_sha256": "a" * 64,
+            "channel": {"seed": 1, "users": 2},
+            "ue_metadata": {"speed_kmh": [3, 30]},
+            "cases": {
+                "full_buffer": {
+                    "ue_bits": [100, 200],
+                    "radio_counts": [],
+                    "ue_attempt_rank_counts": [[0, 0, 0, 0], [0, 0, 0, 0]],
+                },
+            },
+        }
+        base_row["payload_sha256"] = seed_payload_sha256(base_row)
+
+        def check(row, *, only_full=True, signature=sig, num_users=2):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp) / "seed.json"
+                save_json(p, row)
+                return resumable_seed(
+                    p, 1, signature, "ice", "ice", "pilot_ls",
+                    only_full=only_full, num_users=num_users, dmrs_symbols=1,
+                )
+
+        self.assertIsNotNone(check(base_row))
+
+        poison_cases = [
+            ("seed_bool", lambda r: r.__setitem__("seed", True)),
+            ("channel_seed_bool", lambda r: r["channel"].__setitem__("seed", True)),
+            ("dmrs_symbols_bool", lambda r: r.__setitem__("dmrs_symbols", True)),
+            ("warmup_seconds_bool", lambda r: r.__setitem__("warmup_seconds", False)),
+            ("measurement_seconds_bool", lambda r: r.__setitem__("measurement_seconds", True)),
+            ("runtime_seconds_bool", lambda r: r.__setitem__("runtime_seconds", True)),
+            ("sig_int_as_bool", lambda r: r["signature"].__setitem__(5, True)),
+            ("sig_bool_as_int", lambda r: r["signature"].__setitem__(9, 1)),
+            ("ue_bits_mixed_bool", lambda r: r["cases"]["full_buffer"].__setitem__("ue_bits", [True, 200])),
+            ("ue_bits_all_bool", lambda r: r["cases"]["full_buffer"].__setitem__("ue_bits", [False, True])),
+        ]
+        for label, mutate in poison_cases:
+            with self.subTest(case=label):
+                bad = copy.deepcopy(base_row)
+                mutate(bad)
+                bad["payload_sha256"] = seed_payload_sha256(bad)
+                self.assertIsNone(check(bad))
+
+        # Dual-traffic ftp3 bool poisoning in ue_bits and ue_arrived_bits must also miss cache.
+        sig_dual = copy.deepcopy(sig)
+        sig_dual[9] = False
+        dual = copy.deepcopy(base_row)
+        dual["signature"] = copy.deepcopy(sig_dual)
+        dual["cases"]["ftp3"] = {
+            "ue_bits": [50, 100],
+            "ue_arrived_bits": [100, 200],
+            "radio_counts": [],
+        }
+        dual["payload_sha256"] = seed_payload_sha256(dual)
+        self.assertIsNotNone(check(dual, only_full=False, signature=sig_dual))
+        for field in ("ue_bits", "ue_arrived_bits"):
+            with self.subTest(ftp3_field=field):
+                bad = copy.deepcopy(dual)
+                bad["cases"]["ftp3"][field] = [True, 100]
+                bad["payload_sha256"] = seed_payload_sha256(bad)
+                self.assertIsNone(check(bad, only_full=False, signature=sig_dual))
 
     def test_simulation_rejects_link_min_mcs_mismatch(self):
         for link_min, net_min in ((3, 0), (0, 3)):

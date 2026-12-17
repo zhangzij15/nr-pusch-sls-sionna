@@ -6,7 +6,13 @@ from itertools import combinations, product
 import numpy as np
 
 from .r19_dmrs import DOUBLE_GRANT_MASK
-from .r19_pair_scheduler import PairGrant, PairScheduler
+from .r19_pair_scheduler import (
+    PairGrant,
+    PairScheduler,
+    _olla_scale,
+    _validate_floor_probe,
+    _validate_olla_offsets,
+)
 
 
 _MAX_USERS = 4
@@ -127,6 +133,7 @@ class FDOCCScheduler(PairScheduler):
         self._cache_epoch = None
         self._cache_cov_ver = None
         self._cache_cov_obj = None
+        self._cache_cov_source_id = None
         self._cache_user_epoch = None
 
         # Direct fixed-size solo caches indexed by [user, band].
@@ -241,6 +248,10 @@ class FDOCCScheduler(PairScheduler):
         if epoch is None:
             self._cache_pred = None
             self._cache_epoch = None
+            self._cache_cov_obj = None
+            self._cache_cov_source_id = None
+            self._cache_cov_ver = None
+            self._cache_user_epoch = None
             return False
         if self._cache_pred is not predictor:
             self._clear_all_caches()
@@ -250,6 +261,7 @@ class FDOCCScheduler(PairScheduler):
             self._cache_user_epoch = None if ue is None else np.asarray(ue, dtype=np.int64).copy()
             cov = getattr(predictor, "covariance", None)
             self._cache_cov_obj = cov
+            self._cache_cov_source_id = getattr(cov, "source_id", None)
             cbv = getattr(cov, "cb_version", None)
             self._cache_cov_ver = None if cbv is None else np.asarray(cbv, dtype=np.int64).copy()
             return True
@@ -265,7 +277,9 @@ class FDOCCScheduler(PairScheduler):
         else:
             dirty_ub = (ue != self._cache_user_epoch)
             n_cells = len(self.members)
-            if (cbv is not None and self._cache_cov_ver is not None
+            cov_src = getattr(cov, "source_id", None)
+            same_cov_source = (cov_src is not None and cov_src == self._cache_cov_source_id)
+            if (same_cov_source and cbv is not None and self._cache_cov_ver is not None
                     and cbv.shape == self._cache_cov_ver.shape == (n_cells, self.nbands)):
                 dirty_cb = (cbv != self._cache_cov_ver)
             elif cov is self._cache_cov_obj:
@@ -281,6 +295,7 @@ class FDOCCScheduler(PairScheduler):
         self._cache_epoch = epoch
         self._cache_user_epoch = None if ue is None else np.asarray(ue, dtype=np.int64).copy()
         self._cache_cov_obj = cov
+        self._cache_cov_source_id = getattr(cov, "source_id", None)
         self._cache_cov_ver = None if cbv is None else np.asarray(cbv, dtype=np.int64).copy()
         return True
 
@@ -654,7 +669,7 @@ class FDOCCScheduler(PairScheduler):
                 b, r = bands[si], layer_count[locked][scored]
                 col = fixed_mcs[su] - self.link.min_mcs
                 marginal = self._combined_forecast(su, sinr[si, sj], b, r, col,
-                                                   np.power(10., offset[locked][scored] / 10.))[-1]
+                                                   _olla_scale(offset[locked][scored]))[-1]
                 bits = self.link.tbs[b, r - 1, col] if retry_bits is None else retry_bits[su]
                 weight[si, sj] = bits * (1. - marginal / self.past_bler[su]) / history[su]
         return _Options(bands, users, ranks, ports, sinr, mcs, floor, weight)
@@ -766,7 +781,8 @@ class FDOCCScheduler(PairScheduler):
 
     def allocate(self, receiver, history, eligible, retry, retry_rank, retry_port, offset_db, probe,
                  *, scheduled_retries=(), available_bits=None):
-        offset_db = np.asarray(offset_db)
+        offset_db = _validate_olla_offsets(offset_db, self.users, min_cols=6)
+        probe = _validate_floor_probe(probe, self.users)
         if offset_db.shape == (self.users, 6):
             # Older callers have no past ACK/NACK history for the new shared rank-3 context.
             offset_db = np.pad(offset_db, ((0, 0), (0, 1)))

@@ -26,6 +26,18 @@ _WIDTHS = (8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 52, 56, 60, 64, 72, 76,
            176, 184, 192, 208, 216, 224, 240, 256, 264, 272)
 
 
+def _is_strict_int(value):
+    return not isinstance(value, (bool, np.bool_)) and isinstance(value, (int, np.integer))
+
+
+def _has_bool(value):
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, (list, tuple)):
+        return any(_has_bool(item) for item in value)
+    return False
+
+
 def srs_hop_resources(band_prbs):
     """Absolute CRB starts and NR widths of the SRS resources for a sweep.
 
@@ -33,14 +45,26 @@ def srs_hop_resources(band_prbs):
     The final 20-PRB resource overlaps its predecessor by three PRBs.
     Smaller standalone experiments keep a resource within each data band.
     """
-    widths = np.asarray(band_prbs)
+    if _has_bool(band_prbs):
+        raise ValueError("Provide scheduling band widths of 8..275 integer PRBs")
+    if torch.is_tensor(band_prbs):
+        if band_prbs.dtype == torch.bool or band_prbs.is_floating_point() or band_prbs.is_complex():
+            raise ValueError("Provide scheduling band widths of 8..275 integer PRBs")
+        widths = band_prbs.detach().cpu().numpy()
+    else:
+        widths = np.asarray(band_prbs)
     if (widths.ndim != 1 or widths.size == 0 or widths.dtype.kind not in "iu"
             or (widths < 8).any() or (widths > 275).any()):
         raise ValueError("Provide scheduling band widths of 8..275 integer PRBs")
     if tuple(widths) == (65, 65, 65, 65, 13):
         return (0, 64, 128, 192, 253), (64, 64, 64, 64, 20)
-    starts = tuple(map(int, widths.cumsum() - widths))
-    return starts, tuple(_WIDTHS[int(i)] for i in np.searchsorted(_WIDTHS, widths, side="right") - 1)
+    band_starts = widths.cumsum() - widths
+    srs_widths = tuple(_WIDTHS[int(i)] for i in np.searchsorted(_WIDTHS, widths, side="right") - 1)
+    # For 10- and 11-PRB bands (m_SRS,0 = 8), the two 3-PRB representative windows
+    # span local PRBs [1..3] and [6..8]; starting the 8-PRB resource at +1 PRB keeps
+    # it inside the band while covering both windows cleanly.
+    starts = tuple(int(s) + (1 if int(w) in (10, 11) else 0) for s, w in zip(band_starts, widths))
+    return starts, srs_widths
 
 
 def srs_bandwidth_prbs(band_prbs):
@@ -67,13 +91,16 @@ def srs_pilot_grid(band_prbs, cell, comb, *, hop=0):
     measured from the actual SRS resource origin, which can differ from
     the PUSCH band origin.
     """
-    if (not isinstance(cell, (int, np.integer)) or not 0 <= cell <= 1007
-            or comb not in (0, 1)):
+    if (not _is_strict_int(cell) or not 0 <= int(cell) <= 1007
+            or not _is_strict_int(comb) or int(comb) not in (0, 1)):
         raise ValueError("Expected a physical cell ID and comb offset 0 or 1")
+    if isinstance(band_prbs, (bool, np.bool_)):
+        raise ValueError("Provide scheduling band widths of 8..275 integer PRBs")
     bands = (band_prbs,) if np.isscalar(band_prbs) else band_prbs
     starts, widths = srs_hop_resources(bands)
-    if not isinstance(hop, (int, np.integer)) or not 0 <= hop < len(widths):
+    if not _is_strict_int(hop) or not 0 <= int(hop) < len(widths):
         raise ValueError("Invalid sounding hop index")
+    cell, comb, hop = int(cell), int(comb), int(hop)
     width = widths[hop]
     centers = representative_prbs(bands).reshape(-1, 2)[hop]
     prbs = centers[:, None] + np.array([-1, 0, 1]) - starts[hop]
@@ -118,14 +145,7 @@ def _frequency_basis(width):
 
 
 @lru_cache(maxsize=32)
-def full_hop_filters(band_prbs, hop, comb, cells, device):
-    """Physical pilots, full-hop LS/probe filters, noise root, and LS variance.
-
-    Projection columns 0..7 are two representative PRBs times four ports.
-    The remaining columns measure disturbance in near-null delay modes. Cell
-    ID affects only the unit-magnitude base sequence. All covariance and
-    interpolation weights are fixed before channel draws.
-    """
+def _full_hop_filters_cached(band_prbs, hop, comb, cells, device):
     starts, widths = srs_hop_resources(band_prbs)
     width = widths[hop]
     n = np.arange(6 * width)
@@ -154,9 +174,31 @@ def full_hop_filters(band_prbs, hop, comb, cells, device):
             _device_array(noise_root, device), torch.tensor(variance, device=device, dtype=torch.float32))
 
 
+def full_hop_filters(band_prbs, hop, comb, cells, device):
+    """Physical pilots, full-hop LS/probe filters, noise root, and LS variance.
+
+    Projection columns 0..7 are two representative PRBs times four ports.
+    The remaining columns measure disturbance in near-null delay modes. Cell
+    ID affects only the unit-magnitude base sequence. All covariance and
+    interpolation weights are fixed before channel draws.
+    """
+    _, widths = srs_hop_resources(band_prbs)
+    if not _is_strict_int(hop) or not 0 <= int(hop) < len(widths):
+        raise ValueError("Invalid sounding hop index")
+    if not _is_strict_int(comb) or int(comb) not in (0, 1):
+        raise ValueError("Expected comb offset 0 or 1")
+    if not _is_strict_int(cells) or not 1 <= int(cells) <= 1008:
+        raise ValueError("Expected a positive number of sectors with physical cell IDs starting at zero")
+    band_key = tuple(int(w) for w in band_prbs)
+    return _full_hop_filters_cached(band_key, int(hop), int(comb), int(cells), torch.device(device))
+
+
+full_hop_filters.cache_clear = _full_hop_filters_cached.cache_clear
+full_hop_filters.cache_info = _full_hop_filters_cached.cache_info
+
+
 @lru_cache(maxsize=16)
-def overlapping_noise_roots(band_prbs, first, second, comb, cells, device):
-    """Project one panel's common thermal REs into two overlapping SRS resources."""
+def _overlapping_noise_roots_cached(band_prbs, first, second, comb, cells, device):
     starts, widths = srs_hop_resources(band_prbs)
     lo = max(starts[first], starts[second])
     hi = min(starts[first]+widths[first], starts[second]+widths[second])
@@ -176,10 +218,28 @@ def overlapping_noise_roots(band_prbs, first, second, comb, cells, device):
     return _device_array(shared, device), _device_array(independent, device)
 
 
-@lru_cache(maxsize=8)
-def _host_matrices(band_prbs, cells):
-    if not isinstance(cells, (int, np.integer)) or not 1 <= cells <= 1008:
+def overlapping_noise_roots(band_prbs, first, second, comb, cells, device):
+    """Project one panel's common thermal REs into two overlapping SRS resources."""
+    _, widths = srs_hop_resources(band_prbs)
+    if (not _is_strict_int(first) or not 0 <= int(first) < len(widths)
+            or not _is_strict_int(second) or not 0 <= int(second) < len(widths)):
+        raise ValueError("Invalid sounding hop index")
+    if not _is_strict_int(comb) or int(comb) not in (0, 1):
+        raise ValueError("Expected comb offset 0 or 1")
+    if not _is_strict_int(cells) or not 1 <= int(cells) <= 1008:
         raise ValueError("Expected a positive number of sectors with physical cell IDs starting at zero")
+    band_key = tuple(int(w) for w in band_prbs)
+    return _overlapping_noise_roots_cached(
+        band_key, int(first), int(second), int(comb), int(cells), torch.device(device),
+    )
+
+
+overlapping_noise_roots.cache_clear = _overlapping_noise_roots_cached.cache_clear
+overlapping_noise_roots.cache_info = _overlapping_noise_roots_cached.cache_info
+
+
+@lru_cache(maxsize=8)
+def _host_matrices_cached(band_prbs, cells):
     tables = []
     for hop in range(len(band_prbs)):
         grids = np.stack([srs_pilot_grid(band_prbs, cell, 0, hop=hop)[..., ::2] for cell in range(cells)])
@@ -193,11 +253,23 @@ def _host_matrices(band_prbs, cells):
     return x, decoder
 
 
+def _host_matrices(band_prbs, cells):
+    srs_hop_resources(band_prbs)
+    if not _is_strict_int(cells) or not 1 <= int(cells) <= 1008:
+        raise ValueError("Expected a positive number of sectors with physical cell IDs starting at zero")
+    return _host_matrices_cached(tuple(int(w) for w in band_prbs), int(cells))
+
+
 def _device_array(values, device):
     return torch.as_tensor(np.ascontiguousarray(values, dtype=np.complex64), device=device)
 
 
 @lru_cache(maxsize=8)
+def _srs_pilot_matrices_cached(band_prbs, cells, device):
+    pilots, decoder = _host_matrices_cached(band_prbs, cells)
+    return _device_array(pilots, device), _device_array(decoder, device)
+
+
 def srs_pilot_matrices(band_prbs, cells, device):
     """Return X[B,2,C,4,18] and its right inverse D[B,2,C,18,4].
 
@@ -205,11 +277,27 @@ def srs_pilot_matrices(band_prbs, cells, device):
     cover the three PRBs low to high, with six occupied tones per PRB.
     The receiver can estimate a residual from Y - (Y D) X.
     """
-    pilots, decoder = _host_matrices(band_prbs, cells)
-    return _device_array(pilots, device), _device_array(decoder, device)
+    srs_hop_resources(band_prbs)
+    if not _is_strict_int(cells) or not 1 <= int(cells) <= 1008:
+        raise ValueError("Expected a positive number of sectors with physical cell IDs starting at zero")
+    return _srs_pilot_matrices_cached(tuple(int(w) for w in band_prbs), int(cells), torch.device(device))
+
+
+srs_pilot_matrices.cache_clear = _srs_pilot_matrices_cached.cache_clear
+srs_pilot_matrices.cache_info = _srs_pilot_matrices_cached.cache_info
 
 
 @lru_cache(maxsize=4)
+def _srs_ls_projections_cached(band_prbs, cells, device):
+    x, decoder = _host_matrices_cached(band_prbs, cells)
+    tx = x.reshape(*x.shape[:-1], 3, 6).swapaxes(-3, -2)
+    d = decoder.reshape(*decoder.shape[:-2], 3, 6, 4)
+    mix = tx[:, :, None] @ d[:, :, :, None]
+    covariance = decoder.conj().swapaxes(-1, -2) @ decoder
+    root = np.linalg.cholesky(covariance).conj().swapaxes(-1, -2)
+    return _device_array(mix, device), _device_array(root, device)
+
+
 def srs_ls_projections(band_prbs, cells, device):
     """Same-comb sufficient statistics for PRB-flat unprecoded channels.
 
@@ -218,10 +306,11 @@ def srs_ls_projections(band_prbs, cells, device):
     overlap. For white unit-variance noise Z on the four estimated ports,
     Z @ root[b,f,serving_cell] has the same covariance as RE noise @ D.
     """
-    x, decoder = _host_matrices(band_prbs, cells)
-    tx = x.reshape(*x.shape[:-1], 3, 6).swapaxes(-3, -2)
-    d = decoder.reshape(*decoder.shape[:-2], 3, 6, 4)
-    mix = tx[:, :, None] @ d[:, :, :, None]
-    covariance = decoder.conj().swapaxes(-1, -2) @ decoder
-    root = np.linalg.cholesky(covariance).conj().swapaxes(-1, -2)
-    return _device_array(mix, device), _device_array(root, device)
+    srs_hop_resources(band_prbs)
+    if not _is_strict_int(cells) or not 1 <= int(cells) <= 1008:
+        raise ValueError("Expected a positive number of sectors with physical cell IDs starting at zero")
+    return _srs_ls_projections_cached(tuple(int(w) for w in band_prbs), int(cells), torch.device(device))
+
+
+srs_ls_projections.cache_clear = _srs_ls_projections_cached.cache_clear
+srs_ls_projections.cache_info = _srs_ls_projections_cached.cache_info

@@ -171,3 +171,72 @@ class LinkAdaptationTests(unittest.TestCase):
         ):
             got = lookup.apply(base, torch.tensor([mcs]), torch.tensor([units]), eff, torch.tensor([layers]))
             self.assertEqual(got.item(), 0.5)
+
+    def test_extreme_sinr_and_olla_offset_never_invert_mcs_via_float32_overflow(self):
+        from sionna.sys import EESM
+        from sls.pusch_bler_table import PuschTable1, center_grant_sinr
+
+        la = LinkAdapter(SimpleNamespace(num_prbs=13, re_per_prb=156, bler_target=0.1, min_mcs=0))
+        alloc = torch.ones((1, 13), dtype=torch.bool)
+        for sinr_val, offset_val, dt in (
+            (1e10, 290.0, torch.float32),
+            (1e38, 10.0, torch.float32),
+            (1e38, 0.0, torch.float32),
+            (1e300, 300.0, torch.float64),
+        ):
+            with self.subTest(sinr=sinr_val, offset=offset_val, dtype=dt):
+                sinr = torch.full((1, 13), sinr_val, dtype=dt)
+                selected = la.select_first(sinr, alloc, torch.tensor([offset_val], dtype=torch.float32))
+                self.assertEqual(selected.item(), 28)
+
+        # Direct PuschTable1.get_bler clamping prevents float32 +inf -> BLER=1.0 inversion.
+        for huge in (1e40, torch.tensor([1e38], dtype=torch.float32),
+                     torch.tensor([1e40], dtype=torch.float64), torch.tensor([1e300], dtype=torch.float64)):
+            bler = la.phy.get_bler(28, 1, 1, 8448, huge)
+            self.assertTrue(torch.isfinite(bler).all())
+            self.assertLess(bler.max().item(), 1e-3)
+
+        # PuschTable1 validates strict positive non-bool integer re_per_prb.
+        eesm = EESM(sinr_eff_max_db=60., precision="double", device="cpu")
+        for bad_re in (True, False, 0, -12, 156.0, "156"):
+            with self.subTest(bad_re=bad_re), self.assertRaises(ValueError):
+                PuschTable1(eesm, "cpu", bad_re)
+
+        # center_grant_sinr cleanly rejects 0-PRB and 1-D tensors with ValueError.
+        for bad_sinr in (torch.empty((2, 0)), torch.empty((0, 0)), torch.ones((4,))):
+            with self.subTest(shape=tuple(bad_sinr.shape)), self.assertRaises(ValueError):
+                center_grant_sinr(bad_sinr)
+
+    def test_low_mcs_lookup_negative_and_nan_sinr_and_init_validation(self):
+        from sls.pusch_low_lookup import LowMCSLookup
+
+        la = LinkAdapter(SimpleNamespace(num_prbs=13, re_per_prb=156, bler_target=0.1, min_mcs=0))
+        mcs = torch.zeros(5, dtype=torch.long)
+        units = torch.full((5,), 13, dtype=torch.long)
+        layers = torch.ones(5, dtype=torch.long)
+        levels = torch.tensor([-10.0, float("-inf"), 0.0, float("nan"), 100.0], dtype=torch.float32)
+        got = la.low.tbler(mcs, units, levels, layers)
+        self.assertEqual(got[0].item(), 1.0)
+        self.assertEqual(got[1].item(), 1.0)
+        self.assertEqual(got[2].item(), 1.0)
+        self.assertTrue(math.isnan(got[3].item()))
+        self.assertEqual(got[4].item(), 0.0)
+
+        for bad_layers in (0, -1, True, False, 1.0, "1"):
+            with self.subTest(bad_layers=bad_layers), self.assertRaises(ValueError):
+                LowMCSLookup(la.cb_size, la.num_cb, 312, max_layers=bad_layers)
+        for bad_cb, bad_n in (
+            (torch.empty((0, 3), dtype=torch.int32), torch.empty((0, 3), dtype=torch.int32)),
+            (torch.zeros((1, 3), dtype=torch.int32), torch.zeros((1, 3), dtype=torch.int32)),
+            (la.cb_size[:, :2], la.num_cb[:, :2]),
+            (la.cb_size, la.num_cb[:2]),
+        ):
+            with self.subTest(cb_shape=tuple(bad_cb.shape)), self.assertRaises(ValueError):
+                LowMCSLookup(bad_cb, bad_n, 312)
+
+        sinr = torch.full((2, 13), 5.0)
+        alloc = torch.ones((2, 13), dtype=torch.bool)
+        with self.assertRaises(ValueError):
+            la.select_first(sinr, alloc, torch.tensor([True, False]))
+        with self.assertRaises(ValueError):
+            la.retransmission(sinr, alloc, torch.tensor([5, 5]), previous_tbler=torch.tensor([True, True]))

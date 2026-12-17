@@ -7,6 +7,20 @@ import numpy as np
 import torch
 
 
+def _require_nonneg_int(value, name="value") -> int:
+    if isinstance(value, torch.Tensor):
+        if value.ndim != 0 or value.dtype == torch.bool or value.is_floating_point() or value.is_complex():
+            raise ValueError(f"{name} must be a non-negative integer")
+        val = int(value.item())
+    elif isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be a non-negative integer")
+    else:
+        val = int(value)
+    if val < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return val
+
+
 @dataclass
 class SchedulingForecast:
     """Pre-grant Chase quality retained for PF after a NACK, separate from decoder state."""
@@ -52,6 +66,7 @@ class HarqManager:
         self.retransmission_attempts = self.retransmission_nacks = self.exhausted_tbs = 0
         self._slot = None
         self._retries = {}
+        self._fresh_pid = {}
 
     @property
     def scheduled_retries(self):
@@ -106,24 +121,32 @@ class HarqManager:
             group = 15
             if fd_occ and spatial_retries:
                 from .r19_dmrs import DOUBLE_GRANT_MASK
-                group = (None if isinstance(tb.dmrs_port_start, bool)
-                         else DOUBLE_GRANT_MASK.get(tb.rank, {}).get(tb.dmrs_port_start))
+                group = (None if (isinstance(tb.rank, (bool, np.bool_))
+                                  or not isinstance(tb.rank, (int, np.integer))
+                                  or isinstance(tb.dmrs_port_start, (bool, np.bool_))
+                                  or not isinstance(tb.dmrs_port_start, (int, np.integer)))
+                         else DOUBLE_GRANT_MASK.get(int(tb.rank), {}).get(int(tb.dmrs_port_start)))
                 if group is None:
                     raise ValueError("invalid FD-OCC port reservation")
                 # Eight pilot sequences are available, but the receiver supports four layers.
                 if any(int(mask | group).bit_count() > 4 for mask in busy[sector, tb.prbs]):
                     continue
             elif spatial_retries:
-                if tb.rank in (1, 2):
-                    if (isinstance(tb.dmrs_port_start, bool)
+                if (isinstance(tb.rank, (bool, np.bool_))
+                        or not isinstance(tb.rank, (int, np.integer))
+                        or int(tb.rank) not in (1, 2, 3, 4)):
+                    raise ValueError("invalid single-symbol spatial retry rank")
+                rank_val = int(tb.rank)
+                if rank_val in (1, 2):
+                    if (isinstance(tb.dmrs_port_start, (bool, np.bool_))
                             or not isinstance(tb.dmrs_port_start, (int, np.integer))
-                            or tb.dmrs_port_start not in (0, 2)):
+                            or int(tb.dmrs_port_start) not in (0, 2)):
                         raise ValueError("invalid single-symbol spatial retry port reservation")
-                    group = 3 << tb.dmrs_port_start
-                elif tb.rank in (3, 4):
-                    if (isinstance(tb.dmrs_port_start, bool)
+                    group = 3 << int(tb.dmrs_port_start)
+                else:
+                    if (isinstance(tb.dmrs_port_start, (bool, np.bool_))
                             or not isinstance(tb.dmrs_port_start, (int, np.integer))
-                            or tb.dmrs_port_start != 0):
+                            or int(tb.dmrs_port_start) != 0):
                         raise ValueError("invalid single-symbol spatial retry port reservation")
             if ue in retries or (busy[sector, tb.prbs] & group).any():
                 continue
@@ -154,6 +177,9 @@ class HarqManager:
         future = ul_index + self.cfg.harq_rtt_ul_slots
         delivered = torch.zeros(self.cfg.num_users, dtype=torch.int64)
         try:
+            in_flight = getattr(traffic, "_in_flight", None)
+            queues = getattr(traffic, "_queues", None)
+            avail = getattr(traffic, "_available", None)
             retry_plan = []
             for ue, tb in self._retries.items():
                 if tb.sample_symbol is not None and (sample_symbols is None or int(sample_symbols[ue]) != tb.sample_symbol):
@@ -163,14 +189,26 @@ class HarqManager:
                 ack = int(retry.ack[ue])
                 if ack not in (0, 1):
                     raise ValueError("Missing feedback for retransmission")
-                resolved = bool(ack or tb.attempts + 1 == self.cfg.harq_max_attempts)
+                resolved = bool(ack or tb.attempts + 1 >= self.cfg.harq_max_attempts)
                 if resolved:
+                    if ack and tb.token is not None and getattr(tb.token, "bits", 0):
+                        if isinstance(in_flight, dict):
+                            fragments = in_flight.get(tb.token)
+                            if fragments is None:
+                                raise ValueError("reservation is no longer in flight")
+                            if any(slot_end <= file.arrival_slot for file, _ in fragments):
+                                raise ValueError("reception must follow file arrival")
+                        elif isinstance(in_flight, set) and tb.token not in in_flight:
+                            raise ValueError("reservation is no longer in flight")
                     retry_plan.append((ue, tb, ack, True, None, None, None))
                 else:
                     retry_sinr = sinr[ue, tb.prbs]
+                    if retry_sinr.shape != tb.summed_sinr.shape:
+                        raise ValueError("Retransmission SINR observation shape must match pending TB")
+                    combined_sinr = tb.summed_sinr + retry_sinr
                     cum_tbler = float(retry.cumulative_tbler[ue])
                     forecast = scheduling_forecasts.get(ue) if scheduling_forecasts is not None else None
-                    retry_plan.append((ue, tb, ack, False, retry_sinr, cum_tbler, forecast))
+                    retry_plan.append((ue, tb, ack, False, combined_sinr, cum_tbler, forecast))
 
             fresh_plan = []
             if fresh is not None:
@@ -179,12 +217,24 @@ class HarqManager:
                     pid = self._fresh_pid[ue]
                     if ack not in (0, 1) or ue in self._retries or self.available_at[ue, pid] > ul_index:
                         raise ValueError("Invalid feedback or unavailable process for new transport block")
-                    tbs = int(fresh.tbs_bits[ue])
+                    tbs = _require_nonneg_int(fresh.tbs_bits[ue], "fresh.tbs_bits")
                     mcs = int(fresh.mcs[ue])
-                    if ack or self.cfg.harq_max_attempts == 1:
+                    if ack and tbs > 0 and queues is not None and avail is not None:
+                        remaining = min(tbs, int(avail[ue]))
+                        for file in queues[ue]:
+                            if remaining <= 0:
+                                break
+                            count = min(file.available, remaining)
+                            if count:
+                                if slot_end <= file.arrival_slot:
+                                    raise ValueError("reception must follow file arrival")
+                                remaining -= count
+                    if ack or self.cfg.harq_max_attempts <= 1:
                         fresh_plan.append((ue, pid, ack, mcs, tbs, None))
                     else:
                         prbs = np.flatnonzero(allocation[ue].numpy())
+                        if prbs.size == 0:
+                            raise ValueError("A fresh NACK must specify at least one allocated PRB")
                         pending_args = (
                             prbs,
                             sinr[ue, prbs],
@@ -197,7 +247,28 @@ class HarqManager:
                         )
                         fresh_plan.append((ue, pid, ack, mcs, tbs, pending_args))
 
-            for ue, tb, ack, resolved, retry_sinr, cum_tbler, forecast in retry_plan:
+            fresh_tokens = []
+            confirmed_fresh = set()
+            try:
+                for ue, _pid, _ack, _mcs, tbs, _pending_args in fresh_plan:
+                    fresh_tokens.append(traffic.reserve(ue, tbs))
+                for _ue, tb, ack, resolved, _combined_sinr, _cum_tbler, _forecast in retry_plan:
+                    if resolved and ack:
+                        traffic.confirm(tb.token, slot_end)
+                for idx, (_ue, _pid, ack, _mcs, _tbs, _pending_args) in enumerate(fresh_plan):
+                    if ack:
+                        traffic.confirm(fresh_tokens[idx], slot_end)
+                        confirmed_fresh.add(idx)
+            except Exception:
+                for idx in range(len(fresh_tokens) - 1, -1, -1):
+                    if idx not in confirmed_fresh:
+                        try:
+                            traffic.release(fresh_tokens[idx])
+                        except Exception:
+                            pass
+                raise
+
+            for ue, tb, ack, resolved, combined_sinr, cum_tbler, forecast in retry_plan:
                 self.retransmission_attempts += 1
                 self.retransmission_nacks += 1 - ack
                 tb.attempts += 1
@@ -205,27 +276,24 @@ class HarqManager:
                     del self.pending[ue, tb.pid]
                     self.available_at[ue, tb.pid] = future
                     if ack:
-                        traffic.confirm(tb.token, slot_end)
                         delivered[ue] = tb.token.bits
                     else:
                         self.exhausted_tbs += 1
                         self.awaiting_release.append((future, tb.token))
                 else:
-                    tb.summed_sinr += retry_sinr
+                    tb.summed_sinr = combined_sinr
                     tb.cumulative_tbler = cum_tbler
                     if scheduling_forecasts is not None:
                         tb.scheduling_forecast = forecast
                     tb.retry_at = future
 
-            for ue, pid, ack, mcs, tbs, pending_args in fresh_plan:
-                token = traffic.reserve(ue, tbs)
+            for (ue, pid, ack, mcs, tbs, pending_args), token in zip(fresh_plan, fresh_tokens):
                 self.first_attempts += 1
                 self.first_nacks += 1 - ack
                 self.available_at[ue, pid] = future
                 if ack:
-                    traffic.confirm(token, slot_end)
                     delivered[ue] = token.bits
-                elif self.cfg.harq_max_attempts == 1:
+                elif self.cfg.harq_max_attempts <= 1:
                     self.exhausted_tbs += 1
                     self.awaiting_release.append((future, token))
                 else:
@@ -241,11 +309,10 @@ class HarqManager:
                     # if the original PRBs are busy at the next opportunity.
                     self.available_at[ue, pid] = np.iinfo(np.int64).max
             return delivered
-        except Exception:
-            self._retries = {}
-            raise
         finally:
             self._slot = None
+            self._retries = {}
+            self._fresh_pid = {}
 
     def report(self):
         return {

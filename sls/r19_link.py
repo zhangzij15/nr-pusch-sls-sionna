@@ -9,6 +9,19 @@ from .pusch_bler_table import PuschTable1, measured_grant_mask, measured_grant_p
 from .r19_dmrs import slot_data_layout
 
 
+def _has_bool_item(value):
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, (list, tuple)):
+        return any(_has_bool_item(item) for item in value)
+    return False
+
+
+def _as_float32_sinr(values):
+    with np.errstate(over="ignore"):
+        return values.astype(np.float32)
+
+
 def _fitted_bler(linear_sinr, midpoint, slope):
     with np.errstate(divide="ignore"):
         return expit((midpoint - 10*np.log10(linear_sinr)) * slope)
@@ -303,6 +316,8 @@ class BandLink:
         return self._low_probability_interior(levels, bands, rank_indices, mcs)
 
     def _inputs(self, x, bands, ranks):
+        if _has_bool_item(x) or np.asarray(x).dtype.kind == "b":
+            raise ValueError("allocated SINR must be finite and nonnegative")
         x = np.asarray(x, dtype=np.float64)
         bands, ranks = np.asarray(bands), np.asarray(ranks)
         shape = (bands.size, 2, 4)
@@ -400,11 +415,11 @@ class BandLink:
         full_table = (col is self._all_cols
                       or (col.shape == (1, len(self.columns)) and np.array_equal(col[0], self.columns)))
         if self.min_mcs == 3:
-            cells = np.searchsorted(self.snr_boundaries, effective.astype(np.float32), side="right")
+            cells = np.searchsorted(self.snr_boundaries, _as_float32_sinr(effective), side="right")
             probability = self.tbler[bands[:, None], r_idx[:, None], col, cells]
         elif full_table:
             probability = np.empty(effective.shape, dtype=float)
-            cells_hi = np.searchsorted(self.snr_boundaries, effective[:, 3:].astype(np.float32), side="right")
+            cells_hi = np.searchsorted(self.snr_boundaries, _as_float32_sinr(effective[:, 3:]), side="right")
             probability[:, 3:] = self.tbler[bands[:, None], r_idx[:, None], self._native_cols, cells_hi]
             probability[:, :3] = self._low_probability(
                 effective[:, :3], bands[:, None], r_idx[:, None], self._low_cols)
@@ -412,14 +427,14 @@ class BandLink:
             c = col[:, 0] if col.shape[0] == n_rows else np.broadcast_to(col[0, 0], (n_rows,))
             low = c < 3
             if not low.any():
-                cells = np.searchsorted(self.snr_boundaries, effective[:, 0].astype(np.float32), side="right")
+                cells = np.searchsorted(self.snr_boundaries, _as_float32_sinr(effective[:, 0]), side="right")
                 probability = self.tbler[bands, r_idx, c - 3, cells][:, None]
             elif low.all():
                 probability = self._low_probability(effective[:, 0], bands, r_idx, c)[:, None]
             else:
                 probability = np.empty(effective.shape, dtype=float)
                 hi_i = np.flatnonzero(~low)
-                cells_hi = np.searchsorted(self.snr_boundaries, effective[hi_i, 0].astype(np.float32), side="right")
+                cells_hi = np.searchsorted(self.snr_boundaries, _as_float32_sinr(effective[hi_i, 0]), side="right")
                 probability[hi_i, 0] = self.tbler[bands[hi_i], r_idx[hi_i], c[hi_i] - 3, cells_hi]
                 lo_i = np.flatnonzero(low)
                 probability[lo_i, 0] = self._low_probability(effective[lo_i, 0], bands[lo_i], r_idx[lo_i], c[lo_i])
@@ -428,13 +443,13 @@ class BandLink:
             probability = np.empty(effective.shape, dtype=float)
             low = mcs < 3
             if not low.any():
-                cells = np.searchsorted(self.snr_boundaries, effective.astype(np.float32), side="right")
+                cells = np.searchsorted(self.snr_boundaries, _as_float32_sinr(effective), side="right")
                 probability = self.tbler[bands[:, None], r_idx[:, None], mcs - 3, cells]
             elif low.all():
                 probability = self._low_probability(effective, bands[:, None], r_idx[:, None], mcs)
             else:
                 ue, j = np.nonzero(~low)
-                cells_hi = np.searchsorted(self.snr_boundaries, effective[ue, j].astype(np.float32), side="right")
+                cells_hi = np.searchsorted(self.snr_boundaries, _as_float32_sinr(effective[ue, j]), side="right")
                 probability[ue, j] = self.tbler[bands[ue], r_idx[ue], mcs[ue, j] - 3, cells_hi]
                 ue, j = np.nonzero(low)
                 probability[ue, j] = self._low_probability(effective[ue, j], bands[ue], r_idx[ue], mcs[ue, j])
@@ -523,6 +538,8 @@ class BandLink:
         used_floor = np.zeros(bands.size, dtype=bool) if (need_floor or need_prob) else None
         prob = np.full(bands.size, -1., dtype=np.float64) if need_prob else None
         if offset_db is not None:
+            if _has_bool_item(offset_db) or np.asarray(offset_db).dtype.kind == "b":
+                raise ValueError("pass one finite OLLA offset in dB per UE")
             offset = np.asarray(offset_db, dtype=float)
             if offset.shape != bands.shape or not np.isfinite(offset).all():
                 raise ValueError("pass one finite OLLA offset in dB per UE")

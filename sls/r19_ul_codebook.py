@@ -356,28 +356,52 @@ def codebook_matrices(rank, *, subset="fullyAndPartialAndNonCoherent",
 def _mmse_sinr_from_gram(gram_r):
     """Post-MMSE per-layer SINR from Hermitian PSD gram_r = H^H H, with SPD eigh fallback."""
     r = gram_r.shape[-1]
-    eye = torch.eye(r, dtype=gram_r.dtype, device=gram_r.device)
-    block = gram_r + eye
+    out_dtype = gram_r.real.dtype
+    work_dtype = torch.complex128 if gram_r.is_complex() else torch.float64
+    g = gram_r.to(work_dtype)
+    eye = torch.eye(r, dtype=work_dtype, device=g.device)
+    block = g + eye
     inverse, info = torch.linalg.inv_ex(block)
     diag_inv = inverse.diagonal(dim1=-2, dim2=-1).real
-    trace = gram_r.diagonal(dim1=-2, dim2=-1).real.sum(dim=-1)
-    bad = (info != 0) | (~torch.isfinite(diag_inv).all(dim=-1)) | (diag_inv <= 0).any(dim=-1) | (trace > 1e13)
+    trace = g.diagonal(dim1=-2, dim2=-1).real.sum(dim=-1)
+    finite_g = torch.isfinite(g.real).all(dim=(-2, -1))
+    if g.is_complex():
+        finite_g = finite_g & torch.isfinite(g.imag).all(dim=(-2, -1))
+    bad = (
+        (~finite_g)
+        | (info != 0)
+        | (~torch.isfinite(diag_inv).all(dim=-1))
+        | (diag_inv <= 0).any(dim=-1)
+        | (trace > 1e13)
+    )
     if not bad.any():
-        response = (gram_r @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.0)
-        return response / diag_inv
-    response = (gram_r @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.0)
-    sinr = response / diag_inv.clamp_min(torch.finfo(diag_inv.dtype).tiny)
-    g_bad = gram_r[bad]
-    herm = 0.5 * (g_bad + g_bad.mH)
-    eigvals, eigvecs = torch.linalg.eigh(herm)
-    eigvals = eigvals.clamp_min(0.0)
-    inv_eig = 1.0 / (1.0 + eigvals)
-    gain_eig = torch.where(torch.isinf(eigvals), torch.ones_like(eigvals), eigvals * inv_eig)
-    weights = eigvecs.abs().square()
-    resp_bad = (weights * gain_eig.unsqueeze(-2)).sum(dim=-1)
-    mse_bad = (weights * inv_eig.unsqueeze(-2)).sum(dim=-1).clamp_min(torch.finfo(eigvals.dtype).tiny)
-    sinr[bad] = resp_bad / mse_bad
-    return sinr
+        response = (g @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.0)
+        return (response / diag_inv).to(out_dtype)
+    response = (g @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.0)
+    sinr = response / diag_inv.clamp_min(torch.finfo(torch.float64).tiny)
+    finite_bad = bad & finite_g
+    if finite_bad.any():
+        g_bad = g[finite_bad]
+        herm = 0.5 * g_bad + 0.5 * g_bad.mH
+        if herm.is_complex():
+            scale = torch.maximum(herm.real.abs(), herm.imag.abs()).amax(dim=(-2, -1)).clamp_min(1.0)
+        else:
+            scale = herm.abs().amax(dim=(-2, -1)).clamp_min(1.0)
+        eigvals_s, eigvecs = torch.linalg.eigh(herm / scale[..., None, None])
+        eps64 = torch.finfo(torch.float64).eps
+        lam_max_s = eigvals_s[..., -1:].clamp_min(0.0)
+        eigvals_s = torch.where(eigvals_s > 64.0 * eps64 * lam_max_s, eigvals_s, torch.zeros_like(eigvals_s))
+        eigvals = eigvals_s * scale[..., None]
+        inv_eig = 1.0 / (1.0 + eigvals)
+        gain_eig = torch.where(eigvals > 1e100, torch.ones_like(eigvals), eigvals * inv_eig)
+        weights = eigvecs.abs().square()
+        resp_bad = (weights * gain_eig.unsqueeze(-2)).sum(dim=-1)
+        mse_bad = (weights * inv_eig.unsqueeze(-2)).sum(dim=-1).clamp_min(torch.finfo(torch.float64).tiny)
+        sinr[finite_bad] = resp_bad / mse_bad
+    nonfinite_bad = bad & ~finite_g
+    if nonfinite_bad.any():
+        sinr[nonfinite_bad] = float("nan")
+    return sinr.to(out_dtype)
 
 
 def select_tpmi(gram, weights, prb_w_over_noise, *,

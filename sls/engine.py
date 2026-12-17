@@ -61,6 +61,41 @@ def save_json(path, record):
         tmp.unlink(missing_ok=True)
 
 
+def _strict_equal(left, right):
+    """Compare JSON-compatible values without conflating bool with int/float."""
+    if isinstance(left, (bool, np.bool_)) or isinstance(right, (bool, np.bool_)):
+        return (
+            isinstance(left, (bool, np.bool_))
+            and isinstance(right, (bool, np.bool_))
+            and bool(left) is bool(right)
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_strict_equal(a, b) for a, b in zip(left, right))
+    if isinstance(left, tuple) and isinstance(right, tuple):
+        return len(left) == len(right) and all(_strict_equal(a, b) for a, b in zip(left, right))
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_strict_equal(left[k], right[k]) for k in left)
+    if isinstance(left, (int, np.integer, float, np.floating)) and isinstance(
+        right, (int, np.integer, float, np.floating)
+    ):
+        if isinstance(left, (float, np.floating)) or isinstance(right, (float, np.floating)):
+            return float(left) == float(right)
+        return int(left) == int(right)
+    return type(left) is type(right) and left == right
+
+
+def _is_strict_int(value):
+    return not isinstance(value, (bool, np.bool_)) and isinstance(value, (int, np.integer))
+
+
+def _valid_nonneg_int_list(values, expected_len=None):
+    if not isinstance(values, list):
+        return False
+    if expected_len is not None and len(values) != expected_len:
+        return False
+    return not any(not _is_strict_int(v) or int(v) < 0 for v in values)
+
+
 def resumable_seed(
     path,
     seed,
@@ -87,15 +122,19 @@ def resumable_seed(
     if "payload_sha256" not in row:
         return None
     fingerprint = row.get("drop_fingerprint_sha256")
+    row_seed = row.get("seed")
+    row_dmrs_symbols = row.get("dmrs_symbols", 1)
     if (
-        row.get("seed") != seed
-        or row.get("signature") != signature
-        or (row.get("srs_csi"), row.get("dmrs_csi"), row.get("srs_model")) != (srs, dmrs, srs_model)
-        or row.get("dmrs_symbols", 1) != dmrs_symbols
-        or row.get("precoding", "svd") != precoding
-        or row.get("codebook_subset", "fullyAndPartialAndNonCoherent") != codebook_subset
-        or row.get("full_power_mode", "full") != full_power_mode
-        or row.get("ruu_mode", "flat") != ruu_mode
+        not _is_strict_int(row_seed)
+        or not _strict_equal(row_seed, seed)
+        or not _strict_equal(row.get("signature"), signature)
+        or not _strict_equal((row.get("srs_csi"), row.get("dmrs_csi"), row.get("srs_model")), (srs, dmrs, srs_model))
+        or not _is_strict_int(row_dmrs_symbols)
+        or not _strict_equal(row_dmrs_symbols, dmrs_symbols)
+        or not _strict_equal(row.get("precoding", "svd"), precoding)
+        or not _strict_equal(row.get("codebook_subset", "fullyAndPartialAndNonCoherent"), codebook_subset)
+        or not _strict_equal(row.get("full_power_mode", "full"), full_power_mode)
+        or not _strict_equal(row.get("ruu_mode", "flat"), ruu_mode)
         or not isinstance(fingerprint, str)
         or re.fullmatch("[0-9a-f]{64}", fingerprint) is None
     ):
@@ -104,31 +143,43 @@ def resumable_seed(
     expected = {"full_buffer"} if only_full else {"full_buffer", "ftp3"}
     try:
         warm, measure, device = signature[1:4]
+        channel_seed = row["channel"]["seed"]
+        runtime = row["runtime_seconds"]
         if (
-            row["warmup_seconds"] != warm * NETWORK.slot_seconds
-            or row["measurement_seconds"] != measure * NETWORK.slot_seconds
-            or row["device"] != device
-            or row["channel"]["seed"] != seed
+            not _strict_equal(row["warmup_seconds"], warm * NETWORK.slot_seconds)
+            or not _strict_equal(row["measurement_seconds"], measure * NETWORK.slot_seconds)
+            or not _strict_equal(row["device"], device)
+            or not _is_strict_int(channel_seed)
+            or not _strict_equal(channel_seed, seed)
+            or isinstance(runtime, (bool, np.bool_))
+            or not np.isfinite(runtime)
+            or runtime < 0
         ):
             return None
         cases = row["cases"]
-        if (
-            set(cases) != expected
-            or not np.isfinite(row["runtime_seconds"])
-            or row["runtime_seconds"] < 0
-            or (
-                num_users is not None
-                and (len(cases["full_buffer"]["ue_bits"]) != num_users or row["channel"]["users"] != num_users)
-            )
-        ):
+        if not isinstance(cases, dict) or set(cases) != expected:
             return None
+        fb_bits = cases["full_buffer"]["ue_bits"]
+        if not _valid_nonneg_int_list(fb_bits, num_users) or not fb_bits:
+            return None
+        if num_users is not None:
+            channel_users = row["channel"]["users"]
+            if not _is_strict_int(channel_users) or not _strict_equal(channel_users, num_users):
+                return None
+        if not only_full:
+            ftp_bits = cases["ftp3"]["ue_bits"]
+            ftp_arrivals = cases["ftp3"]["ue_arrived_bits"]
+            if not _valid_nonneg_int_list(ftp_bits, len(fb_bits)) or not _valid_nonneg_int_list(
+                ftp_arrivals, len(fb_bits)
+            ):
+                return None
         summarize_single_run([row], traffic="full_buffer")
         if not only_full:
             summarize_single_run([row], traffic="ftp3")
             arrivals = np.asarray(cases["ftp3"]["ue_arrived_bits"])
             if (
                 arrivals.ndim != 1
-                or arrivals.size != len(cases["full_buffer"]["ue_bits"])
+                or arrivals.size != len(fb_bits)
                 or arrivals.dtype.kind not in "ui"
                 or np.any(arrivals < 0)
             ):
@@ -183,6 +234,8 @@ def allocate_mu(solo, paired, history, eligible, retry, members, retry_rank, ret
     open_band = ~(occupied0 & occupied2)
     empty = ~occupied0 & ~occupied2
     cells, n_users, n_bands = pp.shape
+    if cells == 0 or n_users == 0:
+        return bands, ranks, ports
     cs = np.arange(cells)
     for _ in range(n_bands):
         order = np.argsort(-pp, axis=1, kind="stable")[:, :2]
@@ -192,7 +245,8 @@ def allocate_mu(solo, paired, history, eligible, retry, members, retry_rank, ret
         pair_total = pair_scores.sum(axis=1)
         solo_best = sp.max(axis=1)
         double = empty & (n_users >= 2) & np.isfinite(pair_total) & (pair_total >= solo_best)
-        use_pair_rank = double | ~empty | ~np.isfinite(solo_best)
+        pair_single_better = np.isfinite(pair_scores[:, 0]) & (pair_scores[:, 0] > solo_best)
+        use_pair_rank = double | ~empty | pair_single_better
         best_solo = sp.argmax(axis=1)
         best = np.where(use_pair_rank, first, best_solo)
         score = np.where(double, pair_total, np.where(use_pair_rank, pair_scores[:, 0], solo_best))
@@ -275,8 +329,8 @@ class TrafficCase:
         self.forecast_errors = []
         if rank1_rescue and not pf_admission:
             raise ValueError("rank-1 recovery requires PF admission")
-        if matched_mu and not pf_admission:
-            raise ValueError("receiver-matched MU requires PF admission")
+        if matched_mu and not (pf_admission and mu_irc):
+            raise ValueError("receiver-matched MU requires PF admission and MU-IRC")
         self.min_mcs = min_mcs
         self.admission_cache = None
         if pf_admission:
@@ -321,7 +375,8 @@ class TrafficCase:
     def _legacy_grant(self, slot, receiver, link, eligible, retry, probe, overrides, ports):
         mac = self.mac
         rescue = floor = None
-        available = as_numpy(receiver.available)
+        raw_available = as_numpy(receiver.available)
+        available = raw_available
         rates = as_numpy(receiver.rates)
         if self.pf_admission or self.mu_irc:
             from sls.r19_pf_admission import AdmissionCache
@@ -351,7 +406,7 @@ class TrafficCase:
                 wide = ((retry & (overrides > 2)[:, None])[self.members] & self.present).any(1)
                 empty = count[mac.sector] == 0
                 space = (count[mac.sector] < 2) & ~wide[mac.sector]
-                self.free_band_slots += (receiver.available & space & eligible.numpy()[:, None]).any(1)
+                self.free_band_slots += (raw_available & space & eligible.numpy()[:, None]).any(1)
                 self.admissible_slots += (
                     ((available & empty) | (paired[0] & space)) & eligible.numpy()[:, None]
                 ).any(1)

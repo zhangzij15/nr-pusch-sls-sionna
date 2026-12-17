@@ -751,6 +751,267 @@ class ApiAndCliTest(unittest.TestCase):
                 with self.subTest(bad_text=bad_text), self.assertRaises(ValueError):
                     mod.main(["--output", str(bad_file), "--device", "cpu"])
 
+    def test_round2_preflight_output_paths_and_run_simulation_config_type_guard(self):
+        cfg = preset_config("smoke", device="cpu", users_per_sector=1, warmup_slots=5, measurement_slots=10)
+
+        # 1. Non-SimulationConfig passed to run_simulation / run_csi_sweep raises ValueError before accessing attributes.
+        for bad_cfg in (None, {}, "smoke", 123):
+            with self.subTest(api="run_simulation", bad_cfg=bad_cfg), self.assertRaises(ValueError):
+                run_simulation(bad_cfg, output_dir=None, verbose=False)
+            with self.subTest(api="run_csi_sweep", bad_cfg=bad_cfg), self.assertRaises(ValueError):
+                run_csi_sweep(bad_cfg, output_dir="unused", verbose=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blocker_file = root / "blocker.txt"
+            blocker_file.write_text("file", encoding="utf8")
+
+            # Prepare invalid single-run targets.
+            seeds_is_file = root / "seeds_is_file"
+            seeds_is_file.mkdir()
+            (seeds_is_file / "seeds").write_text("not a dir", encoding="utf8")
+
+            cfg_is_dir = root / "cfg_is_dir"
+            (cfg_is_dir / "configuration.json").mkdir(parents=True)
+
+            target_seed_is_dir = root / "target_seed_is_dir"
+            (target_seed_is_dir / "seeds" / "seed_42.json").mkdir(parents=True)
+
+            bad_single_targets = [
+                ("nul_byte", f"{root / 'run'}\x00evil"),
+                ("mdir_is_file", blocker_file),
+                ("mdir_trailing_dot_file", f"{blocker_file}/."),
+                ("parent_is_file", blocker_file / "sub" / "run"),
+                ("seeds_is_file", seeds_is_file),
+                ("config_is_dir", cfg_is_dir),
+                ("target_seed_is_dir", target_seed_is_dir),
+            ]
+            with (
+                patch("sls.api.draw_channel", side_effect=AssertionError("should not draw_channel on invalid target")),
+                patch("sls.api.simulate", side_effect=AssertionError("should not simulate on invalid target")),
+            ):
+                for label, bad_target in bad_single_targets:
+                    for resume_flag in (True, False):
+                        with self.subTest(label=label, resume=resume_flag), self.assertRaises(ValueError):
+                            run_simulation(cfg, bad_target, resume=resume_flag, generate_report=False, verbose=False)
+
+                # Sweep mode: 4th mode dir is a regular file -> fails BEFORE creating/simulating any mode.
+                bad_sweep = root / "bad_sweep"
+                bad_sweep.mkdir()
+                (bad_sweep / case_name("rce", "rce")).write_text("blocker", encoding="utf8")
+                with self.assertRaises(ValueError):
+                    run_csi_sweep(cfg, bad_sweep, resume=False, generate_report=False, verbose=False)
+                self.assertFalse((bad_sweep / case_name("ice", "ice")).exists())
+
+            # Valid nonexistent output_dir must NOT be created prematurely by pre-flight if draw_channel fails.
+            fresh_dir = root / "never_created" / "child"
+            with (
+                patch("sls.api.draw_channel", side_effect=RuntimeError("abort_before_sim")),
+                self.assertRaisesRegex(RuntimeError, "abort_before_sim"),
+            ):
+                run_simulation(cfg, fresh_dir, resume=False, generate_report=False, verbose=False)
+            self.assertFalse(fresh_dir.parent.exists())
+
+    def test_round2_sim_config_tdd_pattern_and_ftp_upper_bounds(self):
+        from sls.config import SimConfig
+
+        # Upper boundary values are accepted.
+        ok = SimConfig(tdd_pattern="DDDSU", ftp_lambda_per_ue=1e5, ftp_file_bytes=10**12)
+        self.assertEqual(ok.ftp_lambda_per_ue, 1e5)
+        self.assertEqual(ok.ftp_file_bytes, 10**12)
+
+        for kwargs in (
+            dict(tdd_pattern=None),
+            dict(tdd_pattern=123),
+            dict(tdd_pattern=["D", "U"]),
+            dict(tdd_pattern=("U",)),
+            dict(ftp_lambda_per_ue=1e5 + 1.0),
+            dict(ftp_lambda_per_ue=1e9),
+            dict(ftp_file_bytes=10**12 + 1),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                SimConfig(**kwargs)
+
+    def test_round2_calibrate_r19_edge_bler_hardening(self):
+        import importlib.util
+
+        script_path = REPO_ROOT / "tools" / "calibrate_r19_edge_bler.py"
+        spec = importlib.util.spec_from_file_location("calibrate_r19_edge_bler_r2", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1. _resolve_device fails fast when CUDA is requested and unavailable.
+        with patch.object(torch.cuda, "is_available", return_value=False):
+            for cuda_dev in ("cuda", "cuda:0", "cuda:1"):
+                with self.subTest(cuda_dev=cuda_dev), self.assertRaisesRegex(ValueError, "CUDA"):
+                    mod._resolve_device(cuda_dev)
+
+        # 2. measure() rejects invalid re_per_prb and blocks (<= 0, bool, float) up front.
+        for bad_args in (
+            (0, 1, 3, "cpu", 24),
+            (-144, 1, 3, "cpu", 24),
+            (True, 1, 3, "cpu", 24),
+            (144.0, 1, 3, "cpu", 24),
+            (144, 1, 3, "cpu", 0),
+            (144, 1, 3, "cpu", -5),
+            (144, 1, 3, "cpu", True),
+            (144, 1, 3, "cpu", 24.0),
+        ):
+            with self.subTest(measure_args=bad_args), self.assertRaises(ValueError):
+                mod.measure(*bad_args)
+
+        # CLI --blocks <= 0 rejected.
+        for bad_blocks in ("0", "-10", "23"):
+            with self.subTest(cli_blocks=bad_blocks), self.assertRaises(SystemExit) as ctx:
+                mod.main(["--output", "unused.json", "--device", "cpu", "--blocks", bad_blocks])
+            self.assertEqual(ctx.exception.code, 2)
+
+        # 3. _load_existing_calibration accepts the real calibration dataset.
+        real_cal = mod._load_existing_calibration(REPO_ROOT / "sls" / "data" / "r19_edge_awgn.json")
+        self.assertEqual(len(real_cal["curves"]), 76)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            existing_file = root / "regular.json"
+            existing_file.write_text("{}", encoding="utf8")
+
+            # 4. _validate_output_path rejects NUL bytes, trailing /. aliasing a regular file, and file parents.
+            for bad_out in (
+                f"{root / 'out'}\x00.json",
+                f"{existing_file}/.",
+                f"{existing_file}\\.",
+                ".",
+                "..",
+                f"{existing_file}/sub/out.json",
+                existing_file / "nested" / "out.json",
+            ):
+                with self.subTest(bad_out=bad_out), self.assertRaises(ValueError):
+                    mod._validate_output_path(bad_out)
+
+            # 5. _load_existing_calibration rejects unhashable keys, bool keys, stubbed curves, and malformed holdout.
+            valid_curve = {
+                "re_per_prb": 144,
+                "rank": 1,
+                "mcs": 3,
+                "midpoint_db": -2.8,
+                "logit_slope_per_db": 7.0,
+                "holdout": [-2.5, 100, 1024],
+            }
+            bad_curves_cases = [
+                ("unhashable_re", [dict(valid_curve, re_per_prb=[144])]),
+                ("bool_rank", [dict(valid_curve, rank=True)]),
+                ("bool_mcs", [dict(valid_curve, mcs=False)]),
+                ("float_re", [dict(valid_curve, re_per_prb=144.0)]),
+                ("stubbed_missing_fields", [{"re_per_prb": 144, "rank": 1, "mcs": 3}]),
+                ("missing_holdout", [{k: v for k, v in valid_curve.items() if k != "holdout"}]),
+                ("non_positive_slope", [dict(valid_curve, logit_slope_per_db=0.0)]),
+                ("bool_midpoint", [dict(valid_curve, midpoint_db=True)]),
+                ("holdout_dict", [dict(valid_curve, holdout={"db": -2.5})]),
+                ("holdout_bool_err", [dict(valid_curve, holdout=[-2.5, True, 1024])]),
+                ("holdout_err_gt_n", [dict(valid_curve, holdout=[-2.5, 2000, 1024])]),
+                ("holdout_zero_n", [dict(valid_curve, holdout=[-2.5, 0, 0])]),
+                ("duplicate_key", [valid_curve, dict(valid_curve)]),
+            ]
+            for label, curves_payload in bad_curves_cases:
+                cal_file = root / f"cal_{label}.json"
+                cal_file.write_text(json.dumps({"settings": {}, "curves": curves_payload}), encoding="utf8")
+                with self.subTest(bad_curve=label), self.assertRaises(ValueError):
+                    mod._load_existing_calibration(cal_file)
+
+    def test_round3_report_target_preflight_bool_flags_and_cli_coupled_overrides(self):
+        cfg = preset_config("smoke", device="cpu", users_per_sector=1, warmup_slots=5, measurement_slots=10)
+
+        # 1. Non-boolean resume / generate_report / verbose flags must raise ValueError.
+        for kw in ({"resume": 1}, {"generate_report": "yes"}, {"verbose": 0}):
+            with self.subTest(api="run_simulation", kw=kw), self.assertRaises(ValueError):
+                run_simulation(cfg, output_dir=None, **kw)
+            with self.subTest(api="run_csi_sweep", kw=kw), self.assertRaises(ValueError):
+                run_csi_sweep(cfg, output_dir="unused", **kw)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 2. Pre-flight must reject report target directory collisions BEFORE draw_channel/simulate when generate_report=True.
+            single_readme_dir = root / "single_readme_dir"
+            (single_readme_dir / "README.md").mkdir(parents=True)
+            sweep_top_dir = root / "sweep_top_dir"
+            (sweep_top_dir / "summary.json").mkdir(parents=True)
+            sweep_mode_dir = root / "sweep_mode_dir"
+            (sweep_mode_dir / case_name("rce", "rce") / "ue_thp_cdf.png").mkdir(parents=True)
+
+            with (
+                patch("sls.api.draw_channel", side_effect=AssertionError("must not draw_channel on blocked report target")),
+                patch("sls.api.simulate", side_effect=AssertionError("must not simulate on blocked report target")),
+            ):
+                with self.assertRaisesRegex(ValueError, "directory"):
+                    run_simulation(cfg, single_readme_dir, generate_report=True, verbose=False)
+                with self.assertRaisesRegex(ValueError, "directory"):
+                    run_csi_sweep(cfg, sweep_top_dir, generate_report=True, verbose=False)
+                with self.assertRaisesRegex(ValueError, "directory"):
+                    run_csi_sweep(cfg, sweep_mode_dir, generate_report=True, verbose=False)
+
+            # 3. --report-only on a sweep with a blocked top-level or 4th-mode report target must NOT overwrite mode 1.
+            valid_sweep = root / "valid_sweep"
+            run_csi_sweep(cfg, valid_sweep, resume=False, generate_report=True, verbose=False)
+            m1_readme = valid_sweep / case_name("ice", "ice") / "README.md"
+            sentinel = "# KEEP MODE 1 INTACT\n"
+            m1_readme.write_text(sentinel, encoding="utf8")
+            top_readme = valid_sweep / "README.md"
+            top_readme.unlink()
+            top_readme.mkdir()
+            with self.assertRaisesRegex(ValueError, "directory"):
+                cli_main(["--report-only", "--output", str(valid_sweep)])
+            self.assertEqual(m1_readme.read_text(encoding="utf8"), sentinel)
+
+            # 4. CLI coupled auto-overrides for --channel-model four-group, --mu-prediction single_user, and full codebook subset.
+            captured = []
+
+            def fake_run(c, output_dir, **_kwargs):
+                captured.append(c)
+                return {"configuration": {}, "records": [], "summary": {}}
+
+            out_cli = root / "cli_coupled"
+            with patch("sls.api.run_simulation", side_effect=fake_run):
+                self.assertEqual(
+                    cli_main(["--preset", "smoke", "--channel-model", "four-group", "--output", str(out_cli)]),
+                    0,
+                )
+                self.assertEqual(
+                    cli_main(["--preset", "high_fidelity", "--mu-prediction", "single_user", "--output", str(out_cli)]),
+                    0,
+                )
+                self.assertEqual(
+                    cli_main(
+                        [
+                            "--preset",
+                            "high_fidelity",
+                            "--codebook-subset",
+                            "fullyAndPartialAndNonCoherent",
+                            "--output",
+                            str(out_cli),
+                        ]
+                    ),
+                    0,
+                )
+            self.assertEqual(
+                (captured[0].channel_model, captured[0].mu_irc, captured[0].srs_model, captured[0].mu_prediction),
+                ("four-group", False, "fixed_nmse", "single_user"),
+            )
+            self.assertEqual((captured[1].mu_prediction, captured[1].dmrs_symbols), ("single_user", 1))
+            self.assertEqual(
+                (captured[2].precoding, captured[2].codebook_subset, captured[2].full_power_mode),
+                ("codebook", "fullyAndPartialAndNonCoherent", "full"),
+            )
+
+            # Explicit contradictory CLI flags must still fail cleanly with exit code 2.
+            for bad_argv in (
+                ["--preset", "smoke", "--channel-model", "four-group", "--mu-irc"],
+                ["--preset", "high_fidelity", "--codebook-subset", "fullyAndPartialAndNonCoherent", "--full-power-mode", "mode1"],
+            ):
+                with self.subTest(bad_argv=bad_argv), self.assertRaises(SystemExit) as ctx:
+                    cli_main(bad_argv)
+                self.assertEqual(ctx.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

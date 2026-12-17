@@ -93,16 +93,19 @@ def _inv_hermitian_3x3(g):
     a20 = g[..., 2, 0]
     a21 = g[..., 2, 1]
 
-    l00 = a00.sqrt()
+    l00 = a00.clamp_min(1e-30).sqrt()
     il00 = 1.0 / l00
     l10 = a10 * il00
     l20 = a20 * il00
-    l11 = (a11 - (l10.real.square() + l10.imag.square())).clamp_min(1e-30).sqrt()
+    d1 = a11 - (l10.real.square() + l10.imag.square())
+    l11 = d1.clamp_min(1e-30).sqrt()
     il11 = 1.0 / l11
     l21 = (a21 - l20 * l10.conj()) * il11
-    l22 = (a22 - (l20.real.square() + l20.imag.square())
-           - (l21.real.square() + l21.imag.square())).clamp_min(1e-30).sqrt()
+    d2 = (a22 - (l20.real.square() + l20.imag.square())
+          - (l21.real.square() + l21.imag.square()))
+    l22 = d2.clamp_min(1e-30).sqrt()
     il22 = 1.0 / l22
+    bad = (a00 < 0.5) | (d1 < 0.5) | (d2 < 0.5) | (d1 <= 1e-12 * a11) | (d2 <= 1e-12 * a22)
 
     k00 = il00
     k11 = il11
@@ -129,7 +132,7 @@ def _inv_hermitian_3x3(g):
     inv[..., 1, 2] = i12
     inv[..., 2, 1] = i12.conj()
     mse = torch.stack((i00, i11, i22), dim=-1)
-    return inv, mse
+    return inv, mse, bad
 
 
 def _inv_hermitian_4x4(g):
@@ -145,23 +148,28 @@ def _inv_hermitian_4x4(g):
     a31 = g[..., 3, 1]
     a32 = g[..., 3, 2]
 
-    l00 = a00.sqrt()
+    l00 = a00.clamp_min(1e-30).sqrt()
     il00 = 1.0 / l00
     l10 = a10 * il00
     l20 = a20 * il00
     l30 = a30 * il00
-    l11 = (a11 - (l10.real.square() + l10.imag.square())).clamp_min(1e-30).sqrt()
+    d1 = a11 - (l10.real.square() + l10.imag.square())
+    l11 = d1.clamp_min(1e-30).sqrt()
     il11 = 1.0 / l11
     l21 = (a21 - l20 * l10.conj()) * il11
     l31 = (a31 - l30 * l10.conj()) * il11
-    l22 = (a22 - (l20.real.square() + l20.imag.square())
-           - (l21.real.square() + l21.imag.square())).clamp_min(1e-30).sqrt()
+    d2 = (a22 - (l20.real.square() + l20.imag.square())
+          - (l21.real.square() + l21.imag.square()))
+    l22 = d2.clamp_min(1e-30).sqrt()
     il22 = 1.0 / l22
     l32 = (a32 - l30 * l20.conj() - l31 * l21.conj()) * il22
-    l33 = (a33 - (l30.real.square() + l30.imag.square())
-           - (l31.real.square() + l31.imag.square())
-           - (l32.real.square() + l32.imag.square())).clamp_min(1e-30).sqrt()
+    d3 = (a33 - (l30.real.square() + l30.imag.square())
+          - (l31.real.square() + l31.imag.square())
+          - (l32.real.square() + l32.imag.square()))
+    l33 = d3.clamp_min(1e-30).sqrt()
     il33 = 1.0 / l33
+    bad = ((a00 < 0.5) | (d1 < 0.5) | (d2 < 0.5) | (d3 < 0.5)
+           | (d1 <= 1e-12 * a11) | (d2 <= 1e-12 * a22) | (d3 <= 1e-12 * a33))
 
     k00 = il00
     k11 = il11
@@ -204,7 +212,7 @@ def _inv_hermitian_4x4(g):
     inv[..., 2, 3] = i23
     inv[..., 3, 2] = i23.conj()
     mse = torch.stack((i00, i11, i22, i33), dim=-1)
-    return inv, mse
+    return inv, mse, bad
 
 
 class MatchedPrediction:
@@ -244,6 +252,7 @@ class MatchedPrediction:
         self.age_epoch = 0
         if self.use_aging:
             self.last_cfr = torch.empty((*shape, 2, 256, 4), dtype=torch.complex64)
+            self.prior_cfr = torch.empty_like(self.last_cfr)
             self.alternate_response = torch.empty_like(self.response)
         self.epoch = 0
         self.covariance = None
@@ -286,11 +295,6 @@ class MatchedPrediction:
             self._rank_mode = uses_rank_beams
         elif self._rank_mode != uses_rank_beams:
             raise ValueError("MatchedPrediction cannot mix rank-independent beams and per-rank rank_beams")
-        ratio = torch.as_tensor(prb_w_over_noise, dtype=torch.float32, device="cpu")
-        idx = torch.from_numpy(np.ascontiguousarray(ids, dtype=np.int64))
-        band = torch.from_numpy(np.ascontiguousarray(bands, dtype=np.int64))
-        h = (h.detach().to(device="cpu", dtype=torch.complex64)
-             if isinstance(h, torch.Tensor) else torch.as_tensor(h, dtype=torch.complex64))
         if uses_rank_beams:
             rb = (rank_beams.detach().to(device="cpu", dtype=torch.complex64)
                   if isinstance(rank_beams, torch.Tensor)
@@ -302,31 +306,41 @@ class MatchedPrediction:
                 self.rank_response = torch.empty((*shape, 4, 128, 2, 2, 4), dtype=torch.complex64)
                 if self.use_aging:
                     self.alternate_rank_response = torch.empty_like(self.rank_response)
-
-            def precoded_rank_response(cfr, sel=None):
-                r_sel = ratio if sel is None else ratio[sel]
-                rb_sel = rb if sel is None else rb[sel]
-                scaled = cfr * r_sel.sqrt()[:, None, None, None]
+        if len(ids) == 0:
+            self.covariance = covariance
+            self.epoch += 1
+            return
+        ratio = torch.as_tensor(prb_w_over_noise, dtype=torch.float32, device="cpu")
+        idx = torch.from_numpy(np.ascontiguousarray(ids, dtype=np.int64))
+        band = torch.from_numpy(np.ascontiguousarray(bands, dtype=np.int64))
+        h = (h.detach().to(device="cpu", dtype=torch.complex64)
+             if isinstance(h, torch.Tensor) else torch.as_tensor(h, dtype=torch.complex64))
+        if uses_rank_beams:
+            def precoded_rank_response(cfr):
+                scaled = cfr * ratio.sqrt()[:, None, None, None]
                 transformed = torch.fft.fft2(scaled.unflatten(-2, (2, 8, 16)), dim=(-3, -2), norm="ortho")
                 basis = transformed.flatten(-3, -2).permute(0, 3, 1, 2, 4).reshape(len(cfr), 1, 512, 4)
-                return (basis @ rb_sel).reshape(len(cfr), 4, 128, 2, 2, 4)
+                return (basis @ rb).reshape(len(cfr), 4, 128, 2, 2, 4)
 
             if self.use_aging:
                 previous_slot = self.last_report[ids, bands]
                 update = previous_slot != slot
-                if update.any():
-                    if update.all():
-                        seen = torch.from_numpy(previous_slot >= 0)
-                        earlier = h.flip(1)
-                        earlier[seen] = self.last_cfr[idx[seen], band[seen]]
-                        self.alternate_rank_response[idx, band] = precoded_rank_response(earlier)
-                    else:
+                if update.all():
+                    seen = torch.from_numpy(previous_slot >= 0)
+                    earlier = h.flip(1)
+                    earlier[seen] = self.last_cfr[idx[seen], band[seen]]
+                    self.prior_cfr[idx, band] = earlier
+                else:
+                    earlier = self.prior_cfr[idx, band]
+                    if update.any():
                         upd = torch.from_numpy(update)
                         idx_u, band_u, h_u = idx[upd], band[upd], h[upd]
                         seen = torch.from_numpy(previous_slot[update] >= 0)
-                        earlier = h_u.flip(1)
-                        earlier[seen] = self.last_cfr[idx_u[seen], band_u[seen]]
-                        self.alternate_rank_response[idx_u, band_u] = precoded_rank_response(earlier, upd)
+                        earlier_u = h_u.flip(1)
+                        earlier_u[seen] = self.last_cfr[idx_u[seen], band_u[seen]]
+                        self.prior_cfr[idx_u, band_u] = earlier_u
+                        earlier[upd] = earlier_u
+                self.alternate_rank_response[idx, band] = precoded_rank_response(earlier)
                 self.last_cfr[idx, band] = h
             rank_resp = precoded_rank_response(h)
             self.rank_response[idx, band] = rank_resp
@@ -335,10 +349,8 @@ class MatchedPrediction:
             b_cpu = (beams.detach().to(device="cpu", dtype=torch.complex64)
                      if isinstance(beams, torch.Tensor) else torch.as_tensor(beams, dtype=torch.complex64))
 
-            def precoded_response(cfr, sel=None):
-                b_sel = b_cpu if sel is None else b_cpu[sel]
-                r_sel = ratio if sel is None else ratio[sel]
-                response = (cfr @ b_sel[:, None]) * r_sel.sqrt()[:, None, None, None]
+            def precoded_response(cfr):
+                response = (cfr @ b_cpu[:, None]) * ratio.sqrt()[:, None, None, None]
                 transformed = torch.fft.fft2(response.unflatten(-2, (2, 8, 16)), dim=(-3, -2), norm="ortho")
                 return transformed.flatten(-3, -2).permute(0, 3, 1, 2, 4)
 
@@ -347,19 +359,22 @@ class MatchedPrediction:
                 # The other measured frequency supplies a cold-start sample.
                 previous_slot = self.last_report[ids, bands]
                 update = previous_slot != slot
-                if update.any():
-                    if update.all():
-                        seen = torch.from_numpy(previous_slot >= 0)
-                        earlier = h.flip(1)
-                        earlier[seen] = self.last_cfr[idx[seen], band[seen]]
-                        self.alternate_response[idx, band] = precoded_response(earlier)
-                    else:
+                if update.all():
+                    seen = torch.from_numpy(previous_slot >= 0)
+                    earlier = h.flip(1)
+                    earlier[seen] = self.last_cfr[idx[seen], band[seen]]
+                    self.prior_cfr[idx, band] = earlier
+                else:
+                    earlier = self.prior_cfr[idx, band]
+                    if update.any():
                         upd = torch.from_numpy(update)
                         idx_u, band_u, h_u = idx[upd], band[upd], h[upd]
                         seen = torch.from_numpy(previous_slot[update] >= 0)
-                        earlier = h_u.flip(1)
-                        earlier[seen] = self.last_cfr[idx_u[seen], band_u[seen]]
-                        self.alternate_response[idx_u, band_u] = precoded_response(earlier, upd)
+                        earlier_u = h_u.flip(1)
+                        earlier_u[seen] = self.last_cfr[idx_u[seen], band_u[seen]]
+                        self.prior_cfr[idx_u, band_u] = earlier_u
+                        earlier[upd] = earlier_u
+                self.alternate_response[idx, band] = precoded_response(earlier)
                 self.last_cfr[idx, band] = h
             self.response[idx, band] = precoded_response(h)
         p = np.asarray(beam_energy, dtype=np.float32)
@@ -409,6 +424,23 @@ class MatchedPrediction:
         whiten = torch.linalg.solve_triangular(chol, self._eye16.expand_as(chol), upper=False)
         return whiten, directions
 
+    def _sinr_from_gram_eigh(self, g, rank_count):
+        """Relative-tolerance SPD eigendecomposition fallback for near-singular/extreme-SNR Grams."""
+        herm = 0.5 * (g + g.mH)
+        vals, vecs = torch.linalg.eigh(herm)
+        abs2 = vecs.real.square() + vecs.imag.square()
+        diag_pos = herm.diagonal(dim1=-2, dim2=-1).real.clamp_min(0.0)
+        eig_scale = (abs2 * diag_pos.unsqueeze(-1)).sum(-2)
+        lam = torch.where(vals > 1e-13 * eig_scale, vals, torch.zeros_like(vals))
+        inv_1p = 1.0 / (1.0 + lam)
+        mse = (abs2 * inv_1p.unsqueeze(-2)).sum(-1)
+        desired = (abs2 * (lam * inv_1p).unsqueeze(-2)).sum(-1)
+        if self.dmrs_variance:
+            power = (abs2 * (lam * inv_1p.square()).unsqueeze(-2)).sum(-1)
+            variance = desired * mse + (self.dmrs_variance * rank_count) * power
+            return desired.square() / torch.where(variance > 0.0, variance, 1.0)
+        return desired / mse
+
     def _sinr_from_gram_L(self, g, rank_count):
         """Exact closed-form (L=1,2) and unrolled Cholesky (L=3,4) MMSE SINR on CPU."""
         if rank_count == 1:
@@ -420,7 +452,9 @@ class MatchedPrediction:
             g00 = g[..., 0, 0].real.clamp_min(0.0)
             g11 = g[..., 1, 1].real.clamp_min(0.0)
             g01 = g[..., 0, 1]
-            det_g = (g00 * g11 - (g01.real.square() + g01.imag.square())).clamp_min(0.0)
+            prod = g00 * g11
+            det_g = (prod - (g01.real.square() + g01.imag.square())).clamp_min(0.0)
+            bad = (prod > 1e24) & (det_g <= 1e-12 * prod)
             des0 = g00 + det_g
             des1 = g11 + det_g
             if self.dmrs_variance:
@@ -432,19 +466,26 @@ class MatchedPrediction:
             else:
                 s0 = des0 / (1.0 + g11)
                 s1 = des1 / (1.0 + g00)
-            return torch.stack((s0, s1), dim=-1)
+            out = torch.stack((s0, s1), dim=-1)
+            if bad.any():
+                out[bad] = self._sinr_from_gram_eigh(g[bad], 2)
+            return out
         if rank_count == 3:
-            inv, mse = _inv_hermitian_3x3(g)
+            inv, mse, bad = _inv_hermitian_3x3(g)
         else:
-            inv, mse = _inv_hermitian_4x4(g)
+            inv, mse, bad = _inv_hermitian_4x4(g)
         if self.dmrs_variance:
             transfer = g @ inv
             desired = transfer.diagonal(dim1=-2, dim2=-1).real.clamp_min(0.0)
             power = (inv.real * transfer.real + inv.imag * transfer.imag).sum(-2).clamp_min(0.0)
             variance = desired * mse + (self.dmrs_variance * rank_count) * power
-            return desired.square() / torch.where(variance > 0.0, variance, 1.0)
-        desired = (g.real * inv.real + g.imag * inv.imag).sum(-1).clamp_min(0.0)
-        return desired / mse
+            out = desired.square() / torch.where(variance > 0.0, variance, 1.0)
+        else:
+            desired = (g.real * inv.real + g.imag * inv.imag).sum(-1).clamp_min(0.0)
+            out = desired / mse
+        if bad.any():
+            out[bad] = self._sinr_from_gram_eigh(g[bad], rank_count)
+        return out
 
     def _sinr_from_gram(self, r, count):
         """General 4x4 fallback preserving direct caller compatibility."""

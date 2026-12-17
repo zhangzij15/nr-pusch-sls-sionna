@@ -182,6 +182,124 @@ class MuSchedulingTest(unittest.TestCase):
         np.testing.assert_array_equal(rx.sent[0][0], [0, 0, 0])
         np.testing.assert_array_equal(rx.sent[0][1], [2, 2, 2])
 
+    def test_allocate_mu_handles_zero_users_and_maximizes_empty_band_pf_score(self):
+        # 1) Zero-user sector layout must return cleanly without IndexError.
+        empty_ok = np.zeros((0, 5), dtype=bool)
+        empty_i = np.zeros((0, 5), dtype=int)
+        empty_f = np.zeros((0, 5), dtype=float)
+        bands0, ranks0, ports0 = allocate_mu(
+            (empty_ok, empty_i, empty_f),
+            (empty_ok, empty_i, empty_f),
+            np.ones(0),
+            np.ones(0, dtype=bool),
+            empty_ok,
+            np.empty((2, 0), dtype=int),
+            np.zeros(0, dtype=int),
+            np.zeros(0, dtype=int),
+        )
+        self.assertEqual((len(bands0), len(ranks0), len(ports0)), (0, 0, 0))
+
+        # 2) Empty band with double=False where pair_scores[:, 0] > solo_best must pick the higher PF score.
+        solo_ok = np.zeros((2, 5), dtype=bool)
+        pair_ok = np.zeros((2, 5), dtype=bool)
+        solo_ok[0, 0] = True
+        pair_ok[1, 0] = True
+        solo = (solo_ok, np.full((2, 5), 4), np.broadcast_to([[5.0], [1.0]], (2, 5)))
+        paired = (pair_ok, np.full((2, 5), 2), np.broadcast_to([[1.0], [10.0]], (2, 5)))
+        bands, ranks, ports = allocate_mu(
+            solo, paired, np.ones(2), np.ones(2, bool),
+            np.zeros((2, 5), bool), np.array([[0, 1]]),
+            np.zeros(2, int), np.zeros(2, int),
+        )
+        np.testing.assert_array_equal(bands, [-1, 0])
+        np.testing.assert_array_equal(ranks, [0, 2])
+        np.testing.assert_array_equal(ports, [0, 0])
+
+        # 3) Single-UE sector where solo is feasible at rate 4.0 but paired rank-2 has strictly higher rate 9.0.
+        ok1 = np.zeros((1, 5), dtype=bool)
+        ok1[0, 0] = True
+        bands1, ranks1, ports1 = allocate_mu(
+            (ok1, np.full((1, 5), 4), np.full((1, 5), 4.0)),
+            (ok1, np.full((1, 5), 2), np.full((1, 5), 9.0)),
+            np.ones(1), np.ones(1, bool),
+            np.zeros((1, 5), bool), np.array([[0]]),
+            np.zeros(1, int), np.zeros(1, int),
+        )
+        np.testing.assert_array_equal(bands1, [0])
+        np.testing.assert_array_equal(ranks1, [2])
+        np.testing.assert_array_equal(ports1, [0])
+
+    def test_admission_cache_paired_choices_validation_overflow_clipping_and_receiver_identity(self):
+        import gc
+        import warnings
+
+        torch.set_num_threads(2)
+
+        class WeakRx:
+            def __init__(self, pred):
+                self.pred = pred
+                self.rank = np.full((2, 5), 4, dtype=int)
+                self.available = np.ones((2, 5), dtype=bool)
+                self.last_report = np.zeros((2, 5), dtype=int)
+                self.rank_policy = "capacity"
+
+        for min_mcs in (0, 3):
+            link = BandLink(min_mcs=min_mcs)
+            cache = AdmissionCache(link, rank1_rescue=True)
+            rx = WeakRx(np.full((2, 5, 4, 2, 4), 10.0, dtype=np.float32))
+
+            # Validation in paired_choices matches mask().
+            for bad_offset in (
+                np.array([np.nan, 0.0]),
+                np.array([np.inf, 0.0]),
+                np.array([0.0]),
+                np.array([True, False]),
+                [True, 0.0],
+            ):
+                with self.subTest(min_mcs=min_mcs, bad_offset=bad_offset), self.assertRaises(ValueError):
+                    cache.paired_choices(rx, bad_offset, None)
+            for bad_probe in (np.array([0, 1]), np.array([True]), np.array([0.0, 1.0])):
+                with self.subTest(min_mcs=min_mcs, bad_probe=bad_probe), self.assertRaises(ValueError):
+                    cache.paired_choices(rx, np.zeros(2), bad_probe)
+
+            # Extreme finite OLLA offsets must never emit RuntimeWarning: overflow.
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                m = cache.mask(rx, np.array([5000.0, -5000.0]), np.zeros(2, dtype=bool))
+                ok, ranks, _ = cache.paired_choices(rx, np.array([5000.0, -5000.0]), np.zeros(2, dtype=bool))
+            overflow_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+            self.assertEqual(overflow_warnings, [])
+            self.assertTrue(m[0].all())
+            self.assertFalse(m[1].any())
+            self.assertTrue(ok[0].all())
+            self.assertFalse(ok[1].any())
+            self.assertTrue((ranks[0] == 2).all())
+
+        # Reusing one AdmissionCache across distinct Receiver instances with identical last_report must refresh.
+        link = BandLink()
+        cache = AdmissionCache(link, rank1_rescue=True)
+        rx_strong = WeakRx(np.full((2, 5, 4, 2, 4), 100.0, dtype=np.float32))
+        rx_weak = WeakRx(np.full((2, 5, 4, 2, 4), 1e-8, dtype=np.float32))
+        self.assertTrue(cache.mask(rx_strong, np.zeros(2), np.zeros(2, dtype=bool)).all())
+        self.assertTrue(cache.paired_choices(rx_strong, np.zeros(2), np.zeros(2, dtype=bool))[0].all())
+        self.assertFalse(cache.mask(rx_weak, np.zeros(2), np.zeros(2, dtype=bool)).any())
+        self.assertFalse(cache.paired_choices(rx_weak, np.zeros(2), np.zeros(2, dtype=bool))[0].any())
+
+        # Also test after garbage collection of the previous weakrefable receiver AND with SimpleNamespace mocks.
+        del rx_strong
+        gc.collect()
+        rx_strong2 = WeakRx(np.full((2, 5, 4, 2, 4), 100.0, dtype=np.float32))
+        self.assertTrue(cache.mask(rx_strong2, np.zeros(2), np.zeros(2, dtype=bool)).all())
+        ns_weak = SimpleNamespace(
+            pred=np.full((2, 5, 4, 2, 4), 1e-8, dtype=np.float32),
+            rank=np.full((2, 5), 4, dtype=int),
+            available=np.ones((2, 5), dtype=bool),
+            last_report=np.zeros((2, 5), dtype=int),
+            rank_policy="capacity",
+        )
+        self.assertFalse(cache.mask(ns_weak, np.zeros(2), np.zeros(2, dtype=bool)).any())
+        self.assertFalse(cache.paired_choices(ns_weak, np.zeros(2), np.zeros(2, dtype=bool))[0].any())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -198,6 +198,35 @@ class SoftQamTest(unittest.TestCase):
             self.assertTrue(torch.isfinite(out).all())
             self.assertEqual(out.item(), 0.0)
 
+    def test_extreme_snr_tiny_variance_overflow_stays_finite_cpu_and_cuda(self):
+        devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+        cases = (
+            ("c64_amp", torch.complex64, 1e25 + 0j, 1.5e25 + 0j, 1e-30),
+            ("c64_phase", torch.complex64, 1e25 + 0j, 1e25 * (math.cos(0.3) + 1j * math.sin(0.3)), 1e-30),
+            ("c64_phase45", torch.complex64, 1e25 + 0j, 1e25 * (math.cos(0.8) + 1j * math.sin(0.8)), 1e-30),
+            ("c128_amp", torch.complex128, 1e200 + 0j, 1.5e200 + 0j, 1e-200),
+            ("c128_phase", torch.complex128, 1e200 + 0j, 1e200 * (math.cos(0.3) + 1j * math.sin(0.3)), 1e-200),
+            ("c128_huge", torch.complex128, 1e300 + 0j, 1.5e300 + 0j, 1e-300),
+            ("c128_asym", torch.complex128, 1.0 + 0j, 1e30 + 0j, 1.0),
+        )
+        cpu_vals = {}
+        for dev in devices:
+            for name, dt, w, a, v in cases:
+                wt = torch.tensor([w], dtype=dt, device=dev)
+                at = torch.tensor([a], dtype=dt, device=dev)
+                vt = torch.tensor([v], dtype=wt.real.dtype, device=dev)
+                for order in (2, 4, 6):
+                    for clip in (True, False):
+                        with self.subTest(dev=dev, case=name, order=order, clip=clip):
+                            got = soft_decision_sinr(wt, at, vt, order, clip_llr=clip)
+                            self.assertTrue(torch.isfinite(got).all())
+                            self.assertGreaterEqual(got.item(), 0.0)
+                            key = (name, order, clip)
+                            if dev == "cpu":
+                                cpu_vals[key] = got.item()
+                            else:
+                                self.assertTrue(math.isclose(got.item(), cpu_vals[key], rel_tol=1e-4, abs_tol=1e-4))
+
 
 if __name__ == "__main__":
     unittest.main()

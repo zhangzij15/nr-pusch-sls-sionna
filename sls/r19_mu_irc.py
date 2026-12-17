@@ -6,6 +6,7 @@ local PRBs. Covariance training removes the four home frequency-domain
 codes per PRB and DM-RS symbol, including unused codes.
 """
 from functools import lru_cache
+import math
 
 import numpy as np
 import torch
@@ -62,12 +63,30 @@ def covariance_from_snapshots(samples, *, strata=1, return_sample=False):
             f"need at least two snapshots per stratum and n divisible by strata (got n={n}, strata={strata})"
         )
     work_dtype = torch.complex128 if samples.is_complex() else torch.float64
+    if samples.numel() == 0:
+        cov = torch.empty((*samples.shape[:-2], d, d), device=samples.device, dtype=samples.dtype)
+        weight_out = torch.empty(samples.shape[:-2], device=samples.device, dtype=samples.real.dtype)
+        return (cov, weight_out, cov.clone()) if return_sample else (cov, weight_out)
+    if samples.is_complex():
+        s_max = torch.maximum(samples.real.abs(), samples.imag.abs()).amax()
+        finite_ok = torch.isfinite(samples.real).all() & torch.isfinite(samples.imag).all()
+    else:
+        s_max = samples.abs().amax()
+        finite_ok = torch.isfinite(samples).all()
+    ok_val, max_val = torch.stack((finite_ok.to(torch.float64), s_max.to(torch.float64))).tolist()
+    if not ok_val:
+        raise ValueError("samples must be finite")
     s = samples.to(work_dtype)
+    scale2 = 1.0
+    if 1e30 < max_val < 1e150:
+        exp = math.floor(math.log2(max_val))
+        s = s * math.ldexp(1.0, -exp)
+        scale2 = math.ldexp(1.0, 2 * exp)
     eye = torch.eye(d, device=samples.device, dtype=work_dtype)
     norms2 = s.abs().square().sum(-2)
     if strata == 1:
         sample_cov = (s @ s.mH) / n
-        sample_cov = 0.5 * (sample_cov + sample_cov.mH)
+        sample_cov = 0.5 * sample_cov + 0.5 * sample_cov.mH
         scale = sample_cov.diagonal(dim1=-2, dim2=-1).real.mean(-1)
         anisotropy = (sample_cov - scale[..., None, None] * eye).abs().square().sum((-1, -2))
         variance = ((1. - 1./d) * norms2.square().mean(-1) - anisotropy) / (n - 1)
@@ -77,7 +96,7 @@ def covariance_from_snapshots(samples, *, strata=1, return_sample=False):
         groups = s.unflatten(-1, (strata, n // strata)).transpose(-3, -2)
         comb_cov = (groups @ groups.mH) / groups.size(-1)
         sample_cov = comb_cov.mean(-3)
-        sample_cov = 0.5 * (sample_cov + sample_cov.mH)
+        sample_cov = 0.5 * sample_cov + 0.5 * sample_cov.mH
         scale = sample_cov.diagonal(dim1=-2, dim2=-1).real.mean(-1)
         anisotropy = (sample_cov - scale[..., None, None] * eye).abs().square().sum((-1, -2))
         comb_mean = comb_cov.diagonal(dim1=-2, dim2=-1).real.mean(-1)
@@ -88,6 +107,13 @@ def covariance_from_snapshots(samples, *, strata=1, return_sample=False):
     work_eps = torch.finfo(scale.dtype).eps
     out_eps = torch.finfo(samples.real.dtype).eps
     weight = torch.where(anisotropy > 0, variance / anisotropy.clamp_min(work_eps**2), 1.).clamp(0., 1.)
+    if n >= d:
+        minimum = torch.linalg.eigvalsh(sample_cov)[..., 0]
+    if scale2 != 1.0:
+        sample_cov = sample_cov * scale2
+        scale = scale * scale2
+        if n >= d:
+            minimum = minimum * scale2
     jitter = out_eps * d * scale.clamp_min(1.)
     loading = weight * scale.clamp_min(1.) + jitter
     # Always verify the minimum eigenvalue in double precision so numerical
@@ -96,12 +122,22 @@ def covariance_from_snapshots(samples, *, strata=1, return_sample=False):
     if n < d:
         required = 1. + jitter
     else:
-        minimum = torch.linalg.eigvalsh(sample_cov)[..., 0]
         required = 1. - (1. - weight) * minimum + jitter
     loading = torch.maximum(loading, required)
-    cov = ((1. - weight[..., None, None]) * sample_cov + loading[..., None, None] * eye).to(samples.dtype)
+    cov_64 = (1. - weight[..., None, None]) * sample_cov + loading[..., None, None] * eye
     weight_out = weight.to(samples.real.dtype)
-    return (cov, weight_out, sample_cov.to(samples.dtype)) if return_sample else (cov, weight_out)
+    keep_double = False
+    if samples.real.dtype == torch.float32 and max_val > 1e18:
+        max_diag = cov_64.diagonal(dim1=-2, dim2=-1).real.amax()
+        if return_sample:
+            max_diag = torch.maximum(max_diag, sample_cov.diagonal(dim1=-2, dim2=-1).real.amax())
+        max_d_val = float(max_diag.item())
+        keep_double = (not math.isfinite(max_d_val)) or (max_d_val > torch.finfo(torch.float32).max)
+    cov = cov_64 if keep_double else cov_64.to(samples.dtype)
+    if return_sample:
+        raw_out = sample_cov if keep_double else sample_cov.to(samples.dtype)
+        return cov, weight_out, raw_out
+    return cov, weight_out
 
 
 def estimate_from_pilots(observation, own_pilots, nullspace, active, *, return_sample=False, port_mapping=None):
@@ -157,8 +193,11 @@ def _data_sinr_terms(weights, local, external, gain_estimate=None, *, covariance
     estimated_leakage.diagonal(dim1=-2, dim2=-1).zero_()
     # MU ICE and RCE both learn external interference plus noise from pilots.
     # The separate full-array SU reference assumes a known external covariance.
-    measured_outside = (outside if covariance_estimate is None else
-                        (weights.conj() * (covariance_estimate @ weights)).sum(-2).real.clamp_min(0.))
+    if covariance_estimate is None:
+        measured_outside = outside
+    else:
+        w_cov = weights.to(covariance_estimate.dtype)
+        measured_outside = (w_cov.conj() * (covariance_estimate @ w_cov)).sum(-2).real.clamp_min(0.).to(outside.dtype)
     metric_variance = measured_outside + estimated_leakage.sum(-1)
     return own, assumed, interference, metric_variance
 
@@ -244,6 +283,9 @@ def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
     cells = torch.as_tensor(cells, dtype=torch.long, device=device)
     active = torch.as_tensor(local_active, dtype=torch.bool, device=device)[:, None, :]
     d = local.shape[-2]
+    if (isinstance(dmrs_symbols, (bool, np.bool_)) or not isinstance(dmrs_symbols, (int, np.integer))
+            or int(dmrs_symbols) not in (1, 2)):
+        raise ValueError("DMRS length must be one or two symbols")
     dmrs_symbols = int(dmrs_symbols)
     re_count = 12 * dmrs_symbols
     grids, complements = _training_pilots(widths, num_cells, int(slot) % 20, device, dmrs_symbols, ruu_mode)
@@ -322,7 +364,12 @@ def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
                                                                return_sample=True, **options)
     selected = local if dmrs_csi == "ice" else estimated
     weights = joint_weights(selected, cov)
-    secondary = (secondary_data,) if isinstance(secondary_data, tuple) else (secondary_data or ())
+    if not secondary_data:
+        secondary = ()
+    elif isinstance(secondary_data, tuple) and len(secondary_data) == 4 and not isinstance(secondary_data[0], tuple):
+        secondary = (secondary_data,)
+    else:
+        secondary = secondary_data
     extra_samples = list(additional_data) if additional_data is not None else None
     gain = estimated if dmrs_csi == "rce" else None
     if extra_samples is not None:

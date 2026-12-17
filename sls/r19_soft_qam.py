@@ -389,6 +389,37 @@ def _bucket_chunk_size(order, same_axes, is_sharp, is_double, logarithmic=False)
     return 512
 
 
+def _scaled_demapper_coords(h, est, v_sel):
+    """Compute rotated channel & assumed amplitude in float64 without overflow or underflow."""
+    h_d = h.to(torch.complex128 if h.is_complex() else torch.float64)
+    est_d = est.to(torch.complex128 if est.is_complex() else torch.float64)
+    std_d = v_sel.double().sqrt()
+    h_max = torch.maximum(h_d.real.abs(), h_d.imag.abs()) if h_d.is_complex() else h_d.abs()
+    e_max = torch.maximum(est_d.real.abs(), est_d.imag.abs()) if est_d.is_complex() else est_d.abs()
+    s_norm = torch.maximum(torch.maximum(h_max, e_max), std_d).clamp_min(torch.finfo(torch.float64).tiny)
+    h_n = h_d / s_norm
+    est_n = est_d / s_norm
+    std_n = std_d / s_norm
+    est_abs_n = est_n.abs()
+    rot_n = h_n * (est_n.conj() / est_abs_n)
+    rot_r_n = rot_n.real
+    rot_i_n = rot_n.imag if rot_n.is_complex() else torch.zeros_like(rot_r_n)
+    # Preserve exact h/est geometry while capping >+140 dB SNR (80 dB above the
+    # 60 dB AWGN curve ceiling) so quadratic demapper metrics never overflow float64.
+    min_n = torch.minimum(h_n.abs(), est_abs_n)
+    std_eff = torch.maximum(std_n, min_n * 1e-7)
+    rot_r_d = rot_r_n / std_eff
+    rot_i_d = rot_i_n / std_eff
+    amp_d = est_abs_n / std_eff
+    # Bound extreme asymmetric ratios while keeping phase and O(1) partner exact.
+    rot_mag = torch.hypot(rot_r_d, rot_i_d)
+    rot_cap = torch.where(rot_mag > 1e7, 1e7 / rot_mag.clamp_min(1e7), torch.ones_like(rot_mag))
+    rot_r_d = rot_r_d * rot_cap
+    rot_i_d = rot_i_d * rot_cap
+    amp_d = amp_d.clamp_max(1e7)
+    return rot_r_d, rot_i_d, amp_d
+
+
 @torch.inference_mode()
 def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_variance=None, clip_llr=True):
     """AWGN-equivalent SINR with LDPC input saturation. Disable clipping for raw APP diagnostics."""
@@ -467,19 +498,26 @@ def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_
         est = assumed_flat[sel_idx]
         v_sel = var_flat[sel_idx]
         mv_sel = mvar_flat[sel_idx]
-        std_sel = v_sel.sqrt()
-        rotated = h * (est.conj() / est.abs()) / std_sel
-        rot_r = rotated.real
-        rot_i = rotated.imag if torch.is_complex(rotated) else torch.zeros_like(rot_r)
-        amp = est.abs() / std_sel
-        scale_d = v_sel.double() / mv_sel.double()
+        rot_r_d, rot_i_d, amp_d = _scaled_demapper_coords(h, est, v_sel)
+        scale_d = (v_sel.double() / mv_sel.double()).clamp_max(1e100)
+        rot_r = rot_r_d.to(v_sel.dtype)
+        rot_i = rot_i_d.to(v_sel.dtype)
+        amp = amp_d.to(v_sel.dtype)
         scale = scale_d.to(amp.dtype)
         # With the two axes aligned, the orthogonal PAM symbol has no
         # influence on a bit metric. Allow only roundoff in this decision.
-        aligned = rot_i.abs() <= 8 * eps * rot_r.abs()
+        aligned = rot_i_d.abs() <= 8 * eps * rot_r_d.abs()
         if amp.dtype == torch.float32:
-            bound = 2.0 * (rot_r.abs() + rot_i.abs()) + 1.5 * amp + 12.0
-            overflow = (~torch.isfinite(scale)) | (bound.double().square() * scale_d > 1e35)
+            bound = 2.0 * (rot_r_d.abs() + rot_i_d.abs()) + 1.5 * amp_d + 12.0
+            max_coord = torch.maximum(torch.maximum(rot_r_d.abs(), rot_i_d.abs()), amp_d)
+            overflow = (
+                (~torch.isfinite(scale))
+                | (~torch.isfinite(rot_r))
+                | (~torch.isfinite(rot_i))
+                | (~torch.isfinite(amp))
+                | (max_coord > 1e4)
+                | (bound.square() * scale_d > 1e35)
+            )
         else:
             overflow = torch.zeros_like(aligned)
         levels = _constants(order, device, amp.dtype)[0]
@@ -528,12 +566,9 @@ def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_
         # Bundle both rare FP64 fallback flags into one 2-bool D2H transfer; skip all
         # FP64 casts on the 99.9% fast path where neither sensitive nor near_zero triggers.
         has_sens, has_nz = (bool(x) for x in torch.stack((sensitive.any(), near_zero.any())).tolist())
-        rot_r_d = rot_i_d = amp_d = slope_d = None
+        slope_d = None
         if has_sens:
             levels_d = _constants(order, device, torch.float64)[0]
-            rot_r_d = rot_r.double()
-            rot_i_d = rot_i.double()
-            amp_d = amp.double()
             slope_d = 2 * (levels_d[1] - levels_d[0]) * amp_d * scale_d
             sharp_d = slope_d > 4.
             if clip_llr:
@@ -576,11 +611,8 @@ def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_
             # Invert from zero to the first AWGN point in linear SINR. Integrate
             # loss relative to zero information there to retain tiny gains that
             # are lost when subtracting the two uncentered expectations.
-            if rot_r_d is None:
+            if slope_d is None:
                 levels_d = _constants(order, device, torch.float64)[0]
-                rot_r_d = rot_r.double()
-                rot_i_d = rot_i.double()
-                amp_d = amp.double()
                 slope_d = 2 * (levels_d[1] - levels_d[0]) * amp_d * scale_d
             floor_information = -zero_information * torch.expm1(zero_target - axis[0])
             sharp_c = slope_d > 4.

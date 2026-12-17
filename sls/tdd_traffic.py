@@ -1,6 +1,7 @@
 """TDD slot timing and traffic interface. Traffic uses the calendar-slot clock."""
 
 from dataclasses import dataclass
+from numbers import Integral
 from typing import Protocol, runtime_checkable
 
 import torch
@@ -13,6 +14,11 @@ class TDDPattern:
 
     @classmethod
     def build(cls, pattern: str, ul_slots: int):
+        if (not isinstance(pattern, str)
+                or isinstance(ul_slots, bool)
+                or not isinstance(ul_slots, Integral)):
+            raise ValueError("expected a valid D/S/U pattern and a positive UL slot count")
+        ul_slots = int(ul_slots)
         offsets = [i for i, kind in enumerate(pattern) if kind == "U"]
         if not offsets or set(pattern) - set("DSU") or ul_slots <= 0:
             raise ValueError("expected a valid D/S/U pattern and a positive UL slot count")

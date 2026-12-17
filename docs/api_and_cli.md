@@ -157,9 +157,10 @@ pusch-sls [OPTIONS]          # 执行 `pip install -e .` 安装后可用
 
 > [!TIP]
 > **CLI 自动联动保护**（详见 [`sls/api.py`](../sls/api.py) `cli_main`）：命令行遇到以下覆写时会自动对齐关联开关，减少手动配置出错：
+> - 显式传 `--channel-model four-group` 且未指定 `--mu-irc`/`--srs-model` → 自动退回单用户 `mu_irc=False` 与 `fixed_nmse`（并联动重置 `single_user` / `flat` / `dmrs_symbols=1`）；
 > - 显式传 `--no-mu-irc` 且未指定 `--mu-prediction`/`--ruu-mode`/`--dmrs-symbols` → 自动设为 `single_user` / `flat` / `1`；
-> - 显式传 `--srs-model fixed_nmse` 且未指定 `--mu-prediction`/`--dmrs-symbols` → 自动设为 `single_user` / `1`；
-> - 显式传 `--precoding svd` 且未指定 `--codebook-subset`/`--full-power-mode` → 自动重置为默认全集与 `full`；
+> - 显式传 `--srs-model fixed_nmse`（或 `--mu-prediction single_user`）且未指定关联开关 → 自动对齐 `mu_prediction=single_user` 与 `dmrs_symbols=1`；
+> - 显式传 `--precoding svd`（或 `--codebook-subset fullyAndPartialAndNonCoherent` 且未指定 `--full-power-mode`） → 自动重置关联码本子集 / `full_power_mode=full`；
 > - 显式传 `--no-outdoor-only` 且未指定 `--outdoor-mixed-speeds` → 自动设为 `False`。
 
 ---

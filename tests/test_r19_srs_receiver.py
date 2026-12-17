@@ -198,6 +198,75 @@ class SoundingReceiverTest(unittest.TestCase):
         np.testing.assert_array_equal(changed_reference.pred, measured.pred)
         np.testing.assert_array_equal(changed_reference.spatial_srs, measured.spatial_srs)
 
+    def test_srs_pilots_width_10_11_and_strict_argument_validation(self):
+        from sls.r19_srs_pilots import (
+            full_hop_filters, overlapping_noise_roots, srs_hop_resources,
+            srs_ls_projections, srs_pilot_grid, srs_pilot_matrices,
+        )
+
+        # Widths 10 and 11 align their 8-PRB SRS resource cleanly with both 3-PRB windows.
+        for bands, exp_starts, exp_widths in (
+            ((10,), (1,), (8,)),
+            ((11,), (1,), (8,)),
+            ((10, 11, 13), (1, 11, 21), (8, 8, 12)),
+        ):
+            self.assertEqual(srs_hop_resources(bands), (exp_starts, exp_widths))
+            for hop in range(len(bands)):
+                for comb in (0, 1):
+                    grid = srs_pilot_grid(bands, 0, comb, hop=hop)
+                    self.assertEqual(grid.shape, (2, 3, 4, 12))
+                    pilots, proj, root, var = full_hop_filters(bands, hop, comb, 2, "cpu")
+                    self.assertEqual(pilots.shape, (2, 6 * exp_widths[hop], 4))
+                    self.assertTrue(torch.isfinite(var).all())
+            x_mat, dec = srs_pilot_matrices(bands, 2, "cpu")
+            self.assertEqual(x_mat.shape, (len(bands), 2, 2, 4, 18))
+            mix, nroot = srs_ls_projections(bands, 2, "cpu")
+            self.assertEqual(mix.shape[:4], (len(bands), 2, 2, 2))
+            self.assertTrue(torch.isfinite(dec.real).all() and torch.isfinite(nroot.real).all())
+
+        # Warm cache first so bool args cannot bypass validation via True == 1 / False == 0.
+        full_hop_filters((13, 13), 0, 0, 1, "cpu")
+        full_hop_filters((13, 13), 1, 1, 1, "cpu")
+        for bad_hop in (True, False, -1, 2, 0.0):
+            with self.subTest(bad_hop=bad_hop), self.assertRaises(ValueError):
+                full_hop_filters((13, 13), bad_hop, 0, 1, "cpu")
+        for bad_comb in (True, False, -1, 2, 4, 0.0):
+            with self.subTest(bad_comb=bad_comb), self.assertRaises(ValueError):
+                full_hop_filters((13,), 0, bad_comb, 1, "cpu")
+        for bad_cells in (True, False, 0, -1, 1009, 1.0):
+            with self.subTest(bad_cells=bad_cells), self.assertRaises(ValueError):
+                full_hop_filters((13,), 0, 0, bad_cells, "cpu")
+            with self.subTest(bad_mat_cells=bad_cells), self.assertRaises(ValueError):
+                srs_pilot_matrices((13,), bad_cells, "cpu")
+            with self.subTest(bad_proj_cells=bad_cells), self.assertRaises(ValueError):
+                srs_ls_projections((13,), bad_cells, "cpu")
+        for args in (
+            (True, 0, 0, 0),
+            (13, True, 0, 0),
+            (13, 0, True, 0),
+            (13, 0, False, 0),
+            ((13, 13), 0, 0, True),
+            ((13, 13), 0, 0, False),
+        ):
+            with self.subTest(grid_args=args), self.assertRaises(ValueError):
+                srs_pilot_grid(args[0], args[1], args[2], hop=args[3])
+        with self.assertRaises(ValueError):
+            overlapping_noise_roots((65, 65, 65, 65, 13), 3, 4, True, 1, "cpu")
+
+    def test_estimate_sounding_c64_1e20_avoids_inf_times_zero_nan(self):
+        devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devices:
+            rng = torch.Generator(device=dev).manual_seed(2026)
+            for n_stat in (8, 20):
+                obs = torch.randn((2, 256, n_stat), dtype=torch.complex64, device=dev, generator=rng) * 1e20
+                obs[1] = 0.0
+                obs[1, 0, :8] = 1e20
+                h, unc = estimate_sounding(obs, torch.ones((2, 2), dtype=torch.float32, device=dev))
+                self.assertEqual(h.shape, (2, 2, 256, 4))
+                self.assertEqual(unc.shape, (2, 2, 128))
+                self.assertTrue(torch.isfinite(h.real).all() and torch.isfinite(h.imag).all())
+                self.assertTrue(torch.isfinite(unc).all() and (unc >= 0).all())
+
 
 if __name__ == "__main__":
     unittest.main()

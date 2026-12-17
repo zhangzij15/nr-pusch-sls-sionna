@@ -69,10 +69,19 @@ class LowMCSLookup:
         if (isinstance(min_mcs, (bool, np.bool_)) or not isinstance(min_mcs, (int, np.integer))
                 or not 0 <= int(min_mcs) < 3):
             raise ValueError("min_mcs for LowMCSLookup must be an integer in 0..2")
+        if (isinstance(max_layers, (bool, np.bool_)) or not isinstance(max_layers, (int, np.integer))
+                or int(max_layers) < 1):
+            raise ValueError("max_layers must be a positive integer")
+        max_layers = int(max_layers)
         self.min_mcs = int(min_mcs)
         self.re_per_prb = int(re_per_prb)
         table_re = 144 if self.re_per_prb == 144 else 156
         n_low = 3 - self.min_mcs
+        if (not torch.is_tensor(cb_sizes) or cb_sizes.ndim != 2
+                or cb_sizes.shape[0] < 2 or cb_sizes.shape[1] < n_low):
+            raise ValueError("cb_sizes must be a non-empty 2-D tensor with at least one unit row and 3 - min_mcs columns")
+        if not torch.is_tensor(num_cb) or num_cb.shape != cb_sizes.shape:
+            raise ValueError("num_cb must match cb_sizes shape")
         sizes = cb_sizes[:, :n_low].detach().cpu().numpy().astype(np.int64)
         blocks = num_cb[:, :n_low].detach().cpu().numpy().astype(np.int64)
         shape = (max_layers, len(sizes), 3, 2)
@@ -99,6 +108,8 @@ class LowMCSLookup:
                                 curves.append(low_mcs_curve(*key, re_per_prb=table_re))
                             ids[layers - 1, unit, mcs, j] = by_size[key]
                             multiplicity[layers - 1, unit, mcs, j] = count
+        if not curves:
+            raise ValueError("cb_sizes and num_cb produced no supported low-MCS resource curves")
         width = max(len(x) for x, _ in curves)
         knots = np.full((len(curves), width), np.inf)
         probabilities = np.zeros_like(knots)
@@ -117,7 +128,9 @@ class LowMCSLookup:
         indices = (layers.long() - 1, units.long(), mcs.long())
         curves = self.ids[indices]
         n = self.count[indices]
-        db = (10 * torch.log10(linear.double())).unsqueeze(-1).expand_as(curves)
+        is_nan = torch.isnan(linear)
+        safe_linear = torch.where(linear < 0, torch.zeros_like(linear), linear)
+        db = (10 * torch.log10(safe_linear.double())).unsqueeze(-1).expand_as(curves)
         knots = self.knots[curves]
         upper = torch.searchsorted(knots, db.unsqueeze(-1).contiguous(), right=True).squeeze(-1)
         last = self.last[curves]
@@ -131,7 +144,8 @@ class LowMCSLookup:
         cbler = torch.where(db > self.knots[curves, last], 0.,
                             torch.where(upper == 0, 1., at_edge))
         p = torch.where(n > 0, cbler.clamp(0., 1.), 0.)
-        return (-torch.expm1((n * torch.log1p(-p)).sum(-1))).float()
+        out = (-torch.expm1((n * torch.log1p(-p)).sum(-1))).float()
+        return torch.where(is_nan, out.new_full((), float("nan")), out)
 
 
 def measured_tbler(phy, low, mcs, effective, units, cb_size, ncb, layers=1, *, grants):

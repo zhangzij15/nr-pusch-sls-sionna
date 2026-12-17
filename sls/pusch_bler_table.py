@@ -12,6 +12,7 @@ from sionna.sys import PHYAbstraction
 
 DATA = Path(__file__).parent / "data" / "pusch_cb_awgn.json"
 MAX_BG2_CB_BITS = 3840
+_MAX_FLOAT32_SINR = 1e30  # +300 dB, safely below float32 max and far above the 60 dB grid top
 _EXPECTED_GRANT_MCS = {
     1: frozenset(range(3, 29)),
     2: frozenset((3, 4, 5, 6, 7, 9, 28)),
@@ -120,10 +121,26 @@ class PuschTable1(PHYAbstraction):
     """Use one forward grid for selection, decoding, inverse lookup and cached admission."""
 
     def __init__(self, eesm, device, re_per_prb=156):
-        self.re_per_prb = re_per_prb
+        if (isinstance(re_per_prb, (bool, np.bool_)) or not isinstance(re_per_prb, (int, np.integer))
+                or int(re_per_prb) <= 0):
+            raise ValueError("re_per_prb must be a positive integer")
+        self.re_per_prb = int(re_per_prb)
         table = files("sionna.sys").joinpath("bler_tables", "PDSCH_table1.json")
         super().__init__(sinr_effective_fun=eesm, load_bler_tables_from=str(table),
                          snr_db_interp_min_max_delta=(-5., 60.01, .1), precision="single", device=device)
+
+    def get_bler(self, mcs_index, mcs_table_index, mcs_category, cb_size, snr_eff):
+        if not isinstance(snr_eff, torch.Tensor):
+            snr_eff = torch.as_tensor(snr_eff, dtype=torch.float64, device=self.device)
+        if snr_eff.is_floating_point():
+            if snr_eff.dtype not in (torch.float32, torch.float64):
+                snr_eff = snr_eff.to(torch.float32)
+            snr_eff = torch.where(
+                torch.isfinite(snr_eff) & (snr_eff > _MAX_FLOAT32_SINR),
+                snr_eff.new_full((), _MAX_FLOAT32_SINR),
+                snr_eff,
+            )
+        return super().get_bler(mcs_index, mcs_table_index, mcs_category, cb_size, snr_eff)
 
     def _interpolate_bler(self):
         super()._interpolate_bler()
@@ -190,6 +207,8 @@ def tbler_from_cbler(cbler, blocks):
 
 def center_grant_sinr(sinr):
     """Center very strong grants before EESM exponentiation, once per UE, across all MCS."""
+    if sinr.ndim < 2 or sinr.shape[1] == 0 or sinr.flatten(1).shape[1] == 0:
+        raise ValueError("center_grant_sinr requires at least one PRB (shape[1] >= 1)")
     minimum = torch.where(sinr > 0, sinr, torch.inf).flatten(1).amin(1)
     shift = torch.where(minimum.isfinite(), (minimum - 500.).clamp_min(0.), 0.)
     shape = (-1,) + (1,) * (sinr.ndim - 1)

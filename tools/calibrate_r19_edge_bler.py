@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 import json
+import math
+from numbers import Integral, Real
 import os
 import re
 import tempfile
@@ -47,7 +49,34 @@ def _probit_nll_and_grad(theta, x, errors, counts, center):
     return nll, grad
 
 
+def _require_strict_int(value, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+        raise ValueError(f"{name} must be an integer")
+    return int(value)
+
+
+def _require_finite_real(value, name: str) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a finite number")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be a finite number")
+    return val
+
+
 def measure(re_per_prb, rank, mcs, device, blocks):
+    re_per_prb = _require_strict_int(re_per_prb, "re_per_prb")
+    rank = _require_strict_int(rank, "rank")
+    mcs = _require_strict_int(mcs, "mcs")
+    blocks = _require_strict_int(blocks, "blocks")
+    if re_per_prb <= 0:
+        raise ValueError("re_per_prb must be a positive integer")
+    if not 1 <= rank <= 4:
+        raise ValueError("rank must be in 1..4")
+    if not 0 <= mcs <= 28:
+        raise ValueError("mcs must be in 0..28")
+    if blocks <= 0:
+        raise ValueError("blocks must be a positive integer")
     qm, rate = decode_mcs_index(torch.tensor(mcs), 1, is_pusch=True, transform_precoding=False, device="cpu")
     qm, rate = int(qm), float(rate)
     total = 13 * re_per_prb * rank * qm
@@ -147,27 +176,44 @@ def _resolve_device(device: str) -> str:
     idx = int(value.split(":", 1)[1])
     if idx > 127:
         raise ValueError(f"CUDA device index {idx} out of valid range")
-    if torch.cuda.is_available():
-        count = torch.cuda.device_count()
-        if idx >= count:
-            raise ValueError(f"CUDA device index {idx} out of range (available: {count})")
+    if not torch.cuda.is_available():
+        raise ValueError(f"CUDA device {value!r} requested, but CUDA is not available")
+    count = torch.cuda.device_count()
+    if idx >= count:
+        raise ValueError(f"CUDA device index {idx} out of range (available: {count})")
     return value
 
 
 def _validate_output_path(raw_output: str | Path) -> Path:
-    if isinstance(raw_output, Path):
-        raw_str = str(raw_output)
+    if isinstance(raw_output, os.PathLike):
+        raw_str = os.fspath(raw_output)
     elif isinstance(raw_output, str):
         raw_str = raw_output
     else:
         raise ValueError("--output must be a file path")
-    if not raw_str or not raw_str.strip():
+    if not isinstance(raw_str, str) or not raw_str.strip():
         raise ValueError("--output must be a non-empty file path")
+    if "\x00" in raw_str:
+        raise ValueError("--output must not contain NUL bytes")
     if raw_str.endswith(("/", "\\")):
         raise ValueError(f"--output must be a file path, not a directory: {raw_str}")
+    tail = re.split(r"[/\\]", raw_str)[-1]
+    if tail in ("", ".", ".."):
+        raise ValueError(f"--output must be a file path, not a directory: {raw_str}")
     path = Path(raw_str)
-    if path.exists() and path.is_dir():
+    try:
+        exists = path.exists()
+    except OSError as exc:
+        raise ValueError(f"Invalid --output path {raw_str!r}: {exc}") from exc
+    if exists and path.is_dir():
         raise ValueError(f"--output path is a directory, not a file: {path}")
+    for parent in path.parents:
+        try:
+            p_exists = parent.exists()
+        except OSError as exc:
+            raise ValueError(f"Invalid parent path {parent} for --output: {exc}") from exc
+        if p_exists and not parent.is_dir():
+            raise ValueError(f"Parent path of --output is not a directory: {parent}")
     return path
 
 
@@ -199,6 +245,51 @@ def _write_json_atomic(path: Path, data: dict) -> None:
             tmp_path.unlink(missing_ok=True)
 
 
+def _strict_settings_equal(a, b) -> bool:
+    if isinstance(a, (bool, np.bool_)) or isinstance(b, (bool, np.bool_)):
+        return isinstance(a, (bool, np.bool_)) and isinstance(b, (bool, np.bool_)) and bool(a) == bool(b)
+    if isinstance(a, dict) or isinstance(b, dict):
+        return (
+            isinstance(a, dict)
+            and isinstance(b, dict)
+            and a.keys() == b.keys()
+            and all(_strict_settings_equal(a[k], b[k]) for k in a)
+        )
+    if isinstance(a, list) or isinstance(b, list):
+        return (
+            isinstance(a, list)
+            and isinstance(b, list)
+            and len(a) == len(b)
+            and all(_strict_settings_equal(x, y) for x, y in zip(a, b, strict=True))
+        )
+    if isinstance(a, Integral) or isinstance(b, Integral):
+        return isinstance(a, Integral) and isinstance(b, Integral) and int(a) == int(b)
+    return type(a) is type(b) and a == b
+
+
+def _validate_curve_entry(row, path: Path) -> tuple[int, int, int]:
+    if not isinstance(row, dict):
+        raise ValueError(f"Malformed curve entry in existing calibration file {path}")
+    re_prb = _require_strict_int(row.get("re_per_prb"), "re_per_prb")
+    rank = _require_strict_int(row.get("rank"), "rank")
+    mcs = _require_strict_int(row.get("mcs"), "mcs")
+    if re_prb <= 0 or not 1 <= rank <= 4 or not 0 <= mcs <= 28:
+        raise ValueError(f"Out-of-range curve key in existing calibration file {path}")
+    _require_finite_real(row.get("midpoint_db"), "midpoint_db")
+    slope = _require_finite_real(row.get("logit_slope_per_db"), "logit_slope_per_db")
+    if slope <= 0.0:
+        raise ValueError(f"logit_slope_per_db must be positive in existing calibration file {path}")
+    holdout = row.get("holdout")
+    if not isinstance(holdout, list) or len(holdout) != 3:
+        raise ValueError(f"Malformed holdout entry in existing calibration file {path}")
+    _require_finite_real(holdout[0], "holdout[0]")
+    errs = _require_strict_int(holdout[1], "holdout[1]")
+    total = _require_strict_int(holdout[2], "holdout[2]")
+    if total <= 0 or not 0 <= errs <= total:
+        raise ValueError(f"Invalid holdout counts in existing calibration file {path}")
+    return (re_prb, rank, mcs)
+
+
 def _load_existing_calibration(path: Path) -> dict:
     try:
         raw_text = path.read_text(encoding="utf8")
@@ -212,9 +303,12 @@ def _load_existing_calibration(path: Path) -> dict:
         raise ValueError(
             f"Malformed calibration file {path}: expected a JSON object with 'settings' dict and 'curves' list"
         )
+    seen = set()
     for row in data["curves"]:
-        if not isinstance(row, dict) or not all(k in row for k in ("re_per_prb", "rank", "mcs")):
-            raise ValueError(f"Malformed curve entry in existing calibration file {path}")
+        key = _validate_curve_entry(row, path)
+        if key in seen:
+            raise ValueError(f"Duplicate curve entry {key} in existing calibration file {path}")
+        seen.add(key)
     return data
 
 
@@ -225,7 +319,7 @@ def main(argv=None):
     parser.add_argument("--blocks", type=int, default=192)
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args(argv)
-    if args.blocks < 24:
+    if isinstance(args.blocks, bool) or args.blocks < 24:
         parser.error("--blocks must be at least 24")
     device = _resolve_device(args.device)
     output_path = _validate_output_path(args.output)
@@ -235,7 +329,7 @@ def main(argv=None):
                     source_sha256=_source_sha256(),
                     procedure="PUSCH RV0 TB CRC, APP QAM, boxplus-phi BP; 5-point probit boundary fit; disjoint pilot, fit and holdout seeds.")
     data = _load_existing_calibration(output_path) if output_path.exists() else dict(settings=settings, curves=[])
-    if data["settings"] != settings:
+    if not _strict_settings_equal(data["settings"], settings):
         raise ValueError("Existing calibration has different settings")
     done = {(r["re_per_prb"], r["rank"], r["mcs"]) for r in data["curves"]}
     for rank, mcs in EDGE_CASES:

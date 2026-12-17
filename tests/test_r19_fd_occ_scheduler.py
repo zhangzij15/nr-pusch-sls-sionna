@@ -592,6 +592,273 @@ class FDOCCScheduleTest(unittest.TestCase):
                 for f in fields(PairGrant):
                     np.testing.assert_array_equal(getattr(got2, f.name), getattr(ref2, f.name))
 
+    def test_reused_cb_version_across_distinct_covariance_objects_invalidates_cache(self):
+        from dataclasses import fields
+        from sls.r19_causal_covariance import CausalMuCovariance, FrozenMuCovariance
+        from sls.r19_mu_radio import sounding_beam_energy
+        from sls.r19_pair_scheduler import PairGrant
+
+        n_ue = 3
+        link = BandLink((65,), min_mcs=0, dmrs_symbols=2)
+        members = np.arange(n_ue)[None, :]
+        gen = torch.Generator().manual_seed(616)
+        h = torch.randn((n_ue, 2, 256, 4), dtype=torch.complex64, generator=gen)
+        beams = torch.linalg.qr(torch.randn((n_ue, 4, 4), dtype=torch.complex64, generator=gen))[0]
+        energy = sounding_beam_energy(h).numpy()
+        snr = np.full(n_ue, 10.0)
+        hist = np.ones(n_ue)
+        elig = np.ones(n_ue, dtype=bool)
+        retry = np.zeros((n_ue, 1), dtype=bool)
+        zr = np.zeros(n_ue, dtype=int)
+        offs = np.zeros((n_ue, 7))
+        probe = np.zeros(n_ue, dtype=bool)
+        excess = torch.zeros((256 * 256, 2), dtype=torch.complex64)
+        exposure = torch.zeros(256 * 256, dtype=torch.float32)
+
+        # 1) Direct FrozenMuCovariance objects reusing identical cb_version values.
+        reused_ver = np.array([[5]], dtype=np.int64)
+        cov_clean = FrozenMuCovariance(1, 1, None, None, None, "cpu", cb_version=reused_ver)
+        cov_noisy = FrozenMuCovariance(1, 1, excess, exposure, torch.full((1, 2), 1e4, dtype=torch.float32),
+                                       "cpu", cb_version=reused_ver)
+        pred = MatchedPrediction(np.zeros(n_ue, dtype=int), (65,), "cpu", dmrs_symbols=2)
+        pred.publish(np.arange(n_ue), np.zeros(n_ue, dtype=int), h, beams, energy, snr, 4, covariance=cov_clean)
+        rx = SimpleNamespace(available=pred.last_report >= 0, mu_prediction=pred)
+        sched = FDOCCScheduler(link, members)
+        warm = sched.allocate(rx, hist, elig, retry, zr, zr, offs, probe)
+        self.assertTrue((warm.mcs >= 0).any())
+
+        pred.publish([0], [0], h[:1], beams[:1], energy[:1], snr[:1], 9, covariance=cov_noisy)
+        got = sched.allocate(rx, hist, elig, retry, zr, zr, offs, probe)
+        ref = FDOCCScheduler(link, members).allocate(rx, hist, elig, retry, zr, zr, offs, probe)
+        for f in fields(PairGrant):
+            np.testing.assert_array_equal(getattr(got, f.name), getattr(ref, f.name))
+
+        # 2) Two distinct CausalMuCovariance instances whose snapshots share cb_version values.
+        hist_a = CausalMuCovariance(1, 1, "cpu")
+        hist_b = CausalMuCovariance(1, 1, "cpu")
+        hist_a.observe(4, [0], [0], np.arange(8)[None], (1e4 * torch.eye(16)).expand(1, 2, 16, 16))
+        snap_a = hist_a.snapshot(9)
+        snap_b = hist_b.snapshot(9)
+        snap_b.cb_version = snap_a.cb_version.copy()
+        pred2 = MatchedPrediction(np.zeros(n_ue, dtype=int), (65,), "cpu", dmrs_symbols=2)
+        pred2.publish(np.arange(n_ue), np.zeros(n_ue, dtype=int), h, beams, energy, snr, 4, covariance=snap_a)
+        rx2 = SimpleNamespace(available=pred2.last_report >= 0, mu_prediction=pred2)
+        sched2 = FDOCCScheduler(link, members)
+        sched2.allocate(rx2, hist, elig, retry, zr, zr, offs, probe)
+        pred2.publish([0], [0], h[:1], beams[:1], energy[:1], snr[:1], 9, covariance=snap_b)
+        got2 = sched2.allocate(rx2, hist, elig, retry, zr, zr, offs, probe)
+        ref2 = FDOCCScheduler(link, members).allocate(rx2, hist, elig, retry, zr, zr, offs, probe)
+        for f in fields(PairGrant):
+            np.testing.assert_array_equal(getattr(got2, f.name), getattr(ref2, f.name))
+
+    def test_harq_spatial_retries_validate_rank_strictly(self):
+        cfg = replace(NETWORK, num_rings=0, users_per_sector=2, num_prbs=1)
+        for fd_occ in (False, True):
+            for bad_rank in (None, 0, 5, -1, True, False, 1.5):
+                with self.subTest(fd_occ=fd_occ, bad_rank=bad_rank):
+                    mac = HarqManager(cfg, torch.zeros(cfg.num_users, dtype=torch.long))
+                    mac.pending[0, 0] = PendingTB(0, 0, 1, 1, 3, 100, np.array([0]),
+                                                  torch.zeros(1), .1, None, rank=bad_rank, dmrs_port_start=0)
+                    with self.assertRaises(ValueError):
+                        mac.plan(1, torch.ones(cfg.num_users, dtype=torch.bool),
+                                 spatial_retries=True, fd_occ=fd_occ)
+                    self.assertIsNone(mac._slot)
+
+    def test_harq_finish_edge_cases_and_atomic_ftp3_confirm_rollback(self):
+        from unittest.mock import Mock
+        from sls.traffic import FTP3Traffic
+
+        def mk_res(mcs, ack, tbs, tbler=None, cum=None):
+            n = len(mcs)
+            return SimpleNamespace(
+                mcs=torch.tensor(mcs, dtype=torch.int32),
+                ack=torch.tensor(ack, dtype=torch.int32),
+                tbs_bits=tbs,
+                tbler=torch.tensor(tbler if tbler is not None else [0.5] * n, dtype=torch.float32),
+                cumulative_tbler=torch.tensor(cum if cum is not None else [0.5] * n, dtype=torch.float32),
+            )
+
+        cfg = replace(NETWORK, num_rings=0, users_per_sector=1, num_prbs=1,
+                      harq_processes=2, harq_rtt_ul_slots=2, harq_max_attempts=3,
+                      ftp_file_bytes=20, ftp_lambda_per_ue=1.0)
+        active = torch.ones(3, dtype=torch.bool)
+        alloc = torch.ones((3, 1), dtype=torch.bool)
+        sinr = torch.ones((3, 1), dtype=torch.float32)
+
+        # 1) Reject negative, float, and bool fresh.tbs_bits without mutating state.
+        for bad_tbs in (
+            torch.tensor([-10, 0, 0], dtype=torch.int64),
+            torch.tensor([10.5, 0.0, 0.0], dtype=torch.float32),
+            torch.tensor([True, False, False], dtype=torch.bool),
+            [True, 0, 0],
+            [1.5, 0, 0],
+        ):
+            with self.subTest(bad_tbs=bad_tbs):
+                mac = HarqManager(cfg, torch.arange(3, dtype=torch.long))
+                traffic = FTP3Traffic(cfg, seed=7)
+                traffic._rng = Mock()
+                traffic._rng.poisson.return_value = np.array([1, 0, 0])
+                traffic.step_arrivals(0)
+                mac.plan(0, active)
+                with self.assertRaises(ValueError):
+                    mac.finish(0, 1, alloc, sinr, mk_res([5, -1, -1], [1, -1, -1], bad_tbs), None, traffic)
+                self.assertIsNone(mac._slot)
+                self.assertEqual(mac.first_attempts, 0)
+                self.assertEqual(len(traffic._in_flight), 0)
+                self.assertEqual(traffic.report()["pending_bits"], traffic.report()["arrived_bits"])
+
+        # 2) Reject empty allocation[ue] on fresh NACK without mutating HARQ or leaking traffic tokens.
+        mac = HarqManager(cfg, torch.arange(3, dtype=torch.long))
+        traffic = FTP3Traffic(cfg, seed=8)
+        traffic._rng = Mock()
+        traffic._rng.poisson.return_value = np.array([1, 1, 0])
+        traffic.step_arrivals(0)
+        mac.plan(0, active)
+        empty_alloc = torch.zeros((3, 1), dtype=torch.bool)
+        with self.assertRaises(ValueError):
+            mac.finish(0, 1, empty_alloc, sinr,
+                       mk_res([5, -1, -1], [0, -1, -1], torch.tensor([80, 0, 0], dtype=torch.int64)),
+                       None, traffic)
+        self.assertEqual(len(mac.pending), 0)
+        self.assertEqual(len(traffic._in_flight), 0)
+
+        # 3) Reject invalid slot_end <= arrival_slot on fresh ACK without leaking in-flight tokens.
+        mac.plan(0, active)
+        with self.assertRaises(ValueError):
+            mac.finish(0, 0, alloc, sinr,
+                       mk_res([5, -1, -1], [1, -1, -1], torch.tensor([80, 0, 0], dtype=torch.int64)),
+                       None, traffic)
+        self.assertEqual(mac.first_attempts, 0)
+        self.assertEqual(len(traffic._in_flight), 0)
+        self.assertEqual(traffic.report()["delivered_bits"], 0)
+        self.assertEqual(traffic.report()["arrived_bits"], traffic.report()["pending_bits"])
+
+        # 4) Fresh NACK succeeds cleanly, then verify:
+        #    (a) scheduled_retries and _fresh_pid are cleared after normal finish,
+        #    (b) mismatched retry_sinr shape is rejected up front without mutation,
+        #    (c) invalid slot_end on retry ACK leaves pending TB and traffic._in_flight intact,
+        #    (d) tb.attempts >= harq_max_attempts resolves instead of looping forever.
+        mac.plan(0, active)
+        mac.finish(0, 1, alloc, sinr,
+                   mk_res([5, -1, -1], [0, -1, -1], torch.tensor([80, 0, 0], dtype=torch.int64)),
+                   None, traffic)
+        self.assertEqual(list(mac.scheduled_retries), [])
+        self.assertEqual(mac._fresh_pid, {})
+        self.assertIn((0, 0), mac.pending)
+        self.assertEqual(len(traffic._in_flight), 1)
+
+        # (b) Mismatched retry_sinr shape
+        mac.plan(2, active)
+        bad_sinr = torch.ones((3, 1, 2), dtype=torch.float32)
+        with self.assertRaises(ValueError):
+            mac.finish(2, 3, alloc, bad_sinr, None,
+                       mk_res([5, -1, -1], [0, -1, -1], torch.tensor([80, 0, 0], dtype=torch.int64)),
+                       traffic)
+        self.assertEqual(mac.retransmission_attempts, 0)
+        self.assertEqual(mac.pending[0, 0].attempts, 1)
+        self.assertEqual(list(mac.scheduled_retries), [])
+
+        # (c) Invalid slot_end <= arrival_slot on retry ACK preserves pending TB and _in_flight token.
+        mac.plan(2, active)
+        with self.assertRaises(ValueError):
+            mac.finish(2, 0, alloc, sinr, None,
+                       mk_res([5, -1, -1], [1, -1, -1], torch.tensor([80, 0, 0], dtype=torch.int64)),
+                       traffic)
+        self.assertIn((0, 0), mac.pending)
+        self.assertEqual(mac.retransmission_attempts, 0)
+        self.assertEqual(len(traffic._in_flight), 1)
+
+        # (d) Attempts already >= harq_max_attempts resolves cleanly on NACK instead of looping forever.
+        mac.pending[0, 0].attempts = cfg.harq_max_attempts
+        mac.plan(2, active)
+        mac.finish(2, 3, alloc, sinr, None,
+                   mk_res([5, -1, -1], [0, -1, -1], torch.tensor([80, 0, 0], dtype=torch.int64)),
+                   traffic)
+        self.assertNotIn((0, 0), mac.pending)
+        self.assertEqual(mac.exhausted_tbs, 1)
+        self.assertEqual(list(mac.scheduled_retries), [])
+        self.assertEqual(mac._fresh_pid, {})
+
+        # 5) Custom traffic raising inside confirm() rolls back reserved fresh tokens cleanly.
+        class FailingConfirmTraffic:
+            def __init__(self):
+                self.in_flight = []
+
+            def reserve(self, ue, cap):
+                tok = SimpleNamespace(ue=ue, bits=cap)
+                self.in_flight.append(tok)
+                return tok
+
+            def confirm(self, tok, end_slot):
+                raise RuntimeError("confirm boom")
+
+            def release(self, tok):
+                self.in_flight.remove(tok)
+
+        mac2 = HarqManager(cfg, torch.arange(3, dtype=torch.long))
+        custom = FailingConfirmTraffic()
+        mac2.plan(0, active)
+        with self.assertRaisesRegex(RuntimeError, "confirm boom"):
+            mac2.finish(0, 1, alloc, sinr,
+                        mk_res([5, 5, -1], [0, 1, -1], torch.tensor([80, 80, 0], dtype=torch.int64)),
+                        None, custom)
+        self.assertEqual(len(custom.in_flight), 0)
+        self.assertEqual(len(mac2.pending), 0)
+        self.assertEqual(mac2.first_attempts, 0)
+
+    def test_extreme_olla_offsets_and_upfront_validation_in_fd_occ_scheduler(self):
+        import warnings
+
+        u = np.array([0])
+        old = np.zeros((1, 2, 4))
+        old[..., 0] = 1.0
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            saved0 = self.scheduler.nack_forecasts(u, old, np.array([0]), np.array([1]), np.array([28]), np.array([0.0]))
+            self.assertIn(0, saved0)
+            self.assertEqual(saved0[0].marginal_bler, 1.0)
+
+            def zero_retry_forecast(users, ranks, bands):
+                values = np.zeros((*users.shape, 2, 4), dtype=np.float32)
+                values[..., 0] = np.where((ranks == 1) & (users != 0), 100.0, 0.0)[..., None]
+                return values
+
+            self.rx.mu_prediction.evaluate_groups = zero_retry_forecast
+            self.retry[0, 0] = True
+            self.rank[0] = 1
+            self.ports[0] = 0
+            tb = SimpleNamespace(mcs=28, scheduling_forecast=saved0[0])
+            for ext in (4000.0, -4000.0):
+                grant = self.scheduler.allocate(
+                    self.rx, np.ones(4), np.ones(4, dtype=bool), self.retry,
+                    self.rank, self.ports, np.full((4, 7), ext), np.zeros(4, dtype=bool),
+                    scheduled_retries=[(0, tb)],
+                )
+                self.assertEqual(grant.bands[0], 0)
+                self.assertEqual(grant.mcs[0], 28)
+
+        # Even with zero ready/retry candidates (empty opt_bands), malformed offset_db or probe must raise ValueError.
+        empty_rx = SimpleNamespace(available=np.zeros((4, 5), dtype=bool), mu_prediction=RankOneForecast())
+        empty_retry = np.zeros((4, 5), dtype=bool)
+        for bad_off in (
+            np.full((4, 7), np.nan),
+            np.full((4, 7), np.inf),
+            np.zeros((4, 7), dtype=bool),
+            np.zeros((4, 5)),
+            np.zeros(3),
+        ):
+            with self.subTest(bad_off=bad_off), self.assertRaises(ValueError):
+                self.scheduler.allocate(
+                    empty_rx, np.ones(4), np.zeros(4, dtype=bool), empty_retry,
+                    np.zeros(4, dtype=int), np.zeros(4, dtype=int), bad_off, None,
+                )
+        for bad_probe in (np.ones(4, dtype=int), np.zeros(3, dtype=bool), False):
+            with self.subTest(bad_probe=bad_probe), self.assertRaises(ValueError):
+                self.scheduler.allocate(
+                    empty_rx, np.ones(4), np.zeros(4, dtype=bool), empty_retry,
+                    np.zeros(4, dtype=int), np.zeros(4, dtype=int), np.zeros((4, 7)), bad_probe,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

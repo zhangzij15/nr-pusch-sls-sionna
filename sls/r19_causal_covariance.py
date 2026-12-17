@@ -16,6 +16,7 @@ _PORTS = 2 * _DIRECTIONS
 _DIR_SHIFTS = np.arange(8, dtype=np.int64) * 7
 _OFFDIAG_MASK = ~torch.eye(16, dtype=torch.bool)
 _COV_VERSION_COUNTER = itertools.count(1)
+_COV_SOURCE_COUNTER = itertools.count(1)
 _EIGH_POOLS = {}
 _EIGH_POOL_LOCK = threading.Lock()
 
@@ -99,7 +100,7 @@ def _matrix_indices(group, ports):
 
 
 class FrozenMuCovariance:
-    def __init__(self, cells, bands, excess, exposure, prior_power, device, *, cb_version=None):
+    def __init__(self, cells, bands, excess, exposure, prior_power, device, *, cb_version=None, source_id=None):
         self.cells = cells
         self.bands = bands
         self.excess = excess
@@ -110,6 +111,7 @@ class FrozenMuCovariance:
         self._thermal_dev = None
         self.cb_version = (None if cb_version is None
                            else np.asarray(cb_version, dtype=np.int64).copy())
+        self.source_id = source_id
         self._cache = {}
         self._cache_buf = None
         self._chol_buf = None
@@ -368,6 +370,7 @@ class CausalMuCovariance:
         self._last_snap_slot = -1
         self._last_snap_obs = np.zeros((self.cells, self.bands), dtype=np.int64)
         self._snap_pool = []
+        self._source_id = next(_COV_SOURCE_COUNTER)
         self.observed_cell_bands = 0
 
     def _weight(self, slot):
@@ -451,7 +454,7 @@ class CausalMuCovariance:
         if not self.observed_cell_bands:
             return FrozenMuCovariance(
                 self.cells, self.bands, None, None, None, self.device,
-                cb_version=self._snap_cb_version,
+                cb_version=self._snap_cb_version, source_id=self._source_id,
             )
         # One equivalent thermal-only matrix regularizes the pooled prior.
         prior = self._weight(slot)
@@ -470,7 +473,7 @@ class CausalMuCovariance:
             torch.div(self._mass, prior, out=mass_buf)
         frozen = FrozenMuCovariance(
             self.cells, self.bands, sum_buf, mass_buf, prior_power, self.device,
-            cb_version=self._snap_cb_version,
+            cb_version=self._snap_cb_version, source_id=self._source_id,
         )
         ref = weakref.ref(frozen)
         if pool_idx >= 0:

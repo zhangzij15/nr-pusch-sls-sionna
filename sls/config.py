@@ -60,8 +60,8 @@ class SimConfig:
             raise ValueError("supported scenarios are umi/uma with 0/1/2 rings")
         if min(self.users_per_sector, self.drops, self.ul_slots, self.num_prbs) < 1:
             raise ValueError("users_per_sector, drops, ul_slots and num_prbs must be positive")
-        if "U" not in self.tdd_pattern or set(self.tdd_pattern) - set("DSU"):
-            raise ValueError("TDD pattern must use D/S/U and include a U slot")
+        if not isinstance(self.tdd_pattern, str) or "U" not in self.tdd_pattern or set(self.tdd_pattern) - set("DSU"):
+            raise ValueError("TDD pattern must be a string using D/S/U and include a U slot")
         if self.scs_hz not in (15_000, 30_000, 60_000) or not 1 <= self.re_per_prb <= 156:
             raise ValueError("expected FR1 SCS and 1..156 data RE per PRB")
         if not 0 <= self.alpha <= 1 or not 0 < self.bler_target < 1:
@@ -82,8 +82,8 @@ class SimConfig:
             raise ValueError("link_adaptation must be illa or olla")
         if self.min_mcs not in (0, 3):
             raise ValueError("min_mcs must be 0 (full table) or 3 (legacy)")
-        if self.ftp_lambda_per_ue < 0 or self.ftp_file_bytes < 1:
-            raise ValueError("FTP arrival rate must be finite and nonnegative, and file size positive")
+        if not 0.0 <= self.ftp_lambda_per_ue <= 1e5 or not 1 <= self.ftp_file_bytes <= 10**12:
+            raise ValueError("FTP arrival rate must be finite in [0, 1e5], and file size in [1, 10**12] bytes")
         if not 0 < self.pf_beta < 1 or not 0.0 < self.olla_step_db <= 20.0:
             raise ValueError("PF beta must be in (0,1) and OLLA step finite in (0, 20] dB")
         if min(self.harq_processes, self.harq_max_attempts, self.harq_rtt_ul_slots) < 1:

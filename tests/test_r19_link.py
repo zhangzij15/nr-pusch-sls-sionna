@@ -455,3 +455,34 @@ class R19FullTableTest(unittest.TestCase):
             mcs_slow, _, prob_slow = slow.select_with_prob(pred, bands, ranks, extreme_offsets)
         np.testing.assert_array_equal(mcs_slow, mcs)
         self.assertTrue(np.isfinite(prob_slow).all())
+
+    def test_pusch_table1_high_sinr_clamping_and_center_grant_sinr_zero_prb_guard(self):
+        from sls.pusch_bler_table import center_grant_sinr
+
+        eesm = EESM(sinr_eff_max_db=60., precision="double", device="cpu")
+        phy = PuschTable1(eesm, "cpu", np.int64(156))
+        bler = phy.get_bler(28, 1, 1, 8448, torch.tensor([1e38, 1e39, 1e300], dtype=torch.float64))
+        self.assertTrue(torch.isfinite(bler).all())
+        self.assertTrue((bler < 1e-3).all())
+        with self.assertRaises(ValueError):
+            PuschTable1(eesm, "cpu", True)
+        with self.assertRaises(ValueError):
+            PuschTable1(eesm, "cpu", 0)
+        with self.assertRaises(ValueError):
+            center_grant_sinr(torch.empty((3, 0), dtype=torch.float32))
+
+    def test_band_link_rejects_boolean_sinr_and_boolean_offset_db(self):
+        pred = np.full((2, 2, 4), 10.0)
+        bands = np.array([0, 0])
+        ranks = np.array([1, 1])
+        for bad_offset in (np.array([True, False]), [True, False], (False, True)):
+            with self.subTest(bad_offset=bad_offset):
+                with self.assertRaises(ValueError):
+                    self.link.select(pred, bands, ranks, bad_offset)
+                with self.assertRaises(ValueError):
+                    self.link.select_with_prob(pred, bands, ranks, bad_offset)
+        bool_sinr = np.ones((2, 2, 4), dtype=bool)
+        with self.assertRaises(ValueError):
+            self.link.select(bool_sinr, bands, ranks)
+        with self.assertRaises(ValueError):
+            self.link.probability(bool_sinr, bands, ranks, np.array([0, 0]))

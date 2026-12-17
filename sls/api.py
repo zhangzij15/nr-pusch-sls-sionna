@@ -1208,6 +1208,95 @@ def _run_thread_modes(
             records[mode].append(done_rows[mode])
 
 
+_REPORT_ARTIFACTS = ("ue_thp_ecdf.csv", "ue_thp_cdf.png", "summary.json", "README.md")
+
+
+def _preflight_report_dir(directory: Path) -> None:
+    try:
+        dir_exists = directory.exists()
+    except OSError as exc:
+        raise ValueError(f"Invalid report directory {directory}: {exc}") from exc
+    if not dir_exists:
+        return
+    if not directory.is_dir():
+        raise ValueError(f"Output path cannot traverse or overwrite non-directory: {directory}")
+    for fname in _REPORT_ARTIFACTS:
+        target = directory / fname
+        try:
+            t_exists = target.exists()
+        except OSError as exc:
+            raise ValueError(f"Invalid report target path {target}: {exc}") from exc
+        if t_exists and target.is_dir():
+            raise ValueError(f"Report target path is a directory, not a file: {target}")
+        if t_exists and not target.is_file():
+            raise ValueError(f"Report target path exists and is not a regular file: {target}")
+
+
+def _preflight_output_paths(
+    output_dir: Path,
+    mode_dirs: dict,
+    seed_range: range,
+    *,
+    check_reports: bool = False,
+    is_sweep: bool = False,
+) -> None:
+    """Validate output directory hierarchy and target file types without creating directories."""
+    _validate_output_dir(output_dir)
+    if check_reports and is_sweep:
+        _preflight_report_dir(output_dir)
+    checked_dirs = []
+    for mdir in mode_dirs.values():
+        if mdir not in checked_dirs:
+            checked_dirs.append(mdir)
+    for mdir in checked_dirs:
+        if "\x00" in str(mdir):
+            raise ValueError("output_dir must not contain NUL bytes")
+        for candidate in (mdir, *mdir.parents):
+            try:
+                exists = candidate.exists()
+            except OSError as exc:
+                raise ValueError(f"Invalid output path {mdir}: {exc}") from exc
+            if exists and not candidate.is_dir():
+                raise ValueError(f"Output path cannot traverse or overwrite non-directory: {candidate}")
+        if check_reports:
+            _preflight_report_dir(mdir)
+
+        seeds_dir = mdir / "seeds"
+        try:
+            seeds_exists = seeds_dir.exists()
+        except OSError as exc:
+            raise ValueError(f"Invalid seeds path {seeds_dir}: {exc}") from exc
+        if seeds_exists and not seeds_dir.is_dir():
+            raise ValueError(f"Seeds path exists and is not a directory: {seeds_dir}")
+
+        cfg_path = mdir / "configuration.json"
+        try:
+            cfg_exists = cfg_path.exists()
+        except OSError as exc:
+            raise ValueError(f"Invalid configuration path {cfg_path}: {exc}") from exc
+        if cfg_exists and not cfg_path.is_file():
+            raise ValueError(f"Configuration path exists and is not a regular file: {cfg_path}")
+
+        if seeds_exists:
+            if len(seed_range) <= 1024:
+                for seed in seed_range:
+                    seed_path = seeds_dir / f"seed_{seed}.json"
+                    try:
+                        seed_exists = seed_path.exists()
+                    except OSError as exc:
+                        raise ValueError(f"Invalid seed path {seed_path}: {exc}") from exc
+                    if seed_exists and not seed_path.is_file():
+                        raise ValueError(f"Target seed path exists and is not a regular file: {seed_path}")
+            else:
+                seed_lo, seed_hi = seed_range.start, seed_range.stop
+                for entry in seeds_dir.iterdir():
+                    match = re.fullmatch(r"seed_(0|[1-9][0-9]*)\.json", entry.name, re.ASCII)
+                    if match is not None:
+                        seed_num = int(match.group(1))
+                        if seed_lo <= seed_num < seed_hi and not entry.is_file():
+                            raise ValueError(f"Target seed path exists and is not a regular file: {entry}")
+
+
 def _execute_modes(
     config: SimulationConfig,
     modes: Sequence[tuple[str, str]],
@@ -1219,9 +1308,15 @@ def _execute_modes(
     workers: int = 1,
     torch_threads: int | None = None,
     parallel_backend: str = "auto",
+    check_reports: bool = False,
 ):
     if not isinstance(config, SimulationConfig):
         raise ValueError("config must be a SimulationConfig instance")
+    _require_bool(resume, "resume")
+    _require_bool(verbose, "verbose")
+    _require_bool(check_reports, "check_reports")
+    if output_dir is not None:
+        output_dir = _validate_output_dir(output_dir)
     workers = _require_int(workers, "workers")
     if workers < 1 or workers > 4:
         raise ValueError("workers must be between 1 and 4")
@@ -1238,6 +1333,17 @@ def _execute_modes(
         count = torch.cuda.device_count()
         if idx >= count:
             raise ValueError(f"CUDA device index {idx} out of range (available: {count})")
+    mode_dirs = {}
+    if output_dir is not None:
+        for srs, dmrs in modes:
+            mode_dirs[srs, dmrs] = output_dir / case_name(srs, dmrs) if is_sweep else output_dir
+        _preflight_output_paths(
+            output_dir,
+            mode_dirs,
+            config.seed_range,
+            check_reports=check_reports,
+            is_sweep=is_sweep,
+        )
     backend = _resolve_backend(parallel_backend, workers, dev.type)
     resolved_threads = _resolve_torch_threads(torch_threads, backend, workers)
     net_cfg = config.network_config()
@@ -1256,12 +1362,9 @@ def _execute_modes(
     base_signature = _seed_signature_prefix(config, model_hash)
     signatures = {(srs, dmrs): base_signature + [f"srs-{srs}", f"dmrs-{dmrs}"] for srs, dmrs in modes}
 
-    mode_dirs = {}
     mode_configs = {}
     for srs, dmrs in modes:
         mode_configs[srs, dmrs] = _configuration_record(config, srs, dmrs, model_hash, base_signature)
-        if output_dir is not None:
-            mode_dirs[srs, dmrs] = output_dir / case_name(srs, dmrs) if is_sweep else output_dir
 
     prev_threads = torch.get_num_threads()
     torch.set_num_threads(resolved_threads)
@@ -1317,6 +1420,9 @@ def run_simulation(
     parallel_backend: str = "auto",
 ) -> dict:
     """Run a single (srs_csi, dmrs_csi) configuration with optional atomic caching and reporting."""
+    if not isinstance(config, SimulationConfig):
+        raise ValueError("config must be a SimulationConfig instance")
+    _require_bool(generate_report, "generate_report")
     out = _validate_output_dir(output_dir) if output_dir is not None else None
     mode = (config.srs_csi, config.dmrs_csi)
     _, configs, records = _execute_modes(
@@ -1329,6 +1435,7 @@ def run_simulation(
         workers=workers,
         torch_threads=torch_threads,
         parallel_backend=parallel_backend,
+        check_reports=generate_report,
     )
     rows = records[mode]
     cfg_dict = configs[mode]
@@ -1360,6 +1467,9 @@ def run_csi_sweep(
     parallel_backend: str = "auto",
 ) -> dict:
     """Run all four paired (SRS ICE/RCE x DMRS ICE/RCE) modes on identical channel drops."""
+    if not isinstance(config, SimulationConfig):
+        raise ValueError("config must be a SimulationConfig instance")
+    _require_bool(generate_report, "generate_report")
     out = _validate_output_dir(output_dir)
     mode_dirs, configs, records = _execute_modes(
         config,
@@ -1371,6 +1481,7 @@ def run_csi_sweep(
         workers=workers,
         torch_threads=torch_threads,
         parallel_backend=parallel_backend,
+        check_reports=generate_report,
     )
     if generate_report:
         for mode, mdir in mode_dirs.items():
@@ -1520,8 +1631,11 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
         out = _validate_output_dir(args.output)
         is_sweep = args.csi_sweep or all((out / case_name(*m)).is_dir() for m in CSI_MODES)
         if is_sweep:
-            # Validate all 4 modes and cross-mode pairing before writing any report files.
+            # Validate all 4 modes, cross-mode pairing, and report targets before writing any report files.
             summarize_csi_sweep(out)
+            _preflight_report_dir(out)
+            for mode in CSI_MODES:
+                _preflight_report_dir(out / case_name(*mode))
             for mode in CSI_MODES:
                 save_single_report(out / case_name(*mode))
             save_csi_report(out)
@@ -1575,19 +1689,30 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
         overrides["floor_probe_ms"] = args.floor_probe_ms
     if args.only_full is not None:
         overrides["traffic_modes"] = ("full_buffer",) if args.only_full else ("full_buffer", "ftp3")
-    if args.mu_irc is False and args.mu_prediction is None:
+    if args.channel_model == "four-group":
+        if args.mu_irc is None:
+            overrides["mu_irc"] = False
+        if args.srs_model is None:
+            overrides["srs_model"] = "fixed_nmse"
+    eff_mu_irc = overrides.get("mu_irc")
+    eff_srs_model = overrides.get("srs_model")
+    if (eff_mu_irc is False or eff_srs_model == "fixed_nmse") and args.mu_prediction is None:
         overrides["mu_prediction"] = "single_user"
-    if args.mu_irc is False and args.ruu_mode is None:
+    if eff_mu_irc is False and args.ruu_mode is None:
         overrides["ruu_mode"] = "flat"
-    if args.srs_model == "fixed_nmse" and args.mu_prediction is None:
-        overrides["mu_prediction"] = "single_user"
-    if (args.mu_irc is False or args.srs_model == "fixed_nmse") and args.dmrs_symbols is None:
+    if (
+        eff_mu_irc is False
+        or eff_srs_model == "fixed_nmse"
+        or overrides.get("mu_prediction") == "single_user"
+    ) and args.dmrs_symbols is None:
         overrides["dmrs_symbols"] = 1
     if args.precoding == "svd":
         if args.codebook_subset is None:
             overrides["codebook_subset"] = "fullyAndPartialAndNonCoherent"
         if args.full_power_mode is None:
             overrides["full_power_mode"] = "full"
+    elif args.codebook_subset == "fullyAndPartialAndNonCoherent" and args.full_power_mode is None:
+        overrides["full_power_mode"] = "full"
     if args.outdoor_only is False and args.outdoor_mixed_speeds is None:
         overrides["outdoor_mixed_speeds"] = False
 

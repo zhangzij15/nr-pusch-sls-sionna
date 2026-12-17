@@ -3,15 +3,54 @@ import numpy as np
 import torch
 
 
+def _svd_oracle_weights(g, indices):
+    """Exact SVD fallback for g (g^H g + I)^{-1}[:, indices] without squaring g."""
+    m_rows = g.size(-2)
+    finite_g = torch.isfinite(g.real).all(dim=(-2, -1)) & torch.isfinite(g.imag).all(dim=(-2, -1))
+    if not finite_g.all():
+        out = torch.full((*g.shape[:-2], m_rows, len(indices)), float("nan"), dtype=g.dtype, device=g.device)
+        if finite_g.any():
+            out[finite_g] = _svd_oracle_weights(g[finite_g], indices)
+        return out
+    eps64 = torch.finfo(torch.float64).eps
+    g_scale = torch.maximum(g.real.abs(), g.imag.abs()).amax(dim=(-2, -1)).clamp_min(1.0)
+    u, s_s, vh = torch.linalg.svd(g / g_scale[..., None, None], full_matrices=True)
+    s_max = s_s[..., :1]
+    s_s = torch.where(s_s > 64.0 * eps64 * s_max, s_s, torch.zeros_like(s_s))
+    s = s_s * g_scale[..., None]
+    m = s.shape[-1]
+    big = s > 1.0
+    inv_s = torch.where(big, 1.0 / s.clamp_min(1.0), s)
+    s_over = torch.where(big, inv_s / (1.0 + inv_s * inv_s), s / (1.0 + s * s))
+    vh_sel = vh[..., :m, :].index_select(-1, indices)
+    return u[..., :m] @ (s_over.unsqueeze(-1) * vh_sel)
+
+
 def oracle_sinr(channels, desired):
     """Unit-noise optimum using actual streams, only for post-run diagnostics."""
     g = channels.to(torch.complex128)
     indices = torch.as_tensor(desired, device=g.device, dtype=torch.long)
+    if len(indices) == 0:
+        return g.real.new_empty((*g.shape[:-2], 0))
     eye = torch.eye(g.size(-1), dtype=g.dtype, device=g.device)
     # In stream space, solve only for columns corresponding to the desired
     # layers. Score each filter against the other layers and unit noise.
     rhs = eye[:, indices].expand(*g.shape[:-2], g.size(-1), len(indices))
-    weights = g @ torch.linalg.solve(g.mH @ g + eye, rhs)
+    gram = g.mH @ g
+    sol, info = torch.linalg.solve_ex(gram + eye, rhs)
+    trace = gram.diagonal(dim1=-2, dim2=-1).real.sum(dim=-1)
+    bad = (
+        (info != 0)
+        | (~torch.isfinite(sol.real).all(dim=(-2, -1)))
+        | (~torch.isfinite(sol.imag).all(dim=(-2, -1)))
+        | (~torch.isfinite(trace))
+        | (trace > 1e13)
+    )
+    if not bad.any():
+        weights = g @ sol
+    else:
+        weights = g @ torch.where(bad[..., None, None], torch.zeros_like(sol), sol)
+        weights[bad] = _svd_oracle_weights(g[bad], indices)
     # Elementwise reduction for single-column weights avoids multi-threaded
     # CPU MKL batched GEMM corruption on [B, 1, M] @ [B, M, K] products.
     if len(indices) == 1:

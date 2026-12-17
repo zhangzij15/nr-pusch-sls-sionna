@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from sionna.phy.nr.utils import calculate_tb_size, decode_mcs_index
 from sionna.sys import EESM
-from .pusch_bler_table import PuschTable1, center_grant_sinr
+from .pusch_bler_table import PuschTable1, _MAX_FLOAT32_SINR, center_grant_sinr
 from .pusch_low_lookup import LowMCSLookup, MeasuredGrantLookup, measured_tbler
 
 
@@ -185,9 +185,10 @@ class LinkAdapter:
         baseline = self._tbler(mcs_grid, effective, counts[:, None], columns)
         predicted = baseline
         if offset_db is not None:
-            if offset_db.shape != counts.shape or not torch.isfinite(offset_db).all():
+            if offset_db.dtype == torch.bool or offset_db.shape != counts.shape or not torch.isfinite(offset_db).all():
                 raise ValueError("Expected one finite SINR offset per UE")
-            adjusted = effective * 10 ** (offset_db.clamp(-300., 300.)[:, None] / 10)
+            scale = torch.pow(10.0, offset_db.double().clamp(-300., 300.)[:, None] / 10.0)
+            adjusted = (effective.double().clamp_max(_MAX_FLOAT32_SINR / scale) * scale).clamp_max(_MAX_FLOAT32_SINR)
             predicted = self._tbler(mcs_grid, adjusted, counts[:, None], columns)
         eligible = (counts[:, None] > 0) & (predicted <= self.bler_target) & baseline.isfinite()
         selected = torch.where(eligible, mcs_grid, -1).amax(dim=1)
@@ -234,7 +235,7 @@ class LinkAdapter:
             raise ValueError("No calibrated curve or unsupported LDPC code rate for original transport block")
         conditional = marginal
         if previous_tbler is not None:
-            if previous_tbler.shape != counts.shape:
+            if previous_tbler.dtype == torch.bool or previous_tbler.shape != counts.shape:
                 raise ValueError("Expected one prior cumulative TBLER per UE")
             prior = previous_tbler[active]
             if not torch.all((prior > 0) & (prior <= 1)):

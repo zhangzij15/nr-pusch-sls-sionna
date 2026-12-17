@@ -225,6 +225,113 @@ class MatchedPredictionTest(unittest.TestCase):
                              rank_beams=rb2 if use_rank_beams else None)
                 torch.testing.assert_close(alt_bank[:, 0], alt_both_before, atol=0., rtol=0.)
 
+    def test_publish_empty_batch_updates_covariance_and_epoch_without_mkl_crash(self):
+        rng = torch.Generator().manual_seed(123)
+        h_empty = torch.empty((0, 2, 256, 4), dtype=torch.complex64)
+        b_empty = torch.empty((0, 4, 4), dtype=torch.complex64)
+        rb_empty = torch.empty((0, 4, 4, 4), dtype=torch.complex64)
+        e_empty = np.empty((0, 128), dtype=np.float32)
+        snr_empty = np.empty((0,), dtype=np.float32)
+        cov2 = FrozenCovariance(2.0 * torch.eye(256, dtype=torch.complex128).expand(1, 2, 2, 256, 256))
+        rb = torch.linalg.qr(torch.randn((3, 4, 4, 4), dtype=torch.complex64, generator=rng))[0]
+        energy = sounding_beam_energy(self.h).numpy()
+
+        for use_rank_beams in (False, True):
+            for speed in (0.0, 30.0):
+                with self.subTest(use_rank_beams=use_rank_beams, speed=speed):
+                    pred = MatchedPrediction([0, 0, 0], [65, 13], "cpu", speed_kmh=speed)
+                    pred.publish(np.empty(0, dtype=int), np.empty(0, dtype=int), h_empty, b_empty, e_empty,
+                                 snr_empty, 4, covariance=self.r,
+                                 rank_beams=rb_empty if use_rank_beams else None)
+                    self.assertEqual(pred.epoch, 1)
+                    self.assertIs(pred.covariance, self.r)
+                    self.assertTrue((pred.last_report == -1).all())
+
+                    # Publish real UEs, then an empty batch updating only covariance & epoch.
+                    pred.publish(np.arange(3), self.b, self.h, self.beams, energy, self.snr, 9, covariance=self.r,
+                                 rank_beams=rb if use_rank_beams else None)
+                    ue_epoch_before = pred.user_epoch.copy()
+                    resp_before = pred.response[np.arange(3), self.b].clone()
+                    pred.publish([], [], h_empty, b_empty, e_empty, snr_empty, 14, covariance=cov2,
+                                 rank_beams=rb_empty if use_rank_beams else None)
+                    self.assertEqual(pred.epoch, 3)
+                    self.assertIs(pred.covariance, cov2)
+                    np.testing.assert_array_equal(pred.user_epoch, ue_epoch_before)
+                    torch.testing.assert_close(pred.response[np.arange(3), self.b], resp_before, atol=0.0, rtol=0.0)
+
+    def test_same_slot_republish_reprojects_prior_observation_with_updated_precoder(self):
+        rng = torch.Generator().manual_seed(141)
+        h1 = torch.randn((2, 2, 256, 4), dtype=torch.complex64, generator=rng)
+        h2 = torch.randn((2, 2, 256, 4), dtype=torch.complex64, generator=rng)
+        b1 = torch.linalg.qr(torch.randn((2, 4, 4), dtype=torch.complex64, generator=rng))[0]
+        b2 = torch.linalg.qr(torch.randn((2, 4, 4), dtype=torch.complex64, generator=rng))[0]
+        b3 = torch.linalg.qr(torch.randn((2, 4, 4), dtype=torch.complex64, generator=rng))[0]
+        rb1 = torch.linalg.qr(torch.randn((2, 4, 4, 4), dtype=torch.complex64, generator=rng))[0]
+        rb2 = torch.linalg.qr(torch.randn((2, 4, 4, 4), dtype=torch.complex64, generator=rng))[0]
+        rb3 = torch.linalg.qr(torch.randn((2, 4, 4, 4), dtype=torch.complex64, generator=rng))[0]
+        e1 = sounding_beam_energy(h1).numpy()
+        e2 = sounding_beam_energy(h2).numpy()
+
+        for use_rank_beams in (False, True):
+            with self.subTest(use_rank_beams=use_rank_beams):
+                pred = MatchedPrediction([0, 0], [65, 13], "cpu", speed_kmh=[30., 30.])
+                pred.publish([0, 1], [0, 0], h1, b1, e1, [5., 6.], 3, covariance=self.r,
+                             rank_beams=rb1 if use_rank_beams else None)
+                pred.publish([0, 1], [0, 0], h2, b2, e2, [5., 6.], 163, covariance=self.r,
+                             rank_beams=rb2 if use_rank_beams else None)
+                # Same-slot republish with updated precoder (b3/rb3) and updated SNR must re-project h1, not h2.flip(1).
+                pred.publish([0], [0], h2[:1], b3[:1], e2[:1], [9.], 163, covariance=self.r,
+                             rank_beams=rb3[:1] if use_rank_beams else None)
+
+                ref = MatchedPrediction([0], [65, 13], "cpu", speed_kmh=[30.])
+                ref.publish([0], [0], h1[:1], b1[:1], e1[:1], [5.], 3, covariance=self.r,
+                            rank_beams=rb1[:1] if use_rank_beams else None)
+                ref.publish([0], [0], h2[:1], b3[:1], e2[:1], [9.], 163, covariance=self.r,
+                            rank_beams=rb3[:1] if use_rank_beams else None)
+                alt_pred = pred.alternate_rank_response[0, 0] if use_rank_beams else pred.alternate_response[0, 0]
+                alt_ref = ref.alternate_rank_response[0, 0] if use_rank_beams else ref.alternate_response[0, 0]
+                torch.testing.assert_close(alt_pred, alt_ref, atol=0., rtol=0.)
+
+    def test_sinr_from_gram_L_extreme_snr_near_singular_stability(self):
+        gen = torch.Generator().manual_seed(2026)
+        for mode in ("ice", "rce"):
+            pred = MatchedPrediction([0], [65], "cpu", dmrs_csi=mode)
+            for L in (2, 3, 4):
+                # 1) Collinear pair at extreme SNR + orthogonal streams:
+                # Two identical streams at SNR S -> exact MSE = (1+S)/(1+2S) -> 0.5, exact SINR = 1.0!
+                for snr in (1e16, 1e18, 1e20):
+                    w = torch.zeros((1, 2, 16, L), dtype=torch.complex128)
+                    w[..., 0, 0] = snr ** 0.5
+                    w[..., 0, 1] = snr ** 0.5
+                    if L >= 3:
+                        w[..., 1, 2] = 10.0  # legitimate moderate orthogonal stream (SNR=100)
+                    if L == 4:
+                        w[..., 2, 3] = snr ** 0.5
+                    g = w.mH @ w
+                    out = pred._sinr_from_gram_L(g, L)
+                    self.assertTrue(torch.isfinite(out).all(), msg=f"non-finite for mode={mode}, L={L}, snr={snr}")
+                    torch.testing.assert_close(out[..., :2], torch.ones_like(out[..., :2]), rtol=1e-6, atol=1e-6)
+                    if L >= 3:
+                        expected_mod = 100.0 / (1.0 + pred.dmrs_variance * L)
+                        torch.testing.assert_close(out[..., 2], torch.full_like(out[..., 2], expected_mod), rtol=1e-6, atol=1e-6)
+                    if L == 4:
+                        expected_hi = snr / (1.0 + pred.dmrs_variance * L)
+                        torch.testing.assert_close(out[..., 3], torch.full_like(out[..., 3], expected_hi), rtol=1e-6, atol=0.0)
+
+                # 2) General random rank-(L-1) Gram at 1e18..1e20 matches exact analytic nullspace limit.
+                u = torch.randn((2, 2, 16, L - 1), dtype=torch.complex128, generator=gen)
+                mix = torch.randn((2, 2, L - 1, L), dtype=torch.complex128, generator=gen)
+                base_w = u @ mix
+                _, _, vh = torch.linalg.svd(base_w, full_matrices=True)
+                null_vec = vh[..., -1, :]
+                null_sq = null_vec.real.square() + null_vec.imag.square()
+                expected_asym = (1.0 - null_sq) / null_sq
+                for scale in (1e9, 1e10):  # SNR ~1e18, ~1e20
+                    g_hi = (base_w * scale).mH @ (base_w * scale)
+                    got = pred._sinr_from_gram_L(g_hi, L)
+                    self.assertTrue(torch.isfinite(got).all())
+                    torch.testing.assert_close(got, expected_asym, rtol=1e-6, atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

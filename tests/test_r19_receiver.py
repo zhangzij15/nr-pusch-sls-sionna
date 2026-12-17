@@ -276,6 +276,99 @@ class ReceiverTest(unittest.TestCase):
             self.assertEqual(u_empty.shape, (0, 2, 128))
             self.assertEqual(u_empty.dtype, torch.float32)
 
+    def test_mmse_gram_stream_cholesky_and_irc_extreme_rank_deficient_cpu_and_cuda(self):
+        from sls.r19_receiver import _mmse_sinr_from_gram, _stream_cholesky
+
+        devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devices:
+            # 1) _mmse_sinr_from_gram: c64 +I retention, 1e308 sym, NaN/Inf guard, rank-1 non-pow2.
+            g_c64 = torch.full((1, 2, 2), 1e8, dtype=torch.complex64, device=dev)
+            torch.testing.assert_close(
+                _mmse_sinr_from_gram(g_c64), torch.ones((1, 2), dtype=torch.float32, device=dev), rtol=1e-4, atol=1e-4
+            )
+            g_308 = torch.full((1, 4, 4), 1e308, dtype=torch.complex128, device=dev)
+            torch.testing.assert_close(
+                _mmse_sinr_from_gram(g_308),
+                torch.full((1, 4), 1.0 / 3.0, dtype=torch.float64, device=dev),
+                rtol=1e-6, atol=1e-6,
+            )
+            g_nan = torch.eye(2, dtype=torch.complex128, device=dev).unsqueeze(0)
+            g_nan[0, 0, 0] = complex(float("nan"), 0.0)
+            self.assertTrue(torch.isnan(_mmse_sinr_from_gram(g_nan)).all())
+
+            v = torch.tensor([0.3, 0.5, 0.7, 0.4], dtype=torch.complex128, device=dev)
+            v2 = v.abs().square()
+            expected_sinr = v2 / (v2.sum() - v2)
+            expected_mse = (v2.sum() - v2) / v2.sum()
+            for scale in (1e18, 1e20):
+                g_v = torch.outer(v, v.conj()).unsqueeze(0) * scale
+                torch.testing.assert_close(_mmse_sinr_from_gram(g_v)[0], expected_sinr, rtol=1e-6, atol=1e-6)
+
+            # 2) _stream_cholesky and _irc use SVD without squaring H across scale=1e20..1e100.
+            u = torch.tensor([0.3, 0.5, 0.7, 0.4, 0.1, 0.2, 0.6, 0.8], dtype=torch.complex128, device=dev)
+            u = u / u.norm()
+            eye4 = torch.eye(4, dtype=torch.complex128, device=dev)
+            for scale in (1e20, 1e50, 1e100):
+                h = torch.outer(u, v).unsqueeze(0) * scale
+                chol = _stream_cholesky(h)[0]
+                self.assertTrue(torch.isfinite(chol.real).all() and torch.isfinite(chol.imag).all())
+                self.assertTrue((chol.diagonal().real > 0).all())
+                self.assertTrue(torch.equal(chol, torch.tril(chol)))
+                inv = torch.cholesky_solve(eye4, chol)
+                torch.testing.assert_close(inv.diagonal().real, expected_mse, rtol=1e-5, atol=1e-5)
+                sinr = _irc(h, 4)[0]
+                self.assertTrue(torch.isfinite(sinr).all())
+                torch.testing.assert_close(sinr, expected_sinr, rtol=1e-5, atol=1e-5)
+
+    def test_channel_cache_key_unhashable_meta_and_receiver_init_guards(self):
+        from sls.r19_receiver import _channel_cache_key, srs_report_cache
+
+        class MetaChannel(Channel):
+            def __init__(self, meta):
+                super().__init__()
+                self.meta = meta
+
+        # Unhashable np.ndarray / nested dict / list values in meta stay cache-safe.
+        ch_arr = MetaChannel({
+            "subband_prbs": np.array([32, 33, 32, 33, 32, 33, 32, 33, 6, 7]),
+            "indoor": {"mask": np.array([True, False]), "ids": [0, 1]},
+        })
+        key = _channel_cache_key(ch_arr, 3, 2, np.array([0, 1, 0]), np.full(3, 110.0))
+        self.assertIsNotNone(key)
+        self.assertIsInstance(hash(key), int)
+        cache = {}
+        with srs_report_cache(cache):
+            rx1 = Receiver(ch_arr, device="cpu", seed=12, nmse_db=None)
+            rx1.update_srs(5)
+            n_keys = len(cache)
+            rx2 = Receiver(ch_arr, device="cpu", seed=12, nmse_db=None)
+            rx2.update_srs(5)
+            self.assertEqual(len(cache), n_keys)
+            np.testing.assert_array_equal(rx1.pred, rx2.pred)
+
+        # meta = None works safely (including matched_mu carrier_ghz lookup).
+        ch_none = MetaChannel(None)
+        rx_none = Receiver(ch_none, device="cpu", nmse_db=None)
+        self.assertEqual(rx_none.cells, 2)
+        ch_none.srs_projected_links = lambda *a, **kw: None
+        rx_matched = Receiver(ch_none, device="cpu", srs_model="pilot_ls", srs_csi="ice",
+                              mu_irc=True, matched_mu=True)
+        self.assertEqual(rx_matched.cells, 2)
+
+        # Invalid band_prbs, srs_period_slots, and non-finite pathloss_db raise ValueError.
+        radio = Channel()
+        for bad_bands in ((), [], [1], [True, True], [10.5, 10.5], [[65, 65]]):
+            with self.subTest(bad_bands=bad_bands), self.assertRaises(ValueError):
+                Receiver(radio, device="cpu", band_prbs=bad_bands)
+        for bad_period in (True, False, 0, -5, 160.0, "160"):
+            with self.subTest(bad_period=bad_period), self.assertRaises(ValueError):
+                Receiver(radio, device="cpu", srs_period_slots=bad_period)
+        for bad_pl in (float("nan"), float("inf"), float("-inf")):
+            bad_radio = Channel()
+            bad_radio.pathloss_db = torch.tensor([110.0, bad_pl, 110.0])
+            with self.subTest(bad_pl=bad_pl), self.assertRaises(ValueError):
+                Receiver(bad_radio, device="cpu")
+
 
 if __name__ == "__main__":
     unittest.main()

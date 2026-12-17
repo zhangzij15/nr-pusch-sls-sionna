@@ -105,3 +105,91 @@ class FeedbackTraceTests(unittest.TestCase):
         drift = (.1 * row["feedback_ack"] - .9 * row["feedback_nack"]
                  + row["clipped_lower_db"] - row["clipped_upper_db"])
         self.assertAlmostEqual(row["offset_end_sum_db"] - row["offset_start_sum_db"], drift)
+
+    def test_boundary_validation_monotonic_slots_and_floor_none(self):
+        for args in (
+            (1, 0, 0, 10, .0005),
+            (1, 5, 5, 10, .0005),
+            (1, 10, 5, 10, .0005),
+            (1, -1, 10, 10, .0005),
+            (1, 0, 10, 0, .0005),
+            (1, False, 10, 10, .0005),
+            (1, 0, True, 10, .0005),
+            (1, 0, 10, True, .0005),
+        ):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                FeedbackTrace(*args)
+
+        trace = FeedbackTrace(users=2, start=0, end=20, window_slots=10, slot_seconds=.0005)
+        offset = np.zeros(2)
+        with self.assertRaises(ValueError):
+            trace.begin(-1, offset)
+        with self.assertRaises(ValueError):
+            trace.begin(20, offset)
+        with self.assertRaises(ValueError):
+            trace.begin(True, offset)
+
+        trace.begin(4, offset)
+        trace.record(
+            bands=np.array([0, -1]), widths=(65,), mcs=np.array([3, -1]), ack=np.array([1, -1]),
+            is_retry=np.array([False, False]), floor=None, delivered=np.array([128, 0]), offset=offset,
+        )
+        trace.begin(14, offset)
+        # Out-of-order and out-of-range slots must raise ValueError without polluting any window.
+        with self.assertRaises(ValueError):
+            trace.begin(4, offset)
+        with self.assertRaises(ValueError):
+            trace.begin(13, offset)
+        with self.assertRaises(ValueError):
+            trace.begin(20, offset)
+        trace.record(
+            bands=np.array([0, 0]), widths=(65,), mcs=np.array([3, 5]), ack=np.array([0, 1]),
+            is_retry=np.array([False, False]), floor=None, delivered=np.array([0, 200]), offset=offset,
+        )
+        rows = trace.result()
+        self.assertEqual([(r["start_slot"], r["end_slot"]) for r in rows], [(0, 10), (10, 20)])
+        self.assertEqual(rows[0]["ue_bits"], [128, 0])
+        self.assertEqual(rows[0]["counts"]["floor_first"], 0)
+        self.assertEqual(rows[0]["counts"]["floor_nack"], 0)
+        self.assertEqual(rows[1]["ue_bits"], [0, 200])
+        self.assertEqual(rows[1]["counts"]["floor_first"], 0)
+        self.assertEqual(rows[1]["counts"]["floor_nack"], 0)
+
+    def test_constructor_guards_empty_widths_and_inconsistent_idle_grant_rejection(self):
+        for bad_args in (
+            (0, 0, 10, 5, .0005),
+            (-1, 0, 10, 5, .0005),
+            (True, 0, 10, 5, .0005),
+            (2.0, 0, 10, 5, .0005),
+            (2, 0, 10, 5, 0.0),
+            (2, 0, 10, 5, -0.0005),
+            (2, 0, 10, 5, float("nan")),
+            (2, 0, 10, 5, float("inf")),
+            (2, 0, 10, 5, True),
+        ):
+            with self.subTest(bad_args=bad_args), self.assertRaises(ValueError):
+                FeedbackTrace(*bad_args)
+
+        # Idle UEs (-1) with empty widths=() must succeed without negative-index IndexError.
+        trace = FeedbackTrace(users=2, start=0, end=10, window_slots=5, slot_seconds=.0005)
+        offset = np.zeros(2)
+        trace.begin(4, offset)
+        trace.record(
+            bands=np.array([-1, -1]), widths=(), mcs=np.array([-1, -1]), ack=np.array([-1, -1]),
+            is_retry=np.array([False, False]), floor=None, delivered=np.array([0, 0]), offset=offset,
+        )
+        self.assertEqual(trace.result()[0]["widths"], {})
+
+        # Out-of-range bands or inconsistent mcs >= 0 on idle band -1 must raise ValueError (never wrap to widths[-1]).
+        for bad_bands, bad_mcs in (
+            (np.array([-1, 0]), np.array([5, 5])),
+            (np.array([-2, 0]), np.array([-1, 5])),
+            (np.array([0, 2]), np.array([5, 5])),
+            (np.array([True, False]), np.array([5, -1])),
+            (np.array([0, 0]), np.array([True, False])),
+        ):
+            with self.subTest(bands=bad_bands.tolist(), mcs=bad_mcs.tolist()), self.assertRaises(ValueError):
+                trace.record(
+                    bands=bad_bands, widths=(65, 13), mcs=bad_mcs, ack=np.array([1, 1]),
+                    is_retry=np.array([False, False]), floor=None, delivered=np.array([0, 0]), offset=offset,
+                )

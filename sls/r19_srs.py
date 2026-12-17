@@ -28,24 +28,27 @@ def estimate_sounding(observations, ls_variance):
             torch.empty((0, 2, 256, 4), dtype=out_dtype, device=observations.device),
             torch.empty((0, 2, 128), dtype=var_dtype, device=observations.device),
         )
+    var_dtype = torch.result_type(observations.real, ls_variance)
+    out_dtype = torch.result_type(observations, ls_variance)
     angular = torch.fft.fft2(observations.reshape(n, 2, 8, 16, n_stat), dim=(2, 3), norm="ortho")
     angular = angular.flatten(2, 3)
     raw = angular[..., :8].unflatten(-1, (2, 4))
     residual = angular[..., 8:]
+    raw_d = raw.to(torch.complex128)
     if residual.shape[-1]:
-        disturbance = residual.abs().square().mean((1, 3)).clamp_min(1.)
+        disturbance = residual.to(torch.complex128).abs().square().mean((1, 3)).clamp_min(1.)
     else:
-        disturbance = raw.real.new_ones((n, 128))
-    ls_var = ls_variance[:, None, :] if ls_variance.ndim == 2 else ls_variance
+        disturbance = torch.ones((n, 128), dtype=torch.float64, device=observations.device)
+    ls_var = (ls_variance[:, None, :] if ls_variance.ndim == 2 else ls_variance).to(torch.float64)
     variance = disturbance[:, :, None] * ls_var
-    power = raw.abs().square().mean((1, 4))
+    power = raw_d.abs().square().mean((1, 4))
     # Empirical Bayes across the 128 directions of the same UE/frequency.
     # Eight complex LS coefficients per direction provide a noisy estimate
     # of power. Integrate over its latent SNR instead of treating a clipped
     # plug-in power as known. The noise scale remains direction-specific.
     ratio = torch.where(variance > 0, power / variance.clamp_min(1e-30), 0.)
     high = (2 * ratio.amax(1, keepdim=True)).clamp_min(1.).log2()
-    fraction = torch.linspace(0., 1., 32, device=power.device)
+    fraction = torch.linspace(0., 1., 32, device=power.device, dtype=torch.float64)
     snr = torch.exp2(-8. + (high[..., None]+8.) * fraction)
     # A pooled first-moment component is accurate for broadly distributed
     # weak scattering. The remaining mixture can resolve sparse strong beams.
@@ -67,10 +70,12 @@ def estimate_sounding(observations, ls_variance):
     uncertainty = weight * variance + power * (posterior * (shrink-weight[..., None]).square()).sum(-1)
     weight = torch.where(variance > 0, weight, 1.)
     uncertainty = torch.where(variance > 0, uncertainty, 0.)
-    smooth = raw * weight[:, None, :, :, None]
+    smooth = raw.to(out_dtype) * weight.to(var_dtype)[:, None, :, :, None]
     smooth = torch.fft.ifft2(smooth.unflatten(2, (8, 16)), dim=(2, 3), norm="ortho")
     h = smooth.flatten(1, 3).transpose(1, 2)
-    return h, uncertainty.transpose(1, 2)
+    if var_dtype == torch.float32 and bool((uncertainty > torch.finfo(torch.float32).max).any().item()):
+        return h, uncertainty.transpose(1, 2)
+    return h, uncertainty.to(var_dtype).transpose(1, 2)
 
 
 _DEFAULT_ESTIMATE_SOUNDING = estimate_sounding

@@ -17,6 +17,30 @@ _CHANNEL_TOKEN_SEQ = itertools.count(1)
 _CHANNEL_TOKENS = {}
 
 
+def _freeze_cache_value(value):
+    """Recursively convert nested containers, ndarrays, and tensors into hashable values."""
+    if value is None or isinstance(value, (bool, int, float, str, bytes, complex)):
+        return value
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        if value.ndim == 0:
+            return _freeze_cache_value(value.item())
+        return _freeze_cache_value(value.tolist())
+    if torch.is_tensor(value):
+        arr = value.detach().cpu().numpy()
+        return _freeze_cache_value(arr)
+    if isinstance(value, dict):
+        items = [(_freeze_cache_value(k), _freeze_cache_value(v)) for k, v in value.items()]
+        items.sort(key=lambda kv: (type(kv[0]).__qualname__, repr(kv[0])))
+        return tuple(items)
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_cache_value(v) for v in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_cache_value(v) for v in value)
+    return value
+
+
 def _channel_cache_key(channel, users, cells, serving, pathloss):
     """Build a GC-safe, zero-GPU-sync cache key for a channel instance."""
     cid = id(channel)
@@ -38,17 +62,19 @@ def _channel_cache_key(channel, users, cells, serving, pathloss):
                 return None
     meta = getattr(channel, "meta", None)
     if isinstance(meta, dict):
-        subbands = meta.get("subband_prbs")
-        meta_key = (
-            meta.get("outdoor_only"),
-            meta.get("outdoor_mixed_speeds"),
-            meta.get("users_per_sector"),
-            meta.get("indoor"),
-            meta.get("outdoor"),
-            meta.get("high_loss"),
-            meta.get("carrier_ghz"),
-            tuple(subbands) if isinstance(subbands, (list, tuple)) else subbands,
-            meta.get("doppler_diffuse_groups"),
+        meta_key = tuple(
+            _freeze_cache_value(meta.get(field))
+            for field in (
+                "outdoor_only",
+                "outdoor_mixed_speeds",
+                "users_per_sector",
+                "indoor",
+                "outdoor",
+                "high_loss",
+                "carrier_ghz",
+                "subband_prbs",
+                "doppler_diffuse_groups",
+            )
         )
     else:
         meta_key = None
@@ -56,16 +82,21 @@ def _channel_cache_key(channel, users, cells, serving, pathloss):
         np.ascontiguousarray(serving, dtype=np.int64).tobytes()
         + np.ascontiguousarray(pathloss, dtype=np.float64).tobytes()
     ).hexdigest()
-    return (
+    key = (
         token,
         type(channel).__module__,
         type(channel).__qualname__,
-        getattr(channel, "seed", None),
+        _freeze_cache_value(getattr(channel, "seed", None)),
         int(users),
         int(cells),
         meta_key,
         digest,
     )
+    try:
+        hash(key)
+    except TypeError:
+        return None
+    return key
 
 
 def _finite_real(value, name):
@@ -124,36 +155,82 @@ def _as_int_index_array(x, name):
 def _mmse_sinr_from_gram(gram_r):
     """Post-MMSE per-layer SINR from Hermitian PSD gram_r = H^H H, with SPD eigh fallback."""
     r = gram_r.shape[-1]
-    eye = torch.eye(r, dtype=gram_r.dtype, device=gram_r.device)
-    block = gram_r + eye
+    out_dtype = gram_r.real.dtype
+    work_dtype = torch.complex128 if gram_r.is_complex() else torch.float64
+    g = gram_r.to(work_dtype)
+    eye = torch.eye(r, dtype=work_dtype, device=g.device)
+    block = g + eye
     inverse, info = torch.linalg.inv_ex(block)
     diag_inv = inverse.diagonal(dim1=-2, dim2=-1).real
-    trace = gram_r.diagonal(dim1=-2, dim2=-1).real.sum(dim=-1)
-    bad = (info != 0) | (~torch.isfinite(diag_inv).all(dim=-1)) | (diag_inv <= 0).any(dim=-1) | (trace > 1e13)
+    trace = g.diagonal(dim1=-2, dim2=-1).real.sum(dim=-1)
+    finite_g = torch.isfinite(g.real).all(dim=(-2, -1))
+    if g.is_complex():
+        finite_g = finite_g & torch.isfinite(g.imag).all(dim=(-2, -1))
+    bad = (
+        (~finite_g)
+        | (info != 0)
+        | (~torch.isfinite(diag_inv).all(dim=-1))
+        | (diag_inv <= 0).any(dim=-1)
+        | (trace > 1e13)
+    )
     if not bad.any():
-        response = (gram_r @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.)
-        return response / diag_inv
-    response = (gram_r @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.)
-    sinr = response / diag_inv.clamp_min(torch.finfo(diag_inv.dtype).tiny)
-    g_bad = gram_r[bad]
-    herm = 0.5 * (g_bad + g_bad.mH)
-    eigvals, eigvecs = torch.linalg.eigh(herm)
-    eigvals = eigvals.clamp_min(0.0)
-    inv_eig = 1.0 / (1.0 + eigvals)
-    gain_eig = torch.where(torch.isinf(eigvals), torch.ones_like(eigvals), eigvals * inv_eig)
-    weights = eigvecs.abs().square()
-    resp_bad = (weights * gain_eig.unsqueeze(-2)).sum(dim=-1)
-    mse_bad = (weights * inv_eig.unsqueeze(-2)).sum(dim=-1).clamp_min(torch.finfo(eigvals.dtype).tiny)
-    sinr[bad] = resp_bad / mse_bad
-    return sinr
+        response = (g @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.0)
+        return (response / diag_inv).to(out_dtype)
+    response = (g @ inverse).diagonal(dim1=-2, dim2=-1).real.clamp_min(0.0)
+    sinr = response / diag_inv.clamp_min(torch.finfo(torch.float64).tiny)
+    finite_bad = bad & finite_g
+    if finite_bad.any():
+        g_bad = g[finite_bad]
+        herm = 0.5 * g_bad + 0.5 * g_bad.mH
+        if herm.is_complex():
+            scale = torch.maximum(herm.real.abs(), herm.imag.abs()).amax(dim=(-2, -1)).clamp_min(1.0)
+        else:
+            scale = herm.abs().amax(dim=(-2, -1)).clamp_min(1.0)
+        eigvals_s, eigvecs = torch.linalg.eigh(herm / scale[..., None, None])
+        eps64 = torch.finfo(torch.float64).eps
+        lam_max_s = eigvals_s[..., -1:].clamp_min(0.0)
+        eigvals_s = torch.where(eigvals_s > 64.0 * eps64 * lam_max_s, eigvals_s, torch.zeros_like(eigvals_s))
+        eigvals = eigvals_s * scale[..., None]
+        inv_eig = 1.0 / (1.0 + eigvals)
+        gain_eig = torch.where(eigvals > 1e100, torch.ones_like(eigvals), eigvals * inv_eig)
+        weights = eigvecs.abs().square()
+        resp_bad = (weights * gain_eig.unsqueeze(-2)).sum(dim=-1)
+        mse_bad = (weights * inv_eig.unsqueeze(-2)).sum(dim=-1).clamp_min(torch.finfo(torch.float64).tiny)
+        sinr[finite_bad] = resp_bad / mse_bad
+    nonfinite_bad = bad & ~finite_g
+    if nonfinite_bad.any():
+        sinr[nonfinite_bad] = float("nan")
+    return sinr.to(out_dtype)
 
 
 def _svd_stream_weights(streams, desired):
     """Exact SVD fallback for H (I + H^H H)^{-1} and MSE on extreme-SNR/rank-deficient streams."""
-    precise = streams.to(torch.complex128)
-    u, s, vh = torch.linalg.svd(precise, full_matrices=True)
+    work_dtype = torch.complex128 if streams.is_complex() else torch.float64
+    precise = streams.to(work_dtype)
+    m_rows, k = precise.shape[-2], precise.shape[-1]
+    finite_h = torch.isfinite(precise.real).all(dim=(-2, -1))
+    if precise.is_complex():
+        finite_h = finite_h & torch.isfinite(precise.imag).all(dim=(-2, -1))
+    if not finite_h.all():
+        weights = torch.full((*precise.shape[:-2], m_rows, desired), float("nan"),
+                             dtype=work_dtype, device=precise.device)
+        mse = torch.full((*precise.shape[:-2], desired), float("nan"),
+                         dtype=torch.float64, device=precise.device)
+        if finite_h.any():
+            w_ok, m_ok = _svd_stream_weights(precise[finite_h], desired)
+            weights[finite_h] = w_ok
+            mse[finite_h] = m_ok
+        return weights, mse
+    eps64 = torch.finfo(torch.float64).eps
+    if precise.is_complex():
+        h_scale = torch.maximum(precise.real.abs(), precise.imag.abs()).amax(dim=(-2, -1)).clamp_min(1.0)
+    else:
+        h_scale = precise.abs().amax(dim=(-2, -1)).clamp_min(1.0)
+    u, s_s, vh = torch.linalg.svd(precise / h_scale[..., None, None], full_matrices=True)
+    s_max = s_s[..., :1]
+    s_s = torch.where(s_s > 64.0 * eps64 * s_max, s_s, torch.zeros_like(s_s))
+    s = s_s * h_scale[..., None]
     m = s.shape[-1]
-    k = precise.shape[-1]
     big = s > 1.0
     inv_s = torch.where(big, 1.0 / s.clamp_min(1.0), s)
     s_over = torch.where(big, inv_s / (1.0 + inv_s * inv_s), s / (1.0 + s * s))
@@ -166,35 +243,65 @@ def _svd_stream_weights(streams, desired):
     return weights, mse
 
 
+def _svd_stream_cholesky(streams):
+    """Exact SVD-based lower Cholesky factor of I + H^H H without squaring H."""
+    work_dtype = torch.complex128 if streams.is_complex() else torch.float64
+    precise = streams.to(work_dtype)
+    k = precise.shape[-1]
+    finite_h = torch.isfinite(precise.real).all(dim=(-2, -1))
+    if precise.is_complex():
+        finite_h = finite_h & torch.isfinite(precise.imag).all(dim=(-2, -1))
+    if not finite_h.all():
+        out = torch.full((*precise.shape[:-2], k, k), float("nan"), dtype=work_dtype, device=precise.device)
+        if finite_h.any():
+            out[finite_h] = _svd_stream_cholesky(precise[finite_h])
+        return out
+    eps64 = torch.finfo(torch.float64).eps
+    if precise.is_complex():
+        h_scale = torch.maximum(precise.real.abs(), precise.imag.abs()).amax(dim=(-2, -1)).clamp_min(1.0)
+    else:
+        h_scale = precise.abs().amax(dim=(-2, -1)).clamp_min(1.0)
+    _, s_s, vh = torch.linalg.svd(precise / h_scale[..., None, None], full_matrices=True)
+    s_max = s_s[..., :1]
+    s_s = torch.where(s_s > 64.0 * eps64 * s_max, s_s, torch.zeros_like(s_s))
+    s = s_s * h_scale[..., None]
+    m = s.shape[-1]
+    root = torch.ones((*precise.shape[:-2], k), dtype=torch.float64, device=precise.device)
+    root[..., :m] = torch.hypot(torch.ones_like(s), s)
+    _, r_mat = torch.linalg.qr(root.unsqueeze(-1) * vh)
+    diag = r_mat.diagonal(dim1=-2, dim2=-1)
+    sign = torch.where(diag.abs() > 0, diag / diag.abs().clamp_min(1e-300), torch.ones_like(diag))
+    return (r_mat * sign.conj().unsqueeze(-1)).mH
+
+
 def _stream_cholesky(streams):
     """Factor I + H^H H, preserving unit noise when a strong stream dominates."""
     gram = streams.mH @ streams
     gram.diagonal(dim1=-2, dim2=-1).add_(1.)
     chol, info = torch.linalg.cholesky_ex(gram)
-    bad = info != 0
-    if streams.dtype == torch.complex64:
+    bound = gram.diagonal(dim1=-2, dim2=-1).real.sum(-1)
+    if streams.dtype in (torch.complex64, torch.float32):
         # A positive Cholesky pivot does not ensure an accurate weak mode.
         # ||H||_F² bounds the largest signal eigenvalue. Recompute only
         # where a float32 rounding error can consume 0.1% of unit noise.
-        bound = gram.diagonal(dim1=-2, dim2=-1).real.sum(-1)
-        bad = bad | (bound * torch.finfo(torch.float32).eps > .001)
-    if bad.any():
-        precise = streams[bad].to(torch.complex128)
-        retry = precise.mH @ precise
-        retry.diagonal(dim1=-2, dim2=-1).add_(1.)
-        chol = chol.to(precise.dtype)
-        chol_retry, info_retry = torch.linalg.cholesky_ex(retry)
-        if (info_retry != 0).any():
-            failed = info_retry != 0
-            raw_gram = precise[failed].mH @ precise[failed]
-            raw_gram = 0.5 * (raw_gram + raw_gram.mH)
-            eigvals, eigvecs = torch.linalg.eigh(raw_gram)
-            root = (1.0 + eigvals.clamp_min(0.0)).sqrt()
-            _, r_mat = torch.linalg.qr(root.unsqueeze(-1) * eigvecs.mH)
-            diag = r_mat.diagonal(dim1=-2, dim2=-1)
-            sign = torch.where(diag.abs() > 0, diag / diag.abs().clamp_min(1e-300), torch.ones_like(diag))
-            chol_retry[failed] = (r_mat * sign.conj().unsqueeze(-1)).mH
-        chol[bad] = chol_retry
+        bad = (info != 0) | (~torch.isfinite(bound)) | (bound * torch.finfo(torch.float32).eps > .001)
+        if bad.any():
+            work_dtype = torch.complex128 if streams.is_complex() else torch.float64
+            precise = streams[bad].to(work_dtype)
+            retry = precise.mH @ precise
+            retry.diagonal(dim1=-2, dim2=-1).add_(1.)
+            chol = chol.to(work_dtype)
+            chol_retry, info_retry = torch.linalg.cholesky_ex(retry)
+            retry_bound = retry.diagonal(dim1=-2, dim2=-1).real.sum(-1)
+            failed = (info_retry != 0) | (~torch.isfinite(retry_bound)) | (retry_bound > 1e13)
+            if failed.any():
+                chol_retry[failed] = _svd_stream_cholesky(precise[failed])
+            chol[bad] = chol_retry
+        return chol
+    failed = (info != 0) | (~torch.isfinite(bound)) | (bound > 1e13)
+    if failed.any():
+        chol = chol.to(torch.complex128 if streams.is_complex() else torch.float64)
+        chol[failed] = _svd_stream_cholesky(streams[failed])
     return chol
 
 
@@ -205,11 +312,11 @@ def _stream_weights(streams, desired):
     chol, info = torch.linalg.cholesky_ex(gram)
     bound = gram.diagonal(dim1=-2, dim2=-1).real.sum(-1)
     if streams.dtype == torch.complex64:
-        bad = (info != 0) | (bound * torch.finfo(torch.float32).eps > .001)
+        bad = (info != 0) | (~torch.isfinite(bound)) | (bound * torch.finfo(torch.float32).eps > .001)
         extreme = torch.zeros_like(bad)
     else:
         bad = torch.zeros_like(info, dtype=torch.bool)
-        extreme = (info != 0) | (bound > 1e13)
+        extreme = (info != 0) | (~torch.isfinite(bound)) | (bound > 1e13)
     if bad.any():
         precise = streams[bad].to(torch.complex128)
         retry = precise.mH @ precise
@@ -217,7 +324,7 @@ def _stream_weights(streams, desired):
         chol = chol.to(precise.dtype)
         chol_retry, info_retry = torch.linalg.cholesky_ex(retry)
         retry_bound = retry.diagonal(dim1=-2, dim2=-1).real.sum(-1)
-        retry_ext = (info_retry != 0) | (retry_bound > 1e13)
+        retry_ext = (info_retry != 0) | (~torch.isfinite(retry_bound)) | (retry_bound > 1e13)
         if retry_ext.any():
             extreme = torch.zeros_like(bad)
             extreme[bad] = retry_ext
@@ -295,26 +402,43 @@ class Receiver:
             nmse_db = _finite_real(nmse_db, "nmse_db")
         self.channel = channel
         self.device = torch.device(device)
-        self.band_prbs = np.asarray(band_prbs, dtype=np.int64)
-        if points_per_band != 2 or (self.band_prbs < 2).any():
+        self.band_prbs = _as_int_index_array(band_prbs, "band_prbs")
+        if self.band_prbs.ndim != 1 or self.band_prbs.size == 0 or (self.band_prbs < 2).any():
+            raise ValueError("band_prbs must be a non-empty 1-D sequence of integers >= 2")
+        if (isinstance(points_per_band, (bool, np.bool_))
+                or not isinstance(points_per_band, (int, np.integer))
+                or int(points_per_band) != 2):
             raise ValueError("expected two sampled frequency points per scheduling band")
         self.band_count = len(self.band_prbs)
         self.subwidth = np.stack((self.band_prbs//2, self.band_prbs-self.band_prbs//2), axis=-1)
         self.serving = _tensor(channel.serving, 'cpu', torch.long).numpy()
         self.users = len(self.serving)
         default_cells = int(self.serving.max()) + 1 if self.users else 0
-        self.cells = getattr(channel, "meta", {}).get("sectors", default_cells)
-        self.period = srs_period_slots
+        meta = getattr(channel, "meta", None) or {}
+        if not isinstance(meta, dict):
+            meta = {}
+        self.cells = meta.get("sectors", default_cells)
+        if (isinstance(srs_period_slots, (bool, np.bool_))
+                or not isinstance(srs_period_slots, (int, np.integer))
+                or int(srs_period_slots) <= 0):
+            raise ValueError("srs_period_slots must be a positive integer")
+        self.period = int(srs_period_slots)
         if srs_model is None:
             srs_model = "pilot_ls" if mu_irc and hasattr(channel, "srs_projected_links") else "fixed_nmse"
         if srs_model not in ("pilot_ls", "fixed_nmse"):
             raise ValueError("unknown SRS observation model")
         self.srs_model = srs_model
-        self.next_sound = (3 if srs_model == "pilot_ls" else 4) if first_srs_slot is None else first_srs_slot
+        if first_srs_slot is not None and (isinstance(first_srs_slot, (bool, np.bool_))
+                                           or not isinstance(first_srs_slot, (int, np.integer))):
+            raise ValueError("first_srs_slot must be an integer")
+        if report_delay_slots is not None and (isinstance(report_delay_slots, (bool, np.bool_))
+                                               or not isinstance(report_delay_slots, (int, np.integer))):
+            raise ValueError("report_delay_slots must be an integer")
+        self.next_sound = (3 if srs_model == "pilot_ls" else 4) if first_srs_slot is None else int(first_srs_slot)
         # The last S symbol cannot schedule the immediately following U slot.
         # In DDDSU the next D control occasion is slot S+2 and the first
         # subsequent U is S+6. An explicit delay can request a later release.
-        self.delay = (6 if srs_model == "pilot_ls" else 1) if report_delay_slots is None else report_delay_slots
+        self.delay = (6 if srs_model == "pilot_ls" else 1) if report_delay_slots is None else int(report_delay_slots)
         if srs_model == "pilot_ls" and (self.delay < 6 or self.next_sound % 5 != 3 or self.period % 5):
             raise ValueError("physical SRS needs recurring DDDSU special slots and at least six slots to PUSCH")
         self.hop_round = self.srs_reports = 0
@@ -385,7 +509,7 @@ class Receiver:
             options = {} if dmrs_symbols == 1 else dict(dmrs_symbols=dmrs_symbols)
             self.mu_prediction = MatchedPrediction(self.serving, self.band_prbs, self.device, dmrs_csi=dmrs_csi,
                                                   speed_kmh=speeds,
-                                                  carrier_hz=getattr(channel, "meta", {}).get("carrier_ghz", 6.7)*1e9,
+                                                  carrier_hz=meta.get("carrier_ghz", 6.7)*1e9,
                                                   **options)
         if mu_irc:
             if dmrs_model != "nr_ls" or rank_policy != "capacity":
@@ -412,7 +536,10 @@ class Receiver:
             self.rank_beam = None
             self.tpmi = None
         self.pred = np.zeros((self.users,self.band_count,4,2,4),dtype=np.float32)
-        pathloss = _tensor(channel.pathloss_db,'cpu').numpy()
+        pathloss = _tensor(channel.pathloss_db, 'cpu').numpy()
+        if (pathloss.ndim != 1 or len(pathloss) != self.users
+                or pathloss.dtype.kind not in "iuf" or not np.isfinite(pathloss).all()):
+            raise ValueError("channel.pathloss_db must be a finite real 1-D array with one entry per UE")
         # TS 38.213 PUSCH power. At 30 kHz, mu=1.
         requested = p0_dbm + 10*np.log10(2*self.band_prbs)[None,:] + alpha*pathloss[:,None]
         self.headroom_db = max_dbm - requested

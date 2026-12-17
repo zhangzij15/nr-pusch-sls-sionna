@@ -22,6 +22,12 @@ def _as_cpu_long(x):
     return torch.as_tensor(x, device="cpu", dtype=torch.long)
 
 
+def _as_cpu_int64_np(x):
+    if isinstance(x, torch.Tensor):
+        return x.detach().cpu().numpy().astype(np.int64, copy=False)
+    return np.asarray(x, dtype=np.int64)
+
+
 class _PinnedOffloadProxy:
     """Read-only proxy over a pinned CPU tensor that transfers indexed slices to target_device."""
 
@@ -466,7 +472,7 @@ class R19ExactChannel(R19Channel):
     @staticmethod
     def _detect_active_comb(pilots, active_comb):
         if active_comb is not None:
-            return np.asarray(active_comb, dtype=np.int64)
+            return _as_cpu_int64_np(active_comb)
         even_nz = (pilots[..., 0::2] != 0).any(dim=(1, 2, 3, 4))
         odd_nz = (pilots[..., 1::2] != 0).any(dim=(1, 2, 3, 4))
         flags = torch.stack((even_nz, odd_nz), dim=0).cpu().numpy()
@@ -675,10 +681,10 @@ class R19ExactChannel(R19Channel):
         dmrs_times = tuple((slot + (s + .5) / 14) * .0005 for s in sym_tuple)
         pilot_time = dmrs_times[0]
         if active_comb is not None:
-            comb_np = np.asarray(active_comb, dtype=np.int64)
+            comb_np = _as_cpu_int64_np(active_comb)
         else:
             ue_comb = self._detect_active_comb(ue_pilots, None)
-            comb_np = ue_comb[np.asarray(tx_pos, dtype=np.int64)]
+            comb_np = ue_comb[_as_cpu_int64_np(tx_pos)]
 
         use_type1 = dmrs_factors is not None and prbs in (1, 3)
         if use_type1:

@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
+from sls.tdd_traffic import TDDPattern
 from sls.traffic import FTP3Traffic, FullBufferSource
 
 
@@ -98,6 +99,85 @@ class FTPModelTest(unittest.TestCase):
         self.assertEqual((first.bits, second.bits), (10, 20))
         self.assertEqual(traffic.active_mask().tolist(), [True, True])
         self.assertIsNone(traffic.report())
+
+    def test_reserve_rejects_non_int_and_bool_capacity_and_ue(self):
+        ftp_src = ftp(users=2)
+        ftp_src._rng = Mock()
+        ftp_src._rng.poisson.return_value = np.array([1, 1])
+        ftp_src.step_arrivals(0)
+        fb_src = FullBufferSource(2)
+
+        for bad_cap in (1.5, 1.0, True, False, np.bool_(True), -1, "10", None):
+            with self.subTest(bad_cap=bad_cap):
+                with self.assertRaises(ValueError):
+                    ftp_src.reserve(0, bad_cap)
+                with self.assertRaises(ValueError):
+                    fb_src.reserve(0, bad_cap)
+        for bad_ue in (True, False, np.bool_(False), 0.0, -1, 2):
+            with self.subTest(bad_ue=bad_ue):
+                with self.assertRaises(ValueError):
+                    ftp_src.reserve(bad_ue, 10)
+                with self.assertRaises(ValueError):
+                    fb_src.reserve(bad_ue, 10)
+
+        rep = ftp_src.report()
+        self.assertEqual(rep["arrived_bits"], rep["pending_bits"] + rep["delivered_bits"])
+        self.assertEqual(rep["reserved_bits"], 0)
+        # Valid numpy integer capacity is still accepted.
+        tok = ftp_src.reserve(np.int64(0), np.int64(30))
+        self.assertEqual(tok.bits, 30)
+        ftp_src.confirm(tok, end_slot=1)
+        rep2 = ftp_src.report()
+        self.assertEqual(rep2["arrived_bits"], rep2["pending_bits"] + rep2["delivered_bits"])
+
+    def test_ftp3_bounds_and_int64_overflow_protection(self):
+        for overrides in (
+            dict(ftp_lambda_per_ue=-0.1),
+            dict(ftp_lambda_per_ue=1e5 + 1.0),
+            dict(ftp_lambda_per_ue=float("inf")),
+            dict(ftp_lambda_per_ue=float("nan")),
+            dict(ftp_lambda_per_ue=True),
+            dict(ftp_file_bytes=0),
+            dict(ftp_file_bytes=10**12 + 1),
+            dict(ftp_file_bytes=10.5),
+            dict(ftp_file_bytes=True),
+            dict(slot_seconds=0.0),
+            dict(slot_seconds=True),
+            dict(num_users=True),
+        ):
+            cfg = SimpleNamespace(num_users=1, ftp_file_bytes=10, slot_seconds=0.001, ftp_lambda_per_ue=1.0)
+            for k, v in overrides.items():
+                setattr(cfg, k, v)
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                FTP3Traffic(cfg, seed=1)
+
+        # Guard int64 wraparound atomically in step_arrivals() and multi-UE sum in report().
+        big_cfg = SimpleNamespace(num_users=2, ftp_file_bytes=10**12, slot_seconds=0.001, ftp_lambda_per_ue=1.0)
+        traffic = FTP3Traffic(big_cfg, seed=2)
+        traffic._available[:] = np.iinfo(np.int64).max - 4 * 10**12
+        traffic._rng = Mock()
+        traffic._rng.poisson.return_value = np.array([1, 0])
+        before_avail = traffic._available.copy()
+        with self.assertRaises(OverflowError):
+            traffic.step_arrivals(0)
+        np.testing.assert_array_equal(traffic._available, before_avail)
+        self.assertEqual(traffic._arrived, 0)
+        self.assertEqual(len(traffic._queues[0]), 0)
+        # report() pending_bits must sum in arbitrary-precision Python int without int64 wraparound.
+        rep = traffic.report()
+        self.assertEqual(rep["pending_bits"], int(before_avail[0]) + int(before_avail[1]))
+        self.assertGreater(rep["pending_bits"], int(np.iinfo(np.int64).max))
+
+    def test_tdd_pattern_build_rejects_bool_and_float_ul_slots(self):
+        for bad_ul in (True, False, np.bool_(True), 2.0, 2.5, "2", None, 0, -1):
+            with self.subTest(bad_ul=bad_ul), self.assertRaises(ValueError):
+                TDDPattern.build("DDDSU", bad_ul)
+        for bad_pat in ("", "DDDS", "DDXSU", 123, None):
+            with self.subTest(bad_pat=bad_pat), self.assertRaises(ValueError):
+                TDDPattern.build(bad_pat, 2)
+        self.assertEqual(TDDPattern.build("DDDSU", np.int64(2)), TDDPattern(10, [4, 9]))
+        self.assertEqual(TDDPattern.build("UUDDS", 3), TDDPattern(6, [0, 1, 5]))
+        self.assertEqual(TDDPattern.build("UUDDS", 4), TDDPattern(10, [0, 1, 5, 6]))
 
 
 if __name__ == "__main__":

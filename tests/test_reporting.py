@@ -11,6 +11,7 @@ import numpy as np
 from sls.engine import save_json
 from sls.reporting import (
     CSI_MODES,
+    _config_badge_line,
     case_name,
     ecdf_quantiles,
     load_seed_records,
@@ -24,6 +25,7 @@ from sls.reporting import (
     srs_quantile_changes,
     step_points,
     summarize_csi_sweep,
+    summarize_csi_sweep_records,
     summarize_single_run,
     verify_saved_ecdf,
 )
@@ -742,6 +744,394 @@ class ReportingTest(unittest.TestCase):
         bad_speed_nan["ue_metadata"]["speed_kmh"] = [3.0, float("nan")]
         with self.assertRaisesRegex(ValueError, "finite"):
             summarize_single_run([bad_speed_nan])
+
+    def test_round2_dos_lazy_seed_loading_and_filename_seed_checks(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Hostile configuration.json with huge seed count must fail in O(1) on missing seed_0.json.
+            dos_dir = root / "dos_run"
+            (dos_dir / "seeds").mkdir(parents=True)
+            save_json(dos_dir / "configuration.json", {"seed_first": 0, "seeds": 5_000_000})
+            t0 = time.perf_counter()
+            with self.assertRaises(FileNotFoundError):
+                load_seed_records(dos_dir)
+            self.assertLess(time.perf_counter() - t0, 1.0)
+
+            # 2. Without configuration.json, valid seed_0.json loads cleanly.
+            zero_dir = root / "seed_zero"
+            save_json(zero_dir / "seeds" / "seed_0.json", _make_seed_record(0, [1_000_000, 2_000_000]))
+            self.assertEqual([r["seed"] for r in load_seed_records(zero_dir)], [0])
+
+            # 3. Without configuration.json, swapped seed files must raise ValueError.
+            swapped_dir = root / "swapped"
+            save_json(swapped_dir / "seeds" / "seed_42.json", _make_seed_record(43, [1_000_000, 2_000_000]))
+            with self.assertRaisesRegex(ValueError, "expected seed 42"):
+                load_seed_records(swapped_dir)
+
+            # 4. Non-canonical or invalid seed filenames without configuration.json must raise ValueError.
+            for bad_name in ("seed_01.json", "seed_-1.json", "seed_abc.json", "seed_\u0664\u0662.json", f"seed_{2**64}.json"):
+                bad_dir = root / f"fname_{abs(hash(bad_name))}"
+                save_json(bad_dir / "seeds" / bad_name, _make_seed_record(1, [1_000_000, 2_000_000]))
+                with self.subTest(bad_name=bad_name), self.assertRaises(ValueError):
+                    load_seed_records(bad_dir)
+
+            # 5. Negative or boolean seed payload must be rejected even with matching filename/config.
+            for bad_seed in (-1, True, 2**64):
+                bad_payload_dir = root / f"bad_seed_{type(bad_seed).__name__}_{bad_seed}"
+                row = _make_seed_record(1, [1_000_000, 2_000_000])
+                row["seed"] = bad_seed
+                row["payload_sha256"] = seed_payload_sha256(row)
+                save_json(bad_payload_dir / "seeds" / "seed_1.json", row)
+                with self.subTest(bad_seed=bad_seed), self.assertRaises(ValueError):
+                    load_seed_records(bad_payload_dir)
+
+    def test_round2_ftp3_only_disk_reporting_and_cases_validation(self):
+        def _make_ftp3_only(seed: int, bits: list[int], *, srs: str = "ice", dmrs: str = "ice") -> dict:
+            row = _make_seed_record(seed, bits, srs=srs, dmrs=dmrs, with_ftp3=True)
+            del row["cases"]["full_buffer"]
+            row["payload_sha256"] = seed_payload_sha256(row)
+            return row
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Single-mode ftp3-only directory.
+            single_dir = root / "ftp3_single"
+            save_json(single_dir / "seeds" / "seed_42.json", _make_ftp3_only(42, [2_000_000, 4_000_000]))
+            loaded = load_seed_records(single_dir)
+            self.assertEqual([r["seed"] for r in loaded], [42])
+            single_sum = save_single_report(single_dir, traffic="ftp3")
+            self.assertEqual(single_sum["traffic"], "ftp3")
+            self.assertGreater(single_sum["ecdf_steps_verified"], 0)
+            self.assertTrue((single_dir / "ue_thp_cdf.png").read_bytes().startswith(b"\x89PNG"))
+            _strict_json_load(single_dir / "summary.json")
+
+            # 4-mode CSI sweep ftp3-only directory.
+            sweep_dir = root / "ftp3_sweep"
+            for srs, dmrs in CSI_MODES:
+                mdir = sweep_dir / case_name(srs, dmrs)
+                for seed in (42, 43):
+                    row = _make_ftp3_only(seed, [2_000_000, 4_000_000, 6_000_000], srs=srs, dmrs=dmrs)
+                    save_json(mdir / "seeds" / f"seed_{seed}.json", row)
+            sweep_data, sweep_curves = summarize_csi_sweep(sweep_dir, traffic="ftp3")
+            self.assertEqual(sweep_data["traffic"], "ftp3")
+            sweep_report = save_csi_report(sweep_dir, traffic="ftp3")
+            self.assertEqual(sweep_report["traffic"], "ftp3")
+            self.assertEqual(verify_saved_ecdf(sweep_dir, sweep_curves), sweep_report["ecdf_steps_verified"])
+            _strict_json_load(sweep_dir / "summary.json")
+
+            # Empty cases or unknown-only cases must be rejected.
+            for idx, bad_cases in enumerate(({}, {"other": {"ue_bits": [1_000_000]}})):
+                bad_dir = root / f"bad_cases_{idx}"
+                row = _make_seed_record(42, [1_000_000, 2_000_000])
+                row["cases"] = bad_cases
+                row["payload_sha256"] = seed_payload_sha256(row)
+                save_json(bad_dir / "seeds" / "seed_42.json", row)
+                with self.subTest(bad_cases=bad_cases), self.assertRaises(ValueError):
+                    load_seed_records(bad_dir)
+
+            # Dual-traffic record with invalid ftp3.ue_bits must be rejected by load_seed_records.
+            bad_ftp_bits_dir = root / "bad_ftp_bits"
+            dual = _make_seed_record(42, [1_000_000, 2_000_000], with_ftp3=True)
+            dual["cases"]["ftp3"]["ue_bits"] = [True, 0]
+            dual["payload_sha256"] = seed_payload_sha256(dual)
+            save_json(bad_ftp_bits_dir / "seeds" / "seed_42.json", dual)
+            with self.assertRaises(ValueError):
+                load_seed_records(bad_ftp_bits_dir)
+
+    def test_round2_bool_as_int_and_type_confusion_hardening(self):
+        base = _make_seed_record(42, [1_000_000, 2_000_000])
+
+        # 1. ue_bits with bool elements ([True, 0]) must be rejected BEFORE np.asarray upcasts to int64.
+        for bad_bits in ([True, 0], [False, 1_000_000], [1.0, 2], ["1000", 2000]):
+            bad_row = copy.deepcopy(base)
+            bad_row["cases"]["full_buffer"]["ue_bits"] = bad_bits
+            bad_row["payload_sha256"] = seed_payload_sha256(bad_row)
+            with self.subTest(ue_bits=bad_bits), self.assertRaises(ValueError):
+                summarize_single_run([bad_row])
+            with tempfile.TemporaryDirectory() as tmp:
+                run_dir = Path(tmp) / "run"
+                save_json(run_dir / "seeds" / "seed_42.json", bad_row)
+                with self.subTest(load_ue_bits=bad_bits), self.assertRaises(ValueError):
+                    load_seed_records(run_dir)
+
+        # 2. _radio_summary rejects bool, float truncation, and string coercion.
+        for field, bad_val in (
+            ("tbs_count", True),
+            ("tbs_count", 2.9),
+            ("tbs_count", "2"),
+            ("nacks", False),
+            ("nacks", 0.5),
+            ("mcs", True),
+            ("mcs", "12"),
+            ("rank", True),
+            ("rank", 1.5),
+            ("rank", "1"),
+        ):
+            bad_row = copy.deepcopy(base)
+            bad_row["cases"]["full_buffer"]["radio_counts"][0][field] = bad_val
+            with self.subTest(radio_field=field, bad_val=bad_val), self.assertRaises(ValueError):
+                summarize_single_run([bad_row])
+
+        # 3. speed_kmh rejects bools and strings.
+        for bad_speeds in ([True, False], ["3", "30"], [3.0, True]):
+            bad_row = copy.deepcopy(base)
+            bad_row["ue_metadata"]["speed_kmh"] = bad_speeds
+            with self.subTest(speed_kmh=bad_speeds), self.assertRaises(ValueError):
+                summarize_single_run([bad_row])
+
+        # 4. dmrs_symbols rejects bool, float, string, out-of-range in badge, load, and summarize.
+        for bad_dmrs in (True, False, 1.0, "2", 3, 0, None):
+            with self.subTest(badge_dmrs=bad_dmrs), self.assertRaises(ValueError):
+                _config_badge_line({"dmrs_symbols": bad_dmrs})
+            bad_row = copy.deepcopy(base)
+            bad_row["dmrs_symbols"] = bad_dmrs
+            with self.subTest(summary_dmrs=bad_dmrs), self.assertRaises(ValueError):
+                summarize_single_run([bad_row])
+            with tempfile.TemporaryDirectory() as tmp:
+                run_dir = Path(tmp) / "dmrs_run"
+                bad_row["payload_sha256"] = seed_payload_sha256(bad_row)
+                save_json(run_dir / "seeds" / "seed_42.json", bad_row)
+                with self.subTest(load_dmrs=bad_dmrs), self.assertRaises(ValueError):
+                    load_seed_records(run_dir)
+
+        # 5. warmup_seconds / measurement_seconds reject bool, string, non-finite, negative.
+        ok_zero_warm = copy.deepcopy(base)
+        ok_zero_warm["warmup_seconds"] = 0.0
+        self.assertEqual(summarize_single_run([ok_zero_warm])["seeds"], [42])
+        for field, bad_val in (
+            ("warmup_seconds", True),
+            ("warmup_seconds", False),
+            ("warmup_seconds", "0.5"),
+            ("warmup_seconds", -0.1),
+            ("warmup_seconds", float("nan")),
+            ("measurement_seconds", True),
+            ("measurement_seconds", "1.0"),
+            ("measurement_seconds", 0.0),
+            ("measurement_seconds", float("inf")),
+        ):
+            bad_row = copy.deepcopy(base)
+            bad_row[field] = bad_val
+            with self.subTest(field=field, bad_val=bad_val), self.assertRaises(ValueError):
+                summarize_single_run([bad_row])
+
+        # 6. Strict type-aware equality (no True == 1 / False == 0) in load_seed_records & summarize_csi_sweep_records.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Sibling seeds without configuration.json: signature True vs 1 must fail.
+            sib_dir = root / "sig_bool_int"
+            s42 = _make_seed_record(42, [1_000_000, 2_000_000], signature=["hash", 10, 20, "cpu", "exact", True, "srs-ice", "dmrs-ice"])
+            s43 = _make_seed_record(43, [1_000_000, 2_000_000], signature=["hash", 10, 20, "cpu", "exact", 1, "srs-ice", "dmrs-ice"])
+            save_json(sib_dir / "seeds" / "seed_42.json", s42)
+            save_json(sib_dir / "seeds" / "seed_43.json", s43)
+            with self.assertRaises(ValueError):
+                load_seed_records(sib_dir)
+
+            # configuration.json seed_signature_prefix with 0 vs seed signature with False must fail.
+            cfg_dir = root / "cfg_sig_bool_int"
+            s_false = _make_seed_record(42, [1_000_000, 2_000_000], signature=["hash", 10, 20, "cpu", "exact", False, "srs-ice", "dmrs-ice"])
+            save_json(cfg_dir / "seeds" / "seed_42.json", s_false)
+            save_json(
+                cfg_dir / "configuration.json",
+                {
+                    "seed_first": 42,
+                    "seeds": 1,
+                    "srs_csi": "ice",
+                    "dmrs_csi": "ice",
+                    "seed_signature_prefix": ["hash", 10, 20, "cpu", "exact", 0],
+                },
+            )
+            with self.assertRaises(ValueError):
+                load_seed_records(cfg_dir)
+
+        # CSI sweep strict equality on signature elements and base_cfg bool-vs-int.
+        sweep_rows = {
+            case_name(srs, dmrs): [
+                _make_seed_record(
+                    42,
+                    [1_000_000, 2_000_000],
+                    srs=srs,
+                    dmrs=dmrs,
+                    signature=["hash", 10, 20, "cpu", "exact", True, f"srs-{srs}", f"dmrs-{dmrs}"],
+                )
+            ]
+            for srs, dmrs in CSI_MODES
+        }
+        bad_sig_sweep = copy.deepcopy(sweep_rows)
+        bad_sig_sweep[case_name("rce", "rce")][0]["signature"][5] = 1
+        with self.assertRaisesRegex(ValueError, "signature"):
+            summarize_csi_sweep_records(bad_sig_sweep)
+
+        sweep_cfgs = {
+            case_name(srs, dmrs): {
+                "srs_csi": srs,
+                "dmrs_csi": dmrs,
+                "pf_admission": True,
+                "min_mcs": 0,
+            }
+            for srs, dmrs in CSI_MODES
+        }
+        bad_cfg_sweep = copy.deepcopy(sweep_cfgs)
+        bad_cfg_sweep[case_name("rce", "rce")]["pf_admission"] = 1
+        with self.assertRaisesRegex(ValueError, "Incompatible base configuration"):
+            summarize_csi_sweep_records(sweep_rows, bad_cfg_sweep)
+
+    def test_round2_mode_conflict_unhashable_and_malformed_diagnostics(self):
+        row = _make_seed_record(42, [1_000_000, 2_000_000], srs="ice", dmrs="ice", with_diagnostics=True)
+
+        # 1. Config vs rows CSI mode disagreement must raise ValueError (not silently mislabel).
+        with self.assertRaisesRegex(ValueError, "srs_csi"):
+            summarize_single_run([row], config={"srs_csi": "rce", "dmrs_csi": "ice"})
+        with self.assertRaisesRegex(ValueError, "dmrs_csi"):
+            summarize_single_run([row], config={"srs_csi": "ice", "dmrs_csi": "rce"})
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "conflict_run"
+            save_json(out / "configuration.json", {"srs_csi": "rce", "dmrs_csi": "ice"})
+            with self.assertRaisesRegex(ValueError, "srs_csi"):
+                save_single_report(out, [row])
+
+        # 2. Unhashable srs_csi / dmrs_csi / power_statistics_basis must raise ValueError (not TypeError).
+        for key in ("srs_csi", "dmrs_csi"):
+            bad = copy.deepcopy(row)
+            bad[key] = ["ice"]
+            with self.subTest(unhashable=key), self.assertRaises(ValueError):
+                summarize_single_run([bad])
+            with self.subTest(cfg_unhashable=key), self.assertRaises(ValueError):
+                summarize_single_run([row], config={key: ["ice"]})
+
+        # 3. Malformed diagnostic dicts must raise ValueError (never KeyError/TypeError/AttributeError).
+        malformed_mutators = [
+            ("missing_ue_bits", lambda fb: fb.pop("ue_bits")),
+            ("radio_counts_non_list", lambda fb: fb.__setitem__("radio_counts", {"a": 1})),
+            ("radio_counts_missing_key", lambda fb: fb["radio_counts"][0].pop("mcs")),
+            ("measurement_counts_none", lambda fb: fb.__setitem__("measurement_counts", None)),
+            ("measurement_counts_bool", lambda fb: fb["measurement_counts"].__setitem__("occupied_cell_band_slots", True)),
+            ("interference_none", lambda fb: fb.__setitem__("interference", None)),
+            ("mu_reference_bad_shape", lambda fb: fb["interference"].__setitem__("mu_reference", [[1.0, 2.0]])),
+            ("mu_oracle_missing_key", lambda fb: fb["interference"]["mu_oracle"][0].pop("optimal_logdet")),
+            ("srs_est_missing_reports", lambda fb: fb["interference"]["srs_estimation"].pop("reports")),
+            ("srs_est_bool_nmse", lambda fb: fb["interference"]["srs_estimation"].__setitem__("ue_nmse_db", [True, -5.0])),
+            ("forecast_none", lambda fb: fb.__setitem__("same_grant_forecast_error", None)),
+            ("forecast_missing_key", lambda fb: fb["same_grant_forecast_error"].pop("matched_mu")),
+            ("forecast_bad_quantiles", lambda fb: fb["same_grant_forecast_error"]["previous_su"].__setitem__("signed_p5_p50_p95_db", [1.0, 2.0])),
+            ("power_basis_list", lambda fb: fb.__setitem__("power_statistics_basis", ["radiated"])),
+        ]
+        for label, mutate in malformed_mutators:
+            bad = copy.deepcopy(row)
+            mutate(bad["cases"]["full_buffer"])
+            with self.subTest(malformed=label), self.assertRaises(ValueError):
+                summarize_single_run([bad])
+
+    def test_round2_commit_artifacts_csv_hardening_nul_and_no_config_fallback(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. NUL bytes rejected in _validate_output_dir entrypoints.
+            nul_path = str(root / "bad\x00dir")
+            for fn in (load_seed_records, save_single_report, save_csi_report, summarize_csi_sweep):
+                with self.subTest(fn=fn.__name__), self.assertRaisesRegex(ValueError, "NUL"):
+                    fn(nul_path)
+
+            # 2. _verify_ecdf_csv rejects missing/wrong header, short rows, and extra trailing columns.
+            csv_dir = root / "csv_checks"
+            row = _make_seed_record(42, [1_000_000, 2_000_000])
+            save_json(csv_dir / "seeds" / "seed_42.json", row)
+            save_single_report(csv_dir)
+            curves = {case_name("ice", "ice"): np.array([[1.0, 2.0]])}
+            csv_path = csv_dir / "ue_thp_ecdf.csv"
+            good_csv = csv_path.read_text(encoding="utf8")
+            self.assertEqual(verify_saved_ecdf(csv_dir, curves), 2)
+
+            bad_csvs = [
+                ("empty", ""),
+                ("wrong_header", "a,b,c,d,e,f\nice,ice,1.0,1,2,0.5\nice,ice,2.0,2,2,1.0\n"),
+                ("short_row", "srs_csi,dmrs_csi,ue_goodput_mbps,ues_at_or_below,ues_total,cdf\nice,ice,1.0\n"),
+                ("extra_col", "srs_csi,dmrs_csi,ue_goodput_mbps,ues_at_or_below,ues_total,cdf\nice,ice,1.0,1,2,0.5,EXTRA\nice,ice,2.0,2,2,1.0\n"),
+            ]
+            for label, text in bad_csvs:
+                csv_path.write_text(text, encoding="utf8")
+                with self.subTest(bad_csv=label), self.assertRaises(ValueError):
+                    verify_saved_ecdf(csv_dir, curves)
+            csv_path.write_text(good_csv, encoding="utf8")
+
+            # 3. _commit_report_artifacts rejects any target report file being a directory BEFORE replacing siblings.
+            for dir_target in ("ue_thp_ecdf.csv", "ue_thp_cdf.png", "summary.json", "README.md"):
+                tdir = root / f"dir_conflict_{dir_target}"
+                tdir.mkdir()
+                (tdir / dir_target).mkdir()
+                sentinel_name = "README.md" if dir_target != "README.md" else "summary.json"
+                sentinel = tdir / sentinel_name
+                sentinel.write_text("KEEP_ME", encoding="utf8")
+                with self.subTest(dir_target=dir_target), self.assertRaisesRegex(ValueError, "directory"):
+                    save_single_report(tdir, [row])
+                self.assertEqual(sentinel.read_text(encoding="utf8"), "KEEP_ME")
+
+            # 4. Bad dmrs_symbols in configuration.json triggers readme_builder error BEFORE writing or replacing anything.
+            bad_badge_dir = root / "bad_badge_dir"
+            save_json(bad_badge_dir / "configuration.json", {"dmrs_symbols": "2"})
+            with self.assertRaises(ValueError):
+                save_single_report(bad_badge_dir, [row])
+            self.assertFalse((bad_badge_dir / "ue_thp_ecdf.csv").exists())
+            self.assertFalse((bad_badge_dir / "summary.json").exists())
+
+            # 5. Without configuration.json, save_single_report & save_csi_report fall back to seed records for
+            #    pilot_srs (srs_model) and _config_badge_line (dmrs_symbols, ruu_mode, precoding, codebook, full_power_mode).
+            def _make_hifi_fixed_seed(seed: int, srs: str, dmrs: str) -> dict:
+                r = _make_seed_record(seed, [1_000_000, 2_000_000, 3_000_000], srs=srs, dmrs=dmrs)
+                r["srs_model"] = "fixed_nmse"
+                r["dmrs_symbols"] = 2
+                r["ruu_mode"] = "linear"
+                r["precoding"] = "codebook"
+                r["codebook_subset"] = "partialAndNonCoherent"
+                r["full_power_mode"] = "mode1"
+                r["payload_sha256"] = seed_payload_sha256(r)
+                return r
+
+            nocfg_single = root / "nocfg_single"
+            save_json(nocfg_single / "seeds" / "seed_42.json", _make_hifi_fixed_seed(42, "rce", "rce"))
+            seen_pilot_single = []
+            from sls import reporting as rep_mod
+
+            orig_render = rep_mod._render_ecdf_and_plot
+
+            def _spy_render(*args, **kwargs):
+                seen_pilot_single.append(kwargs["pilot_srs"])
+                return orig_render(*args, **kwargs)
+
+            with patch.object(rep_mod, "_render_ecdf_and_plot", side_effect=_spy_render):
+                save_single_report(nocfg_single)
+            self.assertEqual(seen_pilot_single, [False])
+            single_md = (nocfg_single / "README.md").read_text(encoding="utf8")
+            self.assertIn("2-symbol (144 RE/PRB)", single_md)
+            self.assertIn("`linear`", single_md)
+            self.assertIn("`partialAndNonCoherent`", single_md)
+            self.assertIn("`mode1`", single_md)
+
+            nocfg_sweep = root / "nocfg_sweep"
+            for srs, dmrs in CSI_MODES:
+                save_json(
+                    nocfg_sweep / case_name(srs, dmrs) / "seeds" / "seed_42.json",
+                    _make_hifi_fixed_seed(42, srs, dmrs),
+                )
+            seen_pilot_sweep = []
+
+            def _spy_render_sweep(*args, **kwargs):
+                seen_pilot_sweep.append(kwargs["pilot_srs"])
+                return orig_render(*args, **kwargs)
+
+            with patch.object(rep_mod, "_render_ecdf_and_plot", side_effect=_spy_render_sweep):
+                save_csi_report(nocfg_sweep)
+            self.assertEqual(seen_pilot_sweep, [False])
+            sweep_md = (nocfg_sweep / "README.md").read_text(encoding="utf8")
+            self.assertIn("2-symbol (144 RE/PRB)", sweep_md)
+            self.assertIn("`linear`", sweep_md)
+            self.assertIn("`partialAndNonCoherent`", sweep_md)
+            self.assertIn("`mode1`", sweep_md)
 
 
 if __name__ == "__main__":

@@ -387,3 +387,65 @@ def test_dmrs_helpers_guard_empty_prbs_bool_and_float_truncation():
         representative_prbs([13.7, 13.7])
     with pytest.raises(ValueError):
         representative_prbs([True, True])
+
+
+def test_beamspace_dmrs_and_slot_observations_accept_gpu_tx_pos_and_active_comb():
+    devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+    for dev in devices:
+        ch = R19ExactChannel(42, device=dev, users_per_sector=1, outdoor_only=True)
+        dirs = torch.arange(8, device=dev).unsqueeze(0).expand(2, 8).contiguous()
+        ue_pilots = torch.zeros((2, 2, 1, 4, 12), dtype=torch.complex64, device=dev)
+        ue_pilots[0, ..., 0::2] = 1.0
+        ue_pilots[1, ..., 1::2] = 1.0
+        tx_pos_np = np.array([0, 1], dtype=np.int64)
+        tx_pos_t = torch.tensor([0, 1], device=dev, dtype=torch.long)
+        comb_np = np.array([0, 1], dtype=np.int64)
+        comb_t = torch.tensor([0, 1], device=dev, dtype=torch.long)
+
+        ref_dmrs = ch.beamspace_dmrs([0, 1], [0, 1], [0, 0], dirs, 4, ue_pilots, active_comb=comb_np)
+        got_dmrs = ch.beamspace_dmrs([0, 1], [0, 1], [0, 0], dirs, 4, ue_pilots, active_comb=comb_t)
+        torch.testing.assert_close(got_dmrs, ref_dmrs)
+
+        ref_h, ref_d = ch.beamspace_slot_observations(
+            [0, 1], [0, 1], [0, 0], dirs, 4, (3,), ue_pilots, tx_pos_np, active_comb=comb_np,
+        )
+        got_h1, got_d1 = ch.beamspace_slot_observations(
+            [0, 1], [0, 1], [0, 0], dirs, 4, (3,), ue_pilots, tx_pos_t, active_comb=None,
+        )
+        got_h2, got_d2 = ch.beamspace_slot_observations(
+            [0, 1], [0, 1], [0, 0], dirs, 4, (3,), ue_pilots, tx_pos_t, active_comb=comb_t,
+        )
+        torch.testing.assert_close(got_h1, ref_h)
+        torch.testing.assert_close(got_d1, ref_d)
+        torch.testing.assert_close(got_h2, ref_h)
+        torch.testing.assert_close(got_d2, ref_d)
+
+
+def test_mu_radio_dmrs_validation_empty_receive_dmrs_and_nonpositive_active_rank():
+    from sls.r19_mu_radio import fresh_symbol, receive_mu, symbols_for_grants
+
+    for bad_dmrs in (True, False, 0, 3, -1, 1.0, "1"):
+        with pytest.raises(ValueError):
+            fresh_symbol(4, dmrs_symbols=bad_dmrs)
+        with pytest.raises(ValueError):
+            symbols_for_grants(4, None, 2, np.array([0]), dmrs_symbols=bad_dmrs)
+    with pytest.raises(ValueError):
+        fresh_symbol(True, dmrs_symbols=1)
+
+    ch = R19ExactChannel(42, device="cpu", users_per_sector=1, outdoor_only=True)
+    rx = Receiver(ch, device="cpu", srs_model="pilot_ls", srs_csi="ice",
+                  dmrs_symbols=1, dmrs_csi="ice", mu_irc=True)
+    rx.update_srs(804)
+    bands = np.zeros(ch.users, dtype=int)
+    ranks = np.ones(ch.users, dtype=int)
+    starts = np.zeros(ch.users, dtype=int)
+    empty = receive_dmrs(rx, 804, bands, ranks, starts, [0], [], [], np.zeros((0, 8), dtype=int))
+    assert empty.shape == (0, 2, 3, 16, 12)
+    assert empty.dtype == rx.beam.dtype
+
+    bad_ranks = np.zeros(ch.users, dtype=int)
+    with pytest.raises(ValueError, match="rank"):
+        receive_mu(rx, 809, bands, bad_ranks, starts, np.array([0]))
+    bad_ranks[0] = -1
+    with pytest.raises(ValueError, match="rank"):
+        receive_mu(rx, 809, bands, bad_ranks, starts, np.array([0]))

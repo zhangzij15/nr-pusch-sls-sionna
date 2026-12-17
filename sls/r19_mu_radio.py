@@ -11,13 +11,25 @@ DATA_SYMBOLS = tuple(l for l in range(14) if l != 2)
 DOUBLE_DATA_SYMBOLS = tuple(l for l in DATA_SYMBOLS if l != 3)
 
 
+def _validate_dmrs_symbols(dmrs_symbols):
+    if (isinstance(dmrs_symbols, (bool, np.bool_))
+            or not isinstance(dmrs_symbols, (int, np.integer))
+            or int(dmrs_symbols) not in (1, 2)):
+        raise ValueError("DMRS length must be one or two symbols")
+    return int(dmrs_symbols)
+
+
 def fresh_symbol(slot, dmrs_symbols=1):
     """Stratify first transmissions over the relative PUSCH data symbols."""
+    dmrs_symbols = _validate_dmrs_symbols(dmrs_symbols)
+    if isinstance(slot, (bool, np.bool_)) or not isinstance(slot, (int, np.integer)):
+        raise ValueError("slot must be an integer")
     data_symbols = DATA_SYMBOLS if dmrs_symbols == 1 else DOUBLE_DATA_SYMBOLS
-    return data_symbols[(slot // 5) % len(data_symbols)]
+    return data_symbols[(int(slot) // 5) % len(data_symbols)]
 
 
 def symbols_for_grants(slot, sample_symbols, num_users, active, dmrs_symbols=1):
+    dmrs_symbols = _validate_dmrs_symbols(dmrs_symbols)
     data_symbols = DATA_SYMBOLS if dmrs_symbols == 1 else DOUBLE_DATA_SYMBOLS
     if sample_symbols is None:
         sample_symbols = fresh_symbol(slot, dmrs_symbols)
@@ -110,17 +122,36 @@ def _active_ue_transmission(rx, slot, bands, ranks, starts, active, *, center_on
 def _sum_packed_dmrs(received, group, n_cells, device):
     # Each write is unique. Summing the packed cochannel contributions avoids
     # colliding CUDA atomics and preserves replay with common noise.
+    if n_cells == 0:
+        return received.new_zeros((0, *received.shape[1:]))
     counts = np.bincount(group, minlength=n_cells)
+    max_count = int(counts.max())
+    if max_count == 0:
+        return received.new_zeros((n_cells, *received.shape[1:]))
     position = np.arange(len(group)) - np.repeat(counts.cumsum() - counts, counts)
     gp = torch.as_tensor(np.stack((group, position), axis=0), device=device, dtype=torch.long)
-    packed = received.new_zeros((n_cells, int(counts.max()), *received.shape[1:]))
+    packed = received.new_zeros((n_cells, max_count, *received.shape[1:]))
     packed[gp[0], gp[1]] = received
     return packed.sum(1)
 
 
 def receive_dmrs(rx, slot, bands, ranks, starts, active, cells, group_bands, directions, *, center_only=False):
     """Sum the noiseless DMRS contributions at each receiving cell/band."""
+    dmrs_symbols = _validate_dmrs_symbols(rx.dmrs_symbols)
+    if center_only and dmrs_symbols != 1:
+        raise ValueError("center_only requires single-symbol DMRS")
+    cells = np.asarray(cells, dtype=np.int64)
+    group_bands = np.asarray(group_bands, dtype=np.int64)
+    active = np.asarray(active, dtype=np.int64)
+    bands = np.asarray(bands, dtype=np.int64)
+    if cells.shape != group_bands.shape:
+        raise ValueError("cells and group_bands must have matching shapes")
+    prbs = 1 if center_only else 3
+    if cells.size == 0 or active.size == 0:
+        return torch.zeros((len(cells), 2, prbs, 16, 12 * dmrs_symbols), dtype=rx.beam.dtype, device=rx.device)
     group, tx_pos = np.nonzero(group_bands[:, None] == bands[active][None, :])
+    if group.size == 0:
+        return torch.zeros((len(cells), 2, prbs, 16, 12 * dmrs_symbols), dtype=rx.beam.dtype, device=rx.device)
     tx = active[tx_pos]
     ue_pilots, _, _, ue_comb = _active_ue_transmission(
         rx, slot, bands, ranks, starts, active, center_only=center_only,
@@ -134,7 +165,6 @@ def receive_dmrs(rx, slot, bands, ranks, starts, active, cells, group_bands, dir
     pilots = ue_pilots[tx_pos_t]
     paths = cells_t, tx_t, band_t, dir_t, slot
     link_comb = ue_comb[tx_pos]
-    dmrs_symbols = rx.dmrs_symbols
     has_fused = hasattr(rx.channel, "beamspace_slot_observations")
     if dmrs_symbols == 1:
         if has_fused:
@@ -161,6 +191,12 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
     answer = np.zeros((*shape, len(slot_symbols)) if whole_slot else shape, dtype=np.float32)
     if not len(active):
         return answer
+    active = np.asarray(active, dtype=np.int64)
+    bands = np.asarray(bands, dtype=np.int64)
+    ranks = np.asarray(ranks, dtype=np.int64)
+    starts = np.asarray(starts, dtype=np.int64)
+    if np.any((ranks[active] <= 0) | (ranks[active] > 4)):
+        raise ValueError("active UEs in receive_mu must have rank in 1..4")
     keys = rx.serving[active] * rx.band_count + bands[active]
     groups, inverse, multiplicity = np.unique(keys, return_inverse=True, return_counts=True)
     cells, gb = np.divmod(groups, rx.band_count)

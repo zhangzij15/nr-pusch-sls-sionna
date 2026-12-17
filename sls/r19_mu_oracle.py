@@ -9,6 +9,45 @@ RATE_TOLERANCE = 1e-3  # bit/s/Hz
 SEMIUNITARY_TOLERANCE = 1e-5
 
 
+def _svd_whiten(interf, physical):
+    """Exact SVD whitening (I + B B^H)^{-1/2} @ physical without squaring B."""
+    if interf.size(-1) == 0:
+        return physical
+    eps64 = torch.finfo(torch.float64).eps
+    b_scale = torch.maximum(interf.real.abs(), interf.imag.abs()).amax(dim=(-2, -1)).clamp_min(1.0)
+    u, s_s, _ = torch.linalg.svd(interf / b_scale[..., None, None], full_matrices=True)
+    s_max = s_s[..., :1]
+    s_s = torch.where(s_s > 64.0 * eps64 * s_max, s_s, torch.zeros_like(s_s))
+    s = s_s * b_scale[..., None]
+    m = s.shape[-1]
+    inv_root = torch.ones((*interf.shape[:-2], interf.size(-2)), dtype=torch.float64, device=interf.device)
+    inv_root[..., :m] = 1.0 / torch.hypot(torch.ones_like(s), s)
+    return inv_root.unsqueeze(-1) * (u.mH @ physical)
+
+
+def _svd_log2_det(mat, top_k=None, mode_weights=None):
+    """Compute sum log2(1 + weight_i * sigma_i(mat)^2) safely via rescaled SVD."""
+    eps64 = torch.finfo(torch.float64).eps
+    m_scale = torch.maximum(mat.real.abs(), mat.imag.abs()).amax(dim=(-2, -1)).clamp_min(1.0)
+    s_s = torch.linalg.svdvals(mat / m_scale[..., None, None])
+    s_max = s_s[..., :1]
+    s_s = torch.where(s_s > 64.0 * eps64 * s_max, s_s, torch.zeros_like(s_s))
+    s_asc = (s_s * m_scale[..., None]).flip(-1)
+    if top_k is not None:
+        if s_asc.size(-1) < top_k:
+            pad = torch.zeros((*s_asc.shape[:-1], top_k - s_asc.size(-1)),
+                              dtype=s_asc.dtype, device=s_asc.device)
+            s_asc = torch.cat((pad, s_asc), dim=-1)
+        else:
+            s_asc = s_asc[..., -top_k:]
+    if mode_weights is not None:
+        s_asc = s_asc * mode_weights.sqrt()
+    big = s_asc > 1e150
+    safe_s = torch.where(big, torch.ones_like(s_asc), s_asc)
+    log_terms = torch.where(big, 2.0 * torch.log(s_asc.clamp_min(1.0)), torch.log1p(safe_s * safe_s))
+    return log_terms.sum(-1) / math.log(2.)
+
+
 @torch.inference_mode()
 def check_mu_oracle(rx, slot, cell, band, users, ranks, starts, channels, local, external, sinr):
     """Return one bound per UE and frequency, holding other transmitted streams fixed.
@@ -76,15 +115,32 @@ def check_mu_oracle(rx, slot, cell, band, users, ranks, starts, channels, local,
 
         peers = local[..., (port_ids < start) | (port_ids >= start + rank)]
         covariance = external_cov + peers @ peers.mH
-        chol = torch.linalg.cholesky(covariance)
-        whitened = torch.linalg.solve_triangular(chol, physical, upper=False)
-        gram = whitened.mH @ whitened
-        modes = torch.linalg.eigvalsh(gram)[..., -rank:].clamp_min(0.)
-        weighted_modes = modes if mode_weights is None else modes * mode_weights
-        optimum = torch.log1p(weighted_modes).sum(-1) / math.log(2.)
-        used = whitened @ precoder
-        used_modes = torch.linalg.eigvalsh(used.mH @ used).clamp_min(0.)
-        precoded = torch.log1p(used_modes).sum(-1) / math.log(2.)
+        chol, info = torch.linalg.cholesky_ex(covariance)
+        cov_trace = covariance.diagonal(dim1=-2, dim2=-1).real.sum(-1)
+        fast_ok = bool((
+            (info == 0)
+            & torch.isfinite(cov_trace)
+            & (cov_trace <= 1e13)
+            & torch.isfinite(chol.real).all(dim=(-2, -1))
+            & torch.isfinite(chol.imag).all(dim=(-2, -1))
+        ).all().item())
+        if fast_ok:
+            whitened = torch.linalg.solve_triangular(chol, physical, upper=False)
+            w_max = float(torch.maximum(whitened.real.abs(), whitened.imag.abs()).amax().item())
+        else:
+            whitened = _svd_whiten(torch.cat((external, peers), dim=-1), physical)
+            w_max = float("inf")
+        if fast_ok and math.isfinite(w_max) and w_max <= 1e6:
+            gram = whitened.mH @ whitened
+            modes = torch.linalg.eigvalsh(gram)[..., -rank:].clamp_min(0.)
+            weighted_modes = modes if mode_weights is None else modes * mode_weights
+            optimum = torch.log1p(weighted_modes).sum(-1) / math.log(2.)
+            used = whitened @ precoder
+            used_modes = torch.linalg.eigvalsh(used.mH @ used).clamp_min(0.)
+            precoded = torch.log1p(used_modes).sum(-1) / math.log(2.)
+        else:
+            optimum = _svd_log2_det(whitened, top_k=rank, mode_weights=mode_weights)
+            precoded = _svd_log2_det(whitened @ precoder)
         layers = sinr[..., ports].double()
         received = torch.log1p(layers).sum(-1) / math.log(2.)
         rates = torch.stack((received, precoded, optimum), dim=-1)

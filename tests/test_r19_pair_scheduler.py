@@ -320,3 +320,125 @@ class PairSchedulerTest(unittest.TestCase):
                 ref2 = PairScheduler(link, members).allocate(rx, hist, elig, retry, zr, zr, offs, probe)
                 for f in fields(PairGrant):
                     np.testing.assert_array_equal(getattr(got2, f.name), getattr(ref2, f.name))
+
+    def test_reused_cb_version_across_distinct_covariance_objects_invalidates_cache(self):
+        from dataclasses import fields
+        from sls.r19_causal_covariance import CausalMuCovariance, FrozenMuCovariance
+        from sls.r19_mu_prediction import MatchedPrediction
+        from sls.r19_mu_radio import sounding_beam_energy
+        from sls.r19_pair_scheduler import PairGrant
+
+        n_ue = 3
+        link = BandLink((65,), min_mcs=0)
+        members = np.arange(n_ue)[None, :]
+        gen = torch.Generator().manual_seed(515)
+        h = torch.randn((n_ue, 2, 256, 4), dtype=torch.complex64, generator=gen)
+        beams = torch.linalg.qr(torch.randn((n_ue, 4, 4), dtype=torch.complex64, generator=gen))[0]
+        energy = sounding_beam_energy(h).numpy()
+        snr = np.full(n_ue, 10.0)
+        hist = np.ones(n_ue)
+        elig = np.ones(n_ue, dtype=bool)
+        retry = np.zeros((n_ue, 1), dtype=bool)
+        zr = np.zeros(n_ue, dtype=int)
+        offs = np.zeros((n_ue, 6))
+        probe = np.zeros(n_ue, dtype=bool)
+        excess = torch.zeros((256 * 256, 2), dtype=torch.complex64)
+        exposure = torch.zeros(256 * 256, dtype=torch.float32)
+
+        # 1) Directly constructed FrozenMuCovariance objects sharing identical cb_version values.
+        pred = MatchedPrediction(np.zeros(n_ue, dtype=int), (65,), "cpu")
+        reused_ver = np.array([[7]], dtype=np.int64)
+        cov_clean = FrozenMuCovariance(1, 1, None, None, None, "cpu", cb_version=reused_ver)
+        cov_noisy = FrozenMuCovariance(1, 1, excess, exposure, torch.full((1, 2), 1e4, dtype=torch.float32),
+                                       "cpu", cb_version=reused_ver)
+        pred.publish(np.arange(n_ue), np.zeros(n_ue, dtype=int), h, beams, energy, snr, 4, covariance=cov_clean)
+        rx = SimpleNamespace(available=pred.last_report >= 0, mu_prediction=pred)
+        sched = PairScheduler(link, members)
+        warm = sched.allocate(rx, hist, elig, retry, zr, zr, offs, probe)
+        self.assertTrue((warm.mcs >= 0).any())
+
+        # Publish only UE 0 with a distinct FrozenMuCovariance having the exact same cb_version=[[7]].
+        pred.publish([0], [0], h[:1], beams[:1], energy[:1], snr[:1], 9, covariance=cov_noisy)
+        got = sched.allocate(rx, hist, elig, retry, zr, zr, offs, probe)
+        ref = PairScheduler(link, members).allocate(rx, hist, elig, retry, zr, zr, offs, probe)
+        for f in fields(PairGrant):
+            np.testing.assert_array_equal(getattr(got, f.name), getattr(ref, f.name))
+
+        # 2) Two distinct CausalMuCovariance instances whose snapshots share cb_version values.
+        hist_a = CausalMuCovariance(1, 1, "cpu")
+        hist_b = CausalMuCovariance(1, 1, "cpu")
+        hist_a.observe(4, [0], [0], np.arange(8)[None], (1e4 * torch.eye(16)).expand(1, 2, 16, 16))
+        snap_a = hist_a.snapshot(9)
+        snap_b = hist_b.snapshot(9)
+        # Force matching cb_version numbers across two distinct source instances to test source_id guarding.
+        snap_b.cb_version = snap_a.cb_version.copy()
+        pred2 = MatchedPrediction(np.zeros(n_ue, dtype=int), (65,), "cpu")
+        pred2.publish(np.arange(n_ue), np.zeros(n_ue, dtype=int), h, beams, energy, snr, 4, covariance=snap_a)
+        rx2 = SimpleNamespace(available=pred2.last_report >= 0, mu_prediction=pred2)
+        sched2 = PairScheduler(link, members)
+        sched2.allocate(rx2, hist, elig, retry, zr, zr, offs, probe)
+        pred2.publish([0], [0], h[:1], beams[:1], energy[:1], snr[:1], 9, covariance=snap_b)
+        got2 = sched2.allocate(rx2, hist, elig, retry, zr, zr, offs, probe)
+        ref2 = PairScheduler(link, members).allocate(rx2, hist, elig, retry, zr, zr, offs, probe)
+        for f in fields(PairGrant):
+            np.testing.assert_array_equal(getattr(got2, f.name), getattr(ref2, f.name))
+
+    def test_extreme_olla_offsets_and_strict_offset_probe_validation(self):
+        import warnings
+
+        s, args = self.scenario(lambda *unused: 5.0, users=2)
+        u = np.array([0])
+        old = np.zeros((1, 2, 4))
+        old[..., 0] = 10.0
+
+        # Round-1 and zero-increment round-2 with extreme +4000/-4000 dB must never overflow or produce NaN -> BLER=0.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            saved0 = s.nack_forecasts(u, old, np.array([0]), np.array([1]), np.array([28]), np.array([0.0]))
+            self.assertIn(0, saved0)
+            self.assertEqual(saved0[0].marginal_bler, 1.0)
+            s.past_grid[0] = saved0[0].sinr
+            s.past_effective[0] = saved0[0].effective
+            s.past_adjusted[0] = saved0[0].adjusted
+            s.past_bler[0] = saved0[0].marginal_bler
+            zero_new = np.zeros((1, 2, 4))
+            saved_hi = s.nack_forecasts(u, zero_new, np.array([0]), np.array([1]), np.array([28]), np.array([4000.0]))
+            self.assertIn(0, saved_hi)
+            self.assertEqual(saved_hi[0].marginal_bler, 1.0)
+
+            # HARQ retry + fresh candidate MU scoring at +4000 / -4000 dB stays finite and warning-free.
+            args_retry = list(args)
+            args_retry[3] = args[3].copy()
+            args_retry[3][0, 0] = True
+            args_retry[4] = np.array([1, 0])
+            for ext_off in (np.full((2, 6), 4000.0), np.full((2, 6), -4000.0)):
+                args_retry[6] = ext_off
+                tb = SimpleNamespace(mcs=28, scheduling_forecast=saved0[0])
+                grant = s.allocate(*args_retry, scheduled_retries=[(0, tb)])
+                self.assertEqual(grant.bands[0], 0)
+                self.assertEqual(grant.mcs[0], 28)
+
+        # Reject NaN/Inf/bool/wrong-shape offset_db and non-bool probe even when no SRS reports are available.
+        s_cold, cold_args = self.scenario(lambda *unused: 5.0, users=2, bands=0)
+        for bad_off in (
+            np.array([np.nan, 0.0]),
+            np.array([np.inf, 0.0]),
+            np.array([True, False]),
+            [True, 0.0],
+            np.zeros(3),
+            np.zeros((2, 5)),
+        ):
+            with self.subTest(bad_off=bad_off):
+                bad_args = list(cold_args)
+                bad_args[6] = bad_off
+                with self.assertRaises(ValueError):
+                    s_cold.allocate(*bad_args)
+        for bad_probe in (np.array([1, 0]), np.zeros(3, dtype=bool), True):
+            with self.subTest(bad_probe=bad_probe):
+                bad_args = list(cold_args)
+                bad_args[7] = bad_probe
+                with self.assertRaises(ValueError):
+                    s_cold.allocate(*bad_args)
+        for bad_nack_off in (np.array([np.nan]), np.array([True]), [False], np.zeros((1, 6)), np.zeros(2)):
+            with self.subTest(bad_nack_off=bad_nack_off), self.assertRaises(ValueError):
+                s.nack_forecasts(u, old, np.array([0]), np.array([1]), np.array([10]), bad_nack_off)

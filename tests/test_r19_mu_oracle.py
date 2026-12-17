@@ -112,3 +112,50 @@ class SameGrantOracleTest(unittest.TestCase):
         mode1_tpmi0 = codebook_matrices(3, subset="partialAndNonCoherent", full_power_mode="mode1", dtype=torch.complex64)[0]
         with self.assertRaisesRegex(ValueError, "non-semiunitary"):
             run(mode1_tpmi0, "full")
+
+    def test_oracle_sinr_and_check_mu_oracle_collinear_1e10_channels_cpu_and_cuda(self):
+        from sls.r19_mu_reference import oracle_sinr
+
+        devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devices:
+            u = torch.tensor([0.3, 0.5, 0.7, 0.4, 0.1, 0.2, 0.6, 0.8], dtype=torch.complex128, device=dev)
+            u = u / u.norm()
+            g2 = torch.stack((u * 1e10, u * 1e10), dim=-1).unsqueeze(0)
+            s2 = oracle_sinr(g2, [0, 1])
+            self.assertTrue(torch.isfinite(s2).all())
+            torch.testing.assert_close(s2, torch.ones((1, 2), dtype=torch.float64, device=dev), rtol=1e-6, atol=1e-6)
+
+            v = torch.tensor([0.3, 0.5, 0.7, 0.4], dtype=torch.complex128, device=dev)
+            v2 = v.abs().square()
+            g4 = (torch.outer(u, v) * 1e10).unsqueeze(0)
+            s4 = oracle_sinr(g4, [0, 1, 2, 3])[0]
+            torch.testing.assert_close(s4, v2 / (v2.sum() - v2), rtol=1e-6, atol=1e-6)
+
+            # Collinear 1e10 external & peer interferers inside check_mu_oracle never raise _LinAlgError.
+            nbeam = 16
+            dir_i = torch.zeros((nbeam,), dtype=torch.complex128, device=dev)
+            dir_i[:8] = u
+            dir_s = torch.zeros((nbeam,), dtype=torch.complex128, device=dev)
+            dir_s[8] = 1.0
+            rx = SimpleNamespace(
+                noise_w=1.0,
+                prb_w=np.array([[1.0], [1.0]]),
+                beam=torch.eye(4, dtype=torch.complex128, device=dev).repeat(2, 1, 1, 1),
+            )
+            h = torch.zeros((2, 2, nbeam, 4), dtype=torch.complex128, device=dev)
+            h[0, :, :, 0] = dir_s * 5.0
+            h[1, :, :, 0] = dir_i * 1e10
+            local = torch.zeros((2, nbeam, 4), dtype=torch.complex128, device=dev)
+            local[:, :, 0] = h[0, :, :, 0]
+            local[:, :, 1] = h[1, :, :, 0]
+            external = torch.stack((dir_i * 1e10, dir_i * 1e10), dim=-1).unsqueeze(0).expand(2, nbeam, 2).contiguous()
+            sinr = torch.zeros((2, 4), dtype=torch.float64, device=dev)
+            sinr[:, 0] = 25.0
+            sinr[:, 1] = 0.5
+            rows = check_mu_oracle(rx, 164, 0, 0, [0, 1], [1, 1], [0, 1], h, local, external, sinr)
+            self.assertEqual(len(rows), 4)
+            for row in rows:
+                self.assertTrue(np.isfinite(row["optimal_logdet"]))
+                self.assertTrue(np.isfinite(row["precoder_logdet"]))
+                self.assertLessEqual(row["receiver_rate"], row["precoder_logdet"] + 1e-3)
+                self.assertLessEqual(row["precoder_logdet"], row["optimal_logdet"] + 1e-3)

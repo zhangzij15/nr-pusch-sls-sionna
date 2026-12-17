@@ -2,12 +2,26 @@
 
 from collections import deque
 from dataclasses import dataclass
+import math
+from numbers import Integral, Real
 from typing import Protocol, runtime_checkable
 
 import numpy as np
 import torch
 
 from .tdd_traffic import FullBufferTraffic
+
+
+_MAX_INT64 = int(np.iinfo(np.int64).max)
+
+
+def _require_nonneg_int(value, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer, Integral)):
+        raise ValueError(f"{name} must be a non-negative integer")
+    val = int(value)
+    if val < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return val
 
 
 @dataclass(eq=False, frozen=True, slots=True)
@@ -50,7 +64,11 @@ class FullBufferSource(FullBufferTraffic):
         return None
 
     def reserve(self, ue: int, capacity_bits: int) -> Reservation:
-        if not 0 <= ue < len(self._active) or capacity_bits < 0:
+        if isinstance(ue, (bool, np.bool_)) or not isinstance(ue, (int, np.integer, Integral)):
+            raise ValueError("invalid UE or grant capacity")
+        ue = int(ue)
+        capacity_bits = _require_nonneg_int(capacity_bits, "capacity_bits")
+        if not 0 <= ue < len(self._active):
             raise ValueError("invalid UE or grant capacity")
         token = Reservation(ue, capacity_bits)
         if token.bits:
@@ -80,13 +98,31 @@ class FTP3Traffic:
     """
 
     def __init__(self, cfg, seed: int, cohort_slots: tuple[int, int] | None = None):
+        num_users = _require_nonneg_int(cfg.num_users, "num_users")
+        if (isinstance(cfg.slot_seconds, (bool, np.bool_))
+                or not isinstance(cfg.slot_seconds, (Real, np.floating, np.integer))
+                or not math.isfinite(float(cfg.slot_seconds)) or float(cfg.slot_seconds) <= 0.0):
+            raise ValueError("slot_seconds must be a positive finite number")
+        if (isinstance(cfg.ftp_lambda_per_ue, (bool, np.bool_))
+                or not isinstance(cfg.ftp_lambda_per_ue, (Real, np.floating, np.integer))
+                or not math.isfinite(float(cfg.ftp_lambda_per_ue))
+                or not 0.0 <= float(cfg.ftp_lambda_per_ue) <= 1e5):
+            raise ValueError("ftp_lambda_per_ue must be finite and within [0, 1e5]")
+        file_bytes = _require_nonneg_int(cfg.ftp_file_bytes, "ftp_file_bytes")
+        if not 1 <= file_bytes <= 10**12:
+            raise ValueError("ftp_file_bytes must be within [1, 10**12]")
+        lam = float(cfg.ftp_lambda_per_ue)
+        slot_seconds = float(cfg.slot_seconds)
+        rate_per_slot = lam * slot_seconds
+        if not math.isfinite(rate_per_slot) or rate_per_slot < 0.0:
+            raise ValueError("FTP arrival rate per slot must be finite and non-negative")
         self._rng = np.random.default_rng(seed)
-        self._slot_seconds = cfg.slot_seconds
-        self._rate_per_slot = cfg.ftp_lambda_per_ue * cfg.slot_seconds
-        self._file_bits = 8 * cfg.ftp_file_bytes
-        self._nominal_mbps = cfg.ftp_lambda_per_ue * self._file_bits * cfg.num_users / 1e6
-        self._queues = [deque() for _ in range(cfg.num_users)]
-        self._available = np.zeros(cfg.num_users, dtype=np.int64)
+        self._slot_seconds = slot_seconds
+        self._rate_per_slot = rate_per_slot
+        self._file_bits = 8 * file_bytes
+        self._nominal_mbps = lam * self._file_bits * num_users / 1e6
+        self._queues = [deque() for _ in range(num_users)]
+        self._available = np.zeros(num_users, dtype=np.int64)
         self._in_flight: dict[Reservation, list[tuple[_File, int]]] = {}
         self._arrived = 0
         self._delivered = 0
@@ -98,7 +134,14 @@ class FTP3Traffic:
 
     def step_arrivals(self, slot: int) -> None:
         counts = self._rng.poisson(self._rate_per_slot, size=len(self._queues))
-        for ue in counts.nonzero()[0]:
+        nonzero = counts.nonzero()[0]
+        for ue in nonzero:
+            count = int(counts[ue])
+            if count < 0:
+                raise ValueError("arrival count must be non-negative")
+            if int(self._available[ue]) + count * self._file_bits > _MAX_INT64:
+                raise OverflowError(f"FTP3 queued bits for UE {int(ue)} exceed int64 capacity")
+        for ue in nonzero:
             count = int(counts[ue])
             for _ in range(count):
                 cohort_index = None
@@ -120,7 +163,11 @@ class FTP3Traffic:
         return available
 
     def reserve(self, ue: int, capacity_bits: int) -> Reservation:
-        if not 0 <= ue < len(self._queues) or capacity_bits < 0:
+        if isinstance(ue, (bool, np.bool_)) or not isinstance(ue, (int, np.integer, Integral)):
+            raise ValueError("invalid UE or grant capacity")
+        ue = int(ue)
+        capacity_bits = _require_nonneg_int(capacity_bits, "capacity_bits")
+        if not 0 <= ue < len(self._queues):
             raise ValueError("invalid UE or grant capacity")
         payload = min(capacity_bits, int(self._available[ue]))
         token = Reservation(ue, payload)
@@ -161,9 +208,12 @@ class FTP3Traffic:
         """Make exhausted payload schedulable again at its original FIFO position."""
         if not token.bits:
             return
-        fragments = self._in_flight.pop(token, None)
+        fragments = self._in_flight.get(token)
         if fragments is None:
             raise ValueError("reservation is no longer in flight")
+        if int(self._available[token.ue]) + token.bits > _MAX_INT64:
+            raise OverflowError(f"FTP3 queued bits for UE {token.ue} exceed int64 capacity")
+        del self._in_flight[token]
         for file, count in fragments:
             file.available += count
         self._available[token.ue] += token.bits
@@ -177,7 +227,7 @@ class FTP3Traffic:
             "unfinished_files": sum(len(queue) for queue in self._queues),
             "arrived_bits": self._arrived * self._file_bits,
             "delivered_bits": self._delivered,
-            "pending_bits": int(self._available.sum()) + reserved,
+            "pending_bits": sum(int(x) for x in self._available) + reserved,
             "reserved_bits": reserved,
             "completion_delays_s": self._completion_delays.copy(),
             "file_upt_mbps": [self._file_bits / (delay * 1e6) for delay in self._completion_delays],

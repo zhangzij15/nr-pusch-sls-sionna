@@ -7,6 +7,7 @@ import math
 from numbers import Integral, Real
 import os
 from pathlib import Path
+import re
 import tempfile
 
 import numpy as np
@@ -17,6 +18,8 @@ from matplotlib.ticker import FixedFormatter, FixedLocator, PercentFormatter
 
 
 CSI_MODES = (("ice", "ice"), ("ice", "rce"), ("rce", "ice"), ("rce", "rce"))
+_ECDF_HEADERS = ("srs_csi", "dmrs_csi", "ue_goodput_mbps", "ues_at_or_below", "ues_total", "cdf")
+_SEED_FILENAME_RE = re.compile(r"seed_(0|[1-9][0-9]*)\.json", re.ASCII)
 _STYLES = (
     ("#0072B2", "-", "o"),
     ("#D55E00", "--", "s"),
@@ -60,7 +63,11 @@ def _load_strict_json(path: Path):
 
 def _load_optional_config(directory: Path) -> dict:
     cfg_path = directory / "configuration.json"
-    if not cfg_path.exists():
+    try:
+        exists = cfg_path.exists()
+    except OSError as exc:
+        raise ValueError(f"Unable to inspect {cfg_path.name}: {exc}") from exc
+    if not exists:
         return {}
     cfg = _load_strict_json(cfg_path)
     if not isinstance(cfg, dict):
@@ -77,13 +84,22 @@ def _validate_output_dir(output_dir: str | Path) -> Path:
         raise ValueError("output_dir must be a non-empty path")
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("output_dir must be a non-empty path")
+    if "\x00" in raw:
+        raise ValueError("output_dir must not contain NUL bytes")
     return Path(raw)
 
 
 def _require_int(value, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, Integral):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
         raise ValueError(f"{name} must be an integer")
     return int(value)
+
+
+def _require_nonneg_int(value, name: str) -> int:
+    val = _require_int(value, name)
+    if val < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return val
 
 
 def _require_positive_int(value, name: str) -> int:
@@ -93,13 +109,169 @@ def _require_positive_int(value, name: str) -> int:
     return val
 
 
+def _require_uint64_int(value, name: str) -> int:
+    val = _require_int(value, name)
+    if not 0 <= val < 2**64:
+        raise ValueError(f"{name} must fit within uint64")
+    return val
+
+
+def _require_dmrs_symbols(value, name: str = "dmrs_symbols") -> int:
+    val = _require_int(value, name)
+    if val not in (1, 2):
+        raise ValueError(f"{name} must be 1 or 2")
+    return val
+
+
+def _require_finite_real(value, name: str) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a finite number")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be a finite number")
+    return val
+
+
+def _require_nonneg_finite(value, name: str) -> float:
+    val = _require_finite_real(value, name)
+    if val < 0.0:
+        raise ValueError(f"{name} must be finite and nonnegative")
+    return val
+
+
 def _require_positive_finite(value, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, Real):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
         raise ValueError(f"{name} must be a positive finite number")
     val = float(value)
     if not math.isfinite(val) or val <= 0.0:
         raise ValueError(f"{name} must be a positive finite number")
     return val
+
+
+def _strict_key(key):
+    if isinstance(key, (bool, np.bool_)):
+        return (0, bool(key))
+    if isinstance(key, Integral):
+        return (1, int(key))
+    if isinstance(key, Real):
+        return (2, float(key))
+    return (3, type(key), key)
+
+
+def _strict_equal(a, b) -> bool:
+    """Type-aware recursive equality that never equates bool with int/float."""
+    if isinstance(a, (bool, np.bool_)) or isinstance(b, (bool, np.bool_)):
+        return isinstance(a, (bool, np.bool_)) and isinstance(b, (bool, np.bool_)) and bool(a) == bool(b)
+    if isinstance(a, Integral) or isinstance(b, Integral):
+        return isinstance(a, Integral) and isinstance(b, Integral) and int(a) == int(b)
+    if isinstance(a, Real) or isinstance(b, Real):
+        return isinstance(a, Real) and isinstance(b, Real) and float(a) == float(b)
+    if isinstance(a, dict) or isinstance(b, dict):
+        if not (isinstance(a, dict) and isinstance(b, dict)) or len(a) != len(b):
+            return False
+        a_map = {_strict_key(k): v for k, v in a.items()}
+        b_map = {_strict_key(k): v for k, v in b.items()}
+        if a_map.keys() != b_map.keys():
+            return False
+        return all(_strict_equal(a_map[k], b_map[k]) for k in a_map)
+    if isinstance(a, list) or isinstance(b, list):
+        if not (isinstance(a, list) and isinstance(b, list)) or len(a) != len(b):
+            return False
+        return all(_strict_equal(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, tuple) or isinstance(b, tuple):
+        if not (isinstance(a, tuple) and isinstance(b, tuple)) or len(a) != len(b):
+            return False
+        return all(_strict_equal(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, frozenset) or isinstance(b, frozenset):
+        return isinstance(a, frozenset) and isinstance(b, frozenset) and a == b
+    return type(a) is type(b) and a == b
+
+
+def _validate_ue_bits(raw_bits, label: str) -> np.ndarray:
+    if isinstance(raw_bits, np.ndarray):
+        if raw_bits.ndim != 1 or raw_bits.size == 0:
+            raise ValueError(f"Invalid {label}")
+        if raw_bits.dtype == np.bool_:
+            raise ValueError(f"Invalid {label}: booleans are not allowed")
+        if raw_bits.dtype.kind in "ui":
+            if np.any(raw_bits < 0):
+                raise ValueError(f"Invalid {label}: negative values are not allowed")
+            arr = raw_bits.astype(float)
+            if not np.isfinite(arr).all():
+                raise ValueError(f"Invalid {label}: values must be finite")
+            return arr
+        if raw_bits.dtype != object:
+            raise ValueError(f"Invalid {label}: elements must be non-negative integers")
+        raw_seq = raw_bits.tolist()
+    elif isinstance(raw_bits, (list, tuple)):
+        raw_seq = raw_bits
+    else:
+        raise ValueError(f"Invalid {label}: expected a non-empty sequence of non-negative integers")
+    if not raw_seq:
+        raise ValueError(f"Invalid {label}: sequence must be non-empty")
+    cleaned = []
+    for item in raw_seq:
+        if isinstance(item, (bool, np.bool_)) or not isinstance(item, Integral):
+            raise ValueError(f"Invalid {label}: elements must be non-negative integers")
+        ival = int(item)
+        if ival < 0:
+            raise ValueError(f"Invalid {label}: negative values are not allowed")
+        cleaned.append(ival)
+    try:
+        arr = np.asarray(cleaned, dtype=float)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid {label}: {exc}") from exc
+    if not np.isfinite(arr).all():
+        raise ValueError(f"Invalid {label}: values must be finite")
+    return arr
+
+
+def _validate_finite_real_vector(raw, label: str, expected_len: int | None = None) -> np.ndarray:
+    if isinstance(raw, np.ndarray):
+        if raw.ndim != 1:
+            raise ValueError(f"{label} shape ({raw.shape}) must be 1D")
+        if raw.dtype == np.bool_:
+            raise ValueError(f"{label} must contain finite real numbers, not booleans")
+        if raw.dtype.kind in "iuf":
+            arr = raw.astype(float)
+        elif raw.dtype == object:
+            vals = [_require_finite_real(v, label) for v in raw.tolist()]
+            arr = np.asarray(vals, dtype=float)
+        else:
+            raise ValueError(f"{label} must contain finite real numbers")
+    elif isinstance(raw, (list, tuple)):
+        vals = [_require_finite_real(v, label) for v in raw]
+        arr = np.asarray(vals, dtype=float)
+    else:
+        raise ValueError(f"{label} must be a 1D sequence of finite real numbers")
+    if expected_len is not None and arr.size != expected_len:
+        raise ValueError(f"{label} length ({arr.size}) does not match expected length ({expected_len})")
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{label} must be finite")
+    return arr
+
+
+def _sum_nonneg_int_nested(value, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must not contain booleans")
+    if isinstance(value, Integral):
+        val = int(value)
+        if val < 0:
+            raise ValueError(f"{name} must be non-negative")
+        return val
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.bool_:
+            raise ValueError(f"{name} must not contain booleans")
+        if value.dtype.kind in "ui":
+            if np.any(value < 0):
+                raise ValueError(f"{name} must be non-negative")
+            return int(value.sum())
+        if value.dtype == object:
+            return _sum_nonneg_int_nested(value.tolist(), name)
+        raise ValueError(f"{name} must contain non-negative integers")
+    if isinstance(value, (list, tuple)):
+        return sum(_sum_nonneg_int_nested(item, name) for item in value)
+    raise ValueError(f"{name} must contain non-negative integers")
 
 
 def seed_payload_sha256(record: dict) -> str:
@@ -127,7 +299,10 @@ def load_seed_records(directory: str | Path) -> list[dict]:
     """Load and cross-check all seed records for a run directory."""
     directory = _validate_output_dir(directory)
     cfg_path = directory / "configuration.json"
-    has_config = cfg_path.exists()
+    try:
+        has_config = cfg_path.exists()
+    except OSError as exc:
+        raise ValueError(f"Unable to inspect {cfg_path.name}: {exc}") from exc
     config = _load_optional_config(directory)
     seeds_dir = directory / "seeds"
 
@@ -140,12 +315,40 @@ def load_seed_records(directory: str | Path) -> list[dict]:
         num_seeds = _require_positive_int(config["seeds"], "seeds")
         if seed_first < 0 or seed_first + num_seeds > 2**64:
             raise ValueError("Configured seed range must fit within uint64")
-        seed_paths = [(seed, seeds_dir / f"seed_{seed}.json") for seed in range(seed_first, seed_first + num_seeds)]
+
+        def _configured_seed_paths():
+            for seed in range(seed_first, seed_first + num_seeds):
+                yield seed, seeds_dir / f"seed_{seed}.json"
+
+        seed_paths = _configured_seed_paths()
     else:
         found = sorted(seeds_dir.glob("seed_*.json")) if seeds_dir.is_dir() else []
         if not found:
             raise FileNotFoundError(f"No seed records found under {seeds_dir.name}")
-        seed_paths = [(None, p) for p in found]
+
+        def _discovered_seed_paths():
+            for path in found:
+                match = _SEED_FILENAME_RE.fullmatch(path.name)
+                if match is None:
+                    raise ValueError(f"Invalid seed filename {path.name!r} under {seeds_dir.name}")
+                filename_seed = int(match.group(1))
+                if not 0 <= filename_seed < 2**64:
+                    raise ValueError(f"Seed filename {path.name!r} exceeds uint64 range")
+                yield filename_seed, path
+
+        seed_paths = _discovered_seed_paths()
+
+    if has_config:
+        if config.get("warmup_slots") is not None:
+            _require_nonneg_int(config["warmup_slots"], "configuration.json warmup_slots")
+        if config.get("measurement_slots") is not None:
+            _require_positive_int(config["measurement_slots"], "configuration.json measurement_slots")
+        cfg_dmrs_symbols = _require_dmrs_symbols(config.get("dmrs_symbols", 1), "configuration.json dmrs_symbols")
+        for key in ("srs_csi", "dmrs_csi", "srs_model", "precoding", "codebook_subset", "full_power_mode", "ruu_mode"):
+            if key in config and not isinstance(config[key], str):
+                raise ValueError(f"configuration.json {key} must be a string")
+    else:
+        cfg_dmrs_symbols = 1
 
     expected = [
         config.get(k)
@@ -163,9 +366,9 @@ def load_seed_records(directory: str | Path) -> list[dict]:
     ref_meta = None
     for expected_seed, path in seed_paths:
         row = read_seed(path)
-        seed_val = _require_int(row.get("seed"), "seed")
-        if expected_seed is not None and seed_val != expected_seed:
-            raise ValueError(f"Seed {expected_seed} does not match the configured run or sibling seeds")
+        seed_val = _require_uint64_int(row.get("seed"), "seed")
+        if seed_val != expected_seed:
+            raise ValueError(f"Seed {seed_val} in {path.name} does not match expected seed {expected_seed}")
         if seed_val in seen_seeds:
             raise ValueError(f"Duplicate seed identifier {seed_val} under {seeds_dir.name}")
         seen_seeds.add(seed_val)
@@ -178,29 +381,59 @@ def load_seed_records(directory: str | Path) -> list[dict]:
             raise ValueError(f"Seed {seed_val} does not match the configured run or sibling seeds")
 
         sec = _require_positive_finite(row.get("measurement_seconds"), f"measurement_seconds (seed {seed_val})")
+        has_warmup_sec = "warmup_seconds" in row
+        warmup_sec = (
+            _require_nonneg_finite(row["warmup_seconds"], f"warmup_seconds (seed {seed_val})")
+            if has_warmup_sec
+            else None
+        )
+        dmrs_sym = _require_dmrs_symbols(row.get("dmrs_symbols", 1), f"dmrs_symbols (seed {seed_val})")
+        for key in ("srs_csi", "dmrs_csi", "srs_model", "precoding", "codebook_subset", "full_power_mode", "ruu_mode"):
+            if key in row and not isinstance(row[key], str):
+                raise ValueError(f"{key} must be a string (seed {seed_val})")
+
         cases = row.get("cases")
-        if not isinstance(cases, dict) or "full_buffer" not in cases or not isinstance(cases["full_buffer"], dict):
-            raise ValueError(f"Seed {seed_val} is missing valid cases['full_buffer']")
-        fb_bits = cases["full_buffer"].get("ue_bits")
-        if not isinstance(fb_bits, list) or not fb_bits:
-            raise ValueError(f"Seed {seed_val} is missing non-empty full_buffer.ue_bits")
-        num_ues = len(fb_bits)
+        if not isinstance(cases, dict) or not cases:
+            raise ValueError(f"Seed {seed_val} is missing valid cases dict")
+        valid_traffic = [k for k in ("full_buffer", "ftp3") if k in cases]
+        if not valid_traffic:
+            raise ValueError(f"Seed {seed_val} is missing a valid traffic case ('full_buffer' or 'ftp3')")
+        num_ues = None
+        for tname in valid_traffic:
+            case_obj = cases[tname]
+            if not isinstance(case_obj, dict):
+                raise ValueError(f"Seed {seed_val} is missing valid cases[{tname!r}]")
+            raw_bits = case_obj.get("ue_bits")
+            if not isinstance(raw_bits, list):
+                raise ValueError(f"Seed {seed_val} is missing non-empty {tname}.ue_bits")
+            bits_arr = _validate_ue_bits(raw_bits, f"{tname}.ue_bits (seed {seed_val})")
+            if num_ues is None:
+                num_ues = int(bits_arr.size)
+            elif int(bits_arr.size) != num_ues:
+                raise ValueError(f"Seed {seed_val} has inconsistent UE counts across traffic cases")
         case_keys = frozenset(cases.keys())
 
         if has_config:
             if (
-                (declared is not None and signature != declared)
+                (declared is not None and not _strict_equal(signature, declared))
                 or any(
-                    value is not None and (not isinstance(signature, list) or len(signature) <= i or signature[i] != value)
+                    value is not None
+                    and (not isinstance(signature, list) or len(signature) <= i or not _strict_equal(signature[i], value))
                     for i, value in enumerate(expected)
                 )
-                or any(row.get(k) != config[k] for k in ("srs_csi", "dmrs_csi", "srs_model") if k in config)
-                or row.get("dmrs_symbols", 1) != config.get("dmrs_symbols", 1)
-                or row.get("precoding", "svd") != config.get("precoding", "svd")
-                or row.get("codebook_subset", "fullyAndPartialAndNonCoherent")
-                != config.get("codebook_subset", "fullyAndPartialAndNonCoherent")
-                or row.get("full_power_mode", "full") != config.get("full_power_mode", "full")
-                or row.get("ruu_mode", "flat") != config.get("ruu_mode", "flat")
+                or any(
+                    not _strict_equal(row.get(k), config[k])
+                    for k in ("srs_csi", "dmrs_csi", "srs_model")
+                    if k in config
+                )
+                or dmrs_sym != cfg_dmrs_symbols
+                or not _strict_equal(row.get("precoding", "svd"), config.get("precoding", "svd"))
+                or not _strict_equal(
+                    row.get("codebook_subset", "fullyAndPartialAndNonCoherent"),
+                    config.get("codebook_subset", "fullyAndPartialAndNonCoherent"),
+                )
+                or not _strict_equal(row.get("full_power_mode", "full"), config.get("full_power_mode", "full"))
+                or not _strict_equal(row.get("ruu_mode", "flat"), config.get("ruu_mode", "flat"))
             ):
                 raise ValueError(f"Seed {seed_val} does not match the configured run or sibling seeds")
 
@@ -210,18 +443,19 @@ def load_seed_records(directory: str | Path) -> list[dict]:
             row.get("srs_csi"),
             row.get("dmrs_csi"),
             row.get("srs_model"),
-            row.get("dmrs_symbols", 1),
+            dmrs_sym,
             row.get("precoding", "svd"),
             row.get("codebook_subset", "fullyAndPartialAndNonCoherent"),
             row.get("full_power_mode", "full"),
             row.get("ruu_mode", "flat"),
             sec,
+            (has_warmup_sec, warmup_sec),
             num_ues,
             case_keys,
         )
         if ref_meta is None:
             ref_meta = meta
-        elif meta != ref_meta:
+        elif not _strict_equal(meta, ref_meta):
             raise ValueError(f"Seed {seed_val} does not match the configured run or sibling seeds")
         rows.append(row)
     return sorted(rows, key=lambda r: int(r["seed"]))
@@ -261,28 +495,44 @@ def ecdf_quantiles(rates, probs=(0.05, 0.25, 0.50, 0.75, 0.95)) -> dict[str, flo
 def _radio_summary(cases: list[dict]) -> dict:
     init_tx = init_nack = retry_tx = retry_nack = 0
     init_mcs_sum = all_mcs_sum = 0
-    init_ranks = np.zeros(4, dtype=np.int64)
-    all_ranks = np.zeros(4, dtype=np.int64)
+    init_ranks = [0, 0, 0, 0]
+    all_ranks = [0, 0, 0, 0]
     for case in cases:
-        for entry in case.get("radio_counts", ()):
-            n = int(entry["tbs_count"])
-            e = int(entry["nacks"])
-            mcs = int(entry["mcs"])
-            rank = int(entry["rank"])
+        if not isinstance(case, dict):
+            raise ValueError("Invalid traffic case entry")
+        if "radio_counts" in case:
+            radio_counts = case["radio_counts"]
+            if not isinstance(radio_counts, (list, tuple)):
+                raise ValueError("radio_counts must be a sequence")
+        else:
+            radio_counts = ()
+        for entry in radio_counts:
+            if not isinstance(entry, dict):
+                raise ValueError("Invalid radio_counts entry")
+            for req_key in ("tbs_count", "nacks", "mcs", "rank", "attempt"):
+                if req_key not in entry:
+                    raise ValueError(f"Invalid radio_counts entry: missing {req_key!r}")
+            n = _require_int(entry["tbs_count"], "radio_counts.tbs_count")
+            e = _require_int(entry["nacks"], "radio_counts.nacks")
+            mcs = _require_int(entry["mcs"], "radio_counts.mcs")
+            rank = _require_int(entry["rank"], "radio_counts.rank")
             if n < 0 or e < 0 or e > n or not 0 <= mcs <= 28 or not 1 <= rank <= 4:
                 raise ValueError("Invalid radio_counts entry")
+            attempt = entry["attempt"]
+            if not isinstance(attempt, str):
+                raise ValueError(f"Unknown attempt type: {attempt!r}")
             all_mcs_sum += mcs * n
             all_ranks[rank - 1] += n
-            if entry["attempt"] == "initial":
+            if attempt == "initial":
                 init_tx += n
                 init_nack += e
                 init_mcs_sum += mcs * n
                 init_ranks[rank - 1] += n
-            elif entry["attempt"] == "retry":
+            elif attempt == "retry":
                 retry_tx += n
                 retry_nack += e
             else:
-                raise ValueError(f"Unknown attempt type: {entry['attempt']!r}")
+                raise ValueError(f"Unknown attempt type: {attempt!r}")
     all_tx = init_tx + retry_tx
     all_nack = init_nack + retry_nack
     return {
@@ -297,18 +547,68 @@ def _radio_summary(cases: list[dict]) -> dict:
         "all_attempt_bler": _ratio(all_nack, all_tx),
         "mean_initial_mcs": _ratio(init_mcs_sum, init_tx),
         "mean_all_mcs": _ratio(all_mcs_sum, all_tx),
-        "initial_rank_shares": {str(i + 1): _ratio(int(init_ranks[i]), init_tx) for i in range(4)},
-        "all_rank_shares": {str(i + 1): _ratio(int(all_ranks[i]), all_tx) for i in range(4)},
+        "initial_rank_shares": {str(i + 1): _ratio(init_ranks[i], init_tx) for i in range(4)},
+        "all_rank_shares": {str(i + 1): _ratio(all_ranks[i], all_tx) for i in range(4)},
     }
 
 
-def _finite_values(sequences) -> np.ndarray:
-    vals = [float(v) for seq in sequences for v in seq if v is not None and np.isfinite(float(v))]
+def _finite_values(sequences, label: str = "diagnostic values") -> np.ndarray:
+    vals = []
+    for seq in sequences:
+        if isinstance(seq, np.ndarray):
+            if seq.dtype == np.bool_:
+                raise ValueError(f"{label} must not contain booleans")
+            items = seq.ravel().tolist()
+        elif isinstance(seq, (list, tuple)):
+            items = seq
+        else:
+            raise ValueError(f"{label} must be a sequence")
+        for v in items:
+            if v is None:
+                continue
+            if isinstance(v, (bool, np.bool_)) or not isinstance(v, Real):
+                raise ValueError(f"{label} must contain numeric values or None")
+            fv = float(v)
+            if math.isfinite(fv):
+                vals.append(fv)
     return np.asarray(vals, dtype=float)
+
+
+def _parse_mu_reference(raw_ref) -> np.ndarray:
+    if isinstance(raw_ref, np.ndarray):
+        if raw_ref.size == 0:
+            return np.empty((0, 4), dtype=float)
+        if raw_ref.dtype == np.bool_ or raw_ref.dtype.kind not in "iuf":
+            raise ValueError("Invalid interference.mu_reference values")
+        if raw_ref.ndim != 2 or raw_ref.shape[1] != 4:
+            raise ValueError("Invalid interference.mu_reference shape")
+        return raw_ref.astype(float)
+    if not isinstance(raw_ref, (list, tuple)):
+        raise ValueError("interference.mu_reference must be a sequence of 4-element rows")
+    if not raw_ref:
+        return np.empty((0, 4), dtype=float)
+    rows = []
+    for item in raw_ref:
+        if not isinstance(item, (list, tuple)) or len(item) != 4:
+            raise ValueError("Each interference.mu_reference entry must have 4 numeric values")
+        row_vals = []
+        for elem in item:
+            if isinstance(elem, (bool, np.bool_)) or not isinstance(elem, Real):
+                raise ValueError("interference.mu_reference entries must be numeric")
+            row_vals.append(float(elem))
+        rows.append(row_vals)
+    return np.asarray(rows, dtype=float)
 
 
 def _optional_diagnostics(rows: list[dict], traffic: str) -> dict:
     cases = [r["cases"][traffic] for r in rows]
+    for c in cases:
+        if "measurement_counts" in c and not isinstance(c["measurement_counts"], dict):
+            raise ValueError("measurement_counts must be a dict")
+        if "interference" in c and not isinstance(c["interference"], dict):
+            raise ValueError("interference must be a dict")
+        if "same_grant_forecast_error" in c and not isinstance(c["same_grant_forecast_error"], dict):
+            raise ValueError("same_grant_forecast_error must be a dict")
     extra = {}
 
     if all("occupied_cell_band_slots" in c.get("measurement_counts", {}) for c in cases):
@@ -319,22 +619,23 @@ def _optional_diagnostics(rows: list[dict], traffic: str) -> dict:
         refs = []
         for c in cases:
             m = c["measurement_counts"]
-            occupied += int(m["occupied_cell_band_slots"])
-            shared += int(m.get("mu_shared_cell_band_slots", 0))
-            shared_ue_att += int(m.get("mu_shared_ue_attempts", 0))
-            used_prbs += int(m.get("used_prb_slots", 0))
+            occupied += _require_nonneg_int(m["occupied_cell_band_slots"], "occupied_cell_band_slots")
+            shared += _require_nonneg_int(m.get("mu_shared_cell_band_slots", 0), "mu_shared_cell_band_slots")
+            shared_ue_att += _require_nonneg_int(m.get("mu_shared_ue_attempts", 0), "mu_shared_ue_attempts")
+            used_prbs += _require_nonneg_int(m.get("used_prb_slots", 0), "used_prb_slots")
             if any(f"mu_shared_groups_{size}" in m for size in (2, 3, 4)):
                 has_group_counts = True
                 for size in (2, 3, 4):
-                    group_counts[size] += int(m.get(f"mu_shared_groups_{size}", 0))
-            all_tx += int(np.asarray(c.get("ue_attempt_rank_counts", 0)).sum())
+                    group_counts[size] += _require_nonneg_int(
+                        m.get(f"mu_shared_groups_{size}", 0), f"mu_shared_groups_{size}"
+                    )
+            all_tx += _sum_nonneg_int_nested(c.get("ue_attempt_rank_counts", 0), "ue_attempt_rank_counts")
             inf = c.get("interference", {})
-            ruu_matrices += int(inf.get("ruu_matrix_count", 0))
-            ruu_dof += int(inf.get("ruu_residual_dof_total", 0))
+            ruu_matrices += _require_nonneg_int(inf.get("ruu_matrix_count", 0), "ruu_matrix_count")
+            ruu_dof += _require_nonneg_int(inf.get("ruu_residual_dof_total", 0), "ruu_residual_dof_total")
             if "mu_reference" in inf:
-                arr = np.asarray(inf["mu_reference"], dtype=float)
+                arr = _parse_mu_reference(inf["mu_reference"])
                 if arr.size:
-                    arr = arr.reshape(-1, 4)
                     arr = arr[np.isfinite(arr).all(axis=1)]
                     if arr.size:
                         refs.append(arr)
@@ -370,37 +671,75 @@ def _optional_diagnostics(rows: list[dict], traffic: str) -> dict:
         extra["mu_scheduling"] = mu_info
 
     if all("same_grant_forecast_error" in c for c in cases):
-        total = sum(int(c["same_grant_forecast_error"]["total_layer_frequency_points"]) for c in cases)
-        points = sum(int(c["same_grant_forecast_error"]["previous_su"]["points"]) for c in cases)
+        total = 0
+        points = 0
+        for c in cases:
+            fe = c["same_grant_forecast_error"]
+            if "total_layer_frequency_points" not in fe:
+                raise ValueError("same_grant_forecast_error is missing 'total_layer_frequency_points'")
+            total += _require_nonneg_int(fe["total_layer_frequency_points"], "total_layer_frequency_points")
+            for model in ("previous_su", "matched_mu"):
+                sub = fe.get(model)
+                if not isinstance(sub, dict):
+                    raise ValueError(f"same_grant_forecast_error[{model!r}] must be a dict")
+                if "points" not in sub or "mean_abs_db" not in sub:
+                    raise ValueError(f"same_grant_forecast_error[{model!r}] is missing required fields")
+                sub_pts = _require_nonneg_int(sub["points"], f"same_grant_forecast_error.{model}.points")
+                if sub["mean_abs_db"] is not None:
+                    _require_finite_real(sub["mean_abs_db"], f"same_grant_forecast_error.{model}.mean_abs_db")
+                if model == "previous_su":
+                    points += sub_pts
         fc = {"points": points, "total_layer_frequency_points": total}
         for model in ("previous_su", "matched_mu"):
-            sampled = [
-                c["same_grant_forecast_error"][model]
-                for c in cases
-                if c["same_grant_forecast_error"][model]["points"]
-                and c["same_grant_forecast_error"][model]["mean_abs_db"] is not None
-            ]
-            model_points = sum(int(s["points"]) for s in sampled)
+            sampled = []
+            for c in cases:
+                sub = c["same_grant_forecast_error"][model]
+                sub_pts = _require_nonneg_int(sub["points"], f"same_grant_forecast_error.{model}.points")
+                if sub_pts and sub["mean_abs_db"] is not None:
+                    if "signed_p5_p50_p95_db" not in sub:
+                        raise ValueError(f"same_grant_forecast_error[{model!r}] is missing 'signed_p5_p50_p95_db'")
+                    quantiles = _validate_finite_real_vector(
+                        sub["signed_p5_p50_p95_db"],
+                        f"same_grant_forecast_error.{model}.signed_p5_p50_p95_db",
+                        expected_len=3,
+                    )
+                    sampled.append((sub_pts, float(sub["mean_abs_db"]), quantiles))
+            model_points = sum(pts for pts, _, _ in sampled)
             fc[model] = {
                 "sample_weighted_mean_abs_db": (
-                    sum(s["points"] * s["mean_abs_db"] for s in sampled) / model_points
+                    sum(pts * mean_abs for pts, mean_abs, _ in sampled) / model_points
                     if model_points and sampled
                     else None
                 ),
                 "mean_seed_signed_p5_p50_p95_db": (
-                    np.mean([s["signed_p5_p50_p95_db"] for s in sampled], axis=0).tolist() if sampled else []
+                    np.mean([q for _, _, q in sampled], axis=0).tolist() if sampled else []
                 ),
             }
         extra["same_grant_forecast_error"] = fc
 
-    oracle_pts = [p for c in cases for p in c.get("interference", {}).get("mu_oracle", ())]
+    oracle_pts = []
+    for c in cases:
+        inf = c.get("interference", {})
+        if "mu_oracle" in inf:
+            mo = inf["mu_oracle"]
+            if not isinstance(mo, (list, tuple)):
+                raise ValueError("interference.mu_oracle must be a list")
+            for p in mo:
+                if not isinstance(p, dict):
+                    raise ValueError("Each interference.mu_oracle entry must be a dict")
+                for req_key in ("receiver_rate", "precoder_logdet", "optimal_logdet", "semiunitarity_error"):
+                    if req_key not in p:
+                        raise ValueError(f"interference.mu_oracle entry missing {req_key!r}")
+                oracle_pts.append((
+                    _require_finite_real(p["receiver_rate"], "mu_oracle.receiver_rate"),
+                    _require_finite_real(p["precoder_logdet"], "mu_oracle.precoder_logdet"),
+                    _require_finite_real(p["optimal_logdet"], "mu_oracle.optimal_logdet"),
+                    _require_finite_real(p["semiunitarity_error"], "mu_oracle.semiunitarity_error"),
+                ))
     if oracle_pts:
-        triples = np.array(
-            [[p["receiver_rate"], p["precoder_logdet"], p["optimal_logdet"]] for p in oracle_pts],
-            dtype=float,
-        )
+        triples = np.array([[a, b, c] for a, b, c, _ in oracle_pts], dtype=float)
         gaps = np.diff(triples, axis=1)
-        semi = [float(p["semiunitarity_error"]) for p in oracle_pts]
+        semi = [s for _, _, _, s in oracle_pts]
         extra["same_grant_oracle"] = {
             "points": len(oracle_pts),
             "mean_rates_bps_hz": triples.mean(axis=0).tolist(),
@@ -409,13 +748,29 @@ def _optional_diagnostics(rows: list[dict], traffic: str) -> dict:
             "all_bounds_satisfied": bool(np.all(gaps >= -1e-3)),
         }
 
-    srs_list = [c.get("interference", {}).get("srs_estimation") for c in cases]
+    srs_list = []
+    for c in cases:
+        inf = c.get("interference", {})
+        if "srs_estimation" in inf:
+            srs_est = inf["srs_estimation"]
+            if srs_est is not None and not isinstance(srs_est, dict):
+                raise ValueError("interference.srs_estimation must be a dict")
+            srs_list.append(srs_est)
+        else:
+            srs_list.append(None)
     if all(isinstance(d, dict) for d in srs_list):
-        ls = _finite_values(d.get("ue_ls_nmse_db", ()) for d in srs_list)
-        est = _finite_values(d.get("ue_nmse_db", ()) for d in srs_list)
-        foreign = _finite_values(d.get("ue_foreign_ls_nmse_db", ()) for d in srs_list)
-        reports = sum(int(d["reports"]) for d in srs_list)
-        capped = sum(int(d["power_capped_reports"]) for d in srs_list)
+        ls = _finite_values((d.get("ue_ls_nmse_db", ()) for d in srs_list), "srs_estimation.ue_ls_nmse_db")
+        est = _finite_values((d.get("ue_nmse_db", ()) for d in srs_list), "srs_estimation.ue_nmse_db")
+        foreign = _finite_values(
+            (d.get("ue_foreign_ls_nmse_db", ()) for d in srs_list), "srs_estimation.ue_foreign_ls_nmse_db"
+        )
+        reports = 0
+        capped = 0
+        for d in srs_list:
+            if "reports" not in d or "power_capped_reports" not in d:
+                raise ValueError("interference.srs_estimation is missing 'reports' or 'power_capped_reports'")
+            reports += _require_nonneg_int(d["reports"], "srs_estimation.reports")
+            capped += _require_nonneg_int(d["power_capped_reports"], "srs_estimation.power_capped_reports")
         extra["srs_estimation"] = {
             "ues": int(est.size),
             "reports": reports,
@@ -430,35 +785,72 @@ def _optional_diagnostics(rows: list[dict], traffic: str) -> dict:
 
 
 def _rates_matrix(rows: list[dict], traffic: str) -> np.ndarray:
+    if not isinstance(traffic, str) or not traffic:
+        raise ValueError("traffic must be a non-empty string")
     mats = []
     for row in rows:
         sec = _require_positive_finite(row.get("measurement_seconds"), f"measurement_seconds (seed {row.get('seed')})")
         cases = row.get("cases")
         if not isinstance(cases, dict) or traffic not in cases or not isinstance(cases[traffic], dict):
             raise ValueError(f"Missing {traffic} case at seed {row.get('seed')}")
-        bits = np.asarray(cases[traffic]["ue_bits"])
-        if bits.ndim != 1 or bits.size == 0 or bits.dtype.kind not in "ui" or np.any(bits < 0):
-            raise ValueError(f"Invalid {traffic}.ue_bits at seed {row.get('seed')}")
-        mats.append(bits.astype(float) / (1e6 * sec))
+        bits = _validate_ue_bits(cases[traffic].get("ue_bits"), f"{traffic}.ue_bits at seed {row.get('seed')}")
+        rate_row = bits / (1e6 * sec)
+        if not np.isfinite(rate_row).all():
+            raise ValueError(f"Non-finite UE rates for {traffic} at seed {row.get('seed')}")
+        mats.append(rate_row)
     if len({m.size for m in mats}) != 1:
         raise ValueError("All seeds must have the same number of UEs")
     return np.stack(mats, axis=0)
 
 
+def _resolve_run_csi_modes(ordered_rows: list[dict], config: dict | None) -> tuple[str | None, str | None]:
+    resolved = {}
+    for key in ("srs_csi", "dmrs_csi"):
+        present = [key in r for r in ordered_rows]
+        if any(present) and not all(present):
+            raise ValueError(f"Inconsistent {key} presence across seeds")
+        row_vals = set()
+        for r in ordered_rows:
+            if key in r:
+                val = r[key]
+                if not isinstance(val, str):
+                    raise ValueError(f"{key} must be a string (seed {r.get('seed')})")
+                row_vals.add(val)
+        if len(row_vals) > 1:
+            raise ValueError(f"Inconsistent {key} across seeds: {sorted(row_vals)}")
+        row_val = next(iter(row_vals), None)
+        cfg_val = None
+        if config is not None and key in config:
+            cfg_val = config[key]
+            if not isinstance(cfg_val, str):
+                raise ValueError(f"config[{key!r}] must be a string")
+            if row_val is not None and cfg_val != row_val:
+                raise ValueError(f"Configuration {key}={cfg_val!r} disagrees with seed records {key}={row_val!r}")
+        resolved[key] = cfg_val if cfg_val is not None else row_val
+    return resolved["srs_csi"], resolved["dmrs_csi"]
+
+
 def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", config: dict | None = None) -> dict:
     """Aggregate UE throughput, BLER, rank, speed, and optional MU/SRS diagnostics."""
-    if not rows:
+    if not isinstance(rows, (list, tuple)) or not rows:
         raise ValueError("Expected at least one seed record")
     if config is not None and not isinstance(config, dict):
         raise ValueError("config must be a dict or None")
+    if config is not None and "dmrs_symbols" in config:
+        _require_dmrs_symbols(config["dmrs_symbols"], "config.dmrs_symbols")
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("Each seed record must be a dict")
-        _require_int(row.get("seed"), "seed")
+        seed_val = _require_uint64_int(row.get("seed"), "seed")
+        if "warmup_seconds" in row:
+            _require_nonneg_finite(row["warmup_seconds"], f"warmup_seconds (seed {seed_val})")
+        if "dmrs_symbols" in row:
+            _require_dmrs_symbols(row["dmrs_symbols"], f"dmrs_symbols (seed {seed_val})")
     ordered = sorted(rows, key=lambda r: int(r["seed"]))
     seeds = [int(r["seed"]) for r in ordered]
     if len(set(seeds)) != len(seeds):
         raise ValueError("Seed records must have unique seed identifiers")
+    srs_csi, dmrs_csi = _resolve_run_csi_modes(ordered, config)
     rates = _rates_matrix(ordered, traffic)
     cases = [r["cases"][traffic] for r in ordered]
     radio = _radio_summary(cases)
@@ -467,7 +859,7 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
     for row, seed_rates, case in zip(ordered, rates, cases, strict=True):
         s_radio = _radio_summary([case])
         rt = row.get("runtime_seconds", 0.0)
-        if isinstance(rt, bool) or not isinstance(rt, Real) or not math.isfinite(float(rt)) or float(rt) < 0.0:
+        if isinstance(rt, (bool, np.bool_)) or not isinstance(rt, Real) or not math.isfinite(float(rt)) or float(rt) < 0.0:
             raise ValueError(f"runtime_seconds must be finite and nonnegative (seed {row.get('seed')})")
         per_seed.append({
             "seed": int(row["seed"]),
@@ -481,19 +873,25 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
             "runtime_seconds": float(rt),
         })
 
+    for r in ordered:
+        if "ue_metadata" in r and r["ue_metadata"] is not None and not isinstance(r["ue_metadata"], dict):
+            raise ValueError(f"ue_metadata must be a dict (seed {r.get('seed')})")
+        if isinstance(r.get("ue_metadata"), dict) and "speed_kmh" in r["ue_metadata"]:
+            _validate_finite_real_vector(
+                r["ue_metadata"]["speed_kmh"],
+                f"ue_metadata.speed_kmh (seed {r.get('seed')})",
+                expected_len=rates.shape[1],
+            )
     speed_groups = {}
     if all(isinstance(r.get("ue_metadata"), dict) and "speed_kmh" in r["ue_metadata"] for r in ordered):
-        speed_rows = []
-        for r in ordered:
-            arr = np.asarray(r["ue_metadata"]["speed_kmh"], dtype=float)
-            if arr.ndim != 1 or arr.size != rates.shape[1]:
-                raise ValueError(
-                    f"ue_metadata.speed_kmh length ({arr.size if arr.ndim == 1 else arr.shape}) "
-                    f"does not match ues_per_seed ({rates.shape[1]}) at seed {r.get('seed')}"
-                )
-            if not np.isfinite(arr).all():
-                raise ValueError(f"ue_metadata.speed_kmh must be finite at seed {r.get('seed')}")
-            speed_rows.append(arr)
+        speed_rows = [
+            _validate_finite_real_vector(
+                r["ue_metadata"]["speed_kmh"],
+                f"ue_metadata.speed_kmh (seed {r.get('seed')})",
+                expected_len=rates.shape[1],
+            )
+            for r in ordered
+        ]
         speeds = np.stack(speed_rows, axis=0)
         for kmh in sorted({float(v) for v in np.unique(speeds)}):
             grp = rates[speeds == kmh]
@@ -507,6 +905,13 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
                 "p95_mbps": q["p95"],
             }
 
+    for c in cases:
+        if "measurement_counts" in c and not isinstance(c["measurement_counts"], dict):
+            raise ValueError("measurement_counts must be a dict")
+        if "power_statistics_basis" in c:
+            basis = c["power_statistics_basis"]
+            if not isinstance(basis, str) or not basis.strip():
+                raise ValueError("power_statistics_basis must be a non-empty string")
     power_extra = {}
     if all("power_statistics_basis" in c for c in cases):
         bases = {c["power_statistics_basis"] for c in cases}
@@ -514,11 +919,19 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
             raise ValueError(f"Inconsistent power_statistics_basis across seeds: {sorted(bases)}")
         power_extra["power_statistics_basis"] = next(iter(bases))
     if all("power_capped_attempts" in c.get("measurement_counts", {}) for c in cases):
-        power_capped = sum(int(c["measurement_counts"]["power_capped_attempts"]) for c in cases)
+        power_capped = sum(
+            _require_nonneg_int(c["measurement_counts"]["power_capped_attempts"], "power_capped_attempts")
+            for c in cases
+        )
         power_extra["power_capped_attempts"] = power_capped
         power_extra["power_capped_fraction"] = _ratio(power_capped, radio["all_attempts"])
     if all("power_target_capped_attempts" in c.get("measurement_counts", {}) for c in cases):
-        target_capped = sum(int(c["measurement_counts"]["power_target_capped_attempts"]) for c in cases)
+        target_capped = sum(
+            _require_nonneg_int(
+                c["measurement_counts"]["power_target_capped_attempts"], "power_target_capped_attempts"
+            )
+            for c in cases
+        )
         power_extra["power_target_capped_attempts"] = target_capped
         power_extra["power_target_capped_fraction"] = _ratio(target_capped, radio["all_attempts"])
 
@@ -541,12 +954,6 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
         "per_seed": per_seed,
         **_optional_diagnostics(ordered, traffic),
     }
-    srs_csi = config.get("srs_csi") if config is not None else None
-    dmrs_csi = config.get("dmrs_csi") if config is not None else None
-    if srs_csi is None and "srs_csi" in ordered[0]:
-        srs_csi = ordered[0]["srs_csi"]
-    if dmrs_csi is None and "dmrs_csi" in ordered[0]:
-        dmrs_csi = ordered[0]["dmrs_csi"]
     if srs_csi is not None or dmrs_csi is not None:
         summary["srs_csi"] = srs_csi
         summary["dmrs_csi"] = dmrs_csi
@@ -819,7 +1226,7 @@ def _render_ecdf_and_plot(
     curve_records = []
     with csv_path.open("w", newline="", encoding="utf8") as stream:
         writer = csv.writer(stream)
-        writer.writerow(("srs_csi", "dmrs_csi", "ue_goodput_mbps", "ues_at_or_below", "ues_total", "cdf"))
+        writer.writerow(_ECDF_HEADERS)
         for i, (srs, dmrs, rates) in enumerate(ordered_items):
             color, ls, marker = _STYLES[i % len(_STYLES)]
             x, count = step_points(rates)
@@ -879,26 +1286,49 @@ def _write_ecdf_and_plot(out: Path, ordered_items: list[tuple[str, str, np.ndarr
 
 
 def _verify_ecdf_csv(csv_path: Path, curves: dict) -> int:
+    if not isinstance(curves, dict):
+        raise ValueError("curves must be a dict")
     modes = [m for m in CSI_MODES if case_name(*m) in curves]
     if not modes:
         raise ValueError("curves must contain at least one srs_<mode>_dmrs_<mode> entry")
+    if csv_path.exists() and csv_path.is_dir():
+        raise ValueError(f"ECDF CSV path is a directory, not a file: {csv_path}")
     with csv_path.open(encoding="utf8", newline="") as stream:
         reader = csv.DictReader(stream)
+        if reader.fieldnames is None or tuple(reader.fieldnames) != _ECDF_HEADERS:
+            raise ValueError(
+                f"Invalid CSV header in {csv_path.name}: expected {list(_ECDF_HEADERS)}, got {reader.fieldnames!r}"
+            )
         checked = 0
         for srs, dmrs in modes:
             ordered = np.sort(np.asarray(curves[case_name(srs, dmrs)], dtype=float).ravel())
+            if ordered.size == 0 or not np.isfinite(ordered).all():
+                raise ValueError(f"Invalid curve values for {srs}/{dmrs}")
             count = 0
             for value in np.unique(ordered):
                 row = next(reader, None)
                 if row is None:
                     raise ValueError(f"Unexpected end of CSV while checking {srs}/{dmrs}")
+                if None in row:
+                    raise ValueError(f"Unexpected extra column(s) in {csv_path.name} while checking {srs}/{dmrs}")
+                if any(row[col] is None for col in _ECDF_HEADERS):
+                    raise ValueError(f"Short CSV row in {csv_path.name} while checking {srs}/{dmrs}")
                 count = int(np.searchsorted(ordered, value, side="right"))
+                try:
+                    rate_val = float(row["ue_goodput_mbps"])
+                    at_or_below = int(row["ues_at_or_below"])
+                    total_ues = int(row["ues_total"])
+                    cdf_val = float(row["cdf"])
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Invalid numeric value in {csv_path.name} for {srs}/{dmrs}: {exc}") from exc
                 if (
-                    (row["srs_csi"], row["dmrs_csi"]) != (srs, dmrs)
-                    or not np.isclose(float(row["ue_goodput_mbps"]), value, rtol=0.0, atol=1e-12)
-                    or int(row["ues_at_or_below"]) != count
-                    or int(row["ues_total"]) != ordered.size
-                    or not np.isclose(float(row["cdf"]), count / ordered.size, rtol=0.0, atol=1e-12)
+                    not math.isfinite(rate_val)
+                    or not math.isfinite(cdf_val)
+                    or (row["srs_csi"], row["dmrs_csi"]) != (srs, dmrs)
+                    or not np.isclose(rate_val, value, rtol=0.0, atol=1e-12)
+                    or at_or_below != count
+                    or total_ues != ordered.size
+                    or not np.isclose(cdf_val, count / ordered.size, rtol=0.0, atol=1e-12)
                 ):
                     raise ValueError(f"CSV ECDF disagrees with raw UE rates for {srs}/{dmrs}")
                 checked += 1
@@ -935,6 +1365,10 @@ def summarize_csi_sweep_records(
     traffic: str = "full_buffer",
 ) -> tuple[dict, dict[str, np.ndarray]]:
     """Validate and aggregate all four paired SRS x DMRS modes from in-memory seed records."""
+    if not isinstance(loaded_rows, dict):
+        raise ValueError("loaded_rows must be a dict")
+    if configs is not None and not isinstance(configs, dict):
+        raise ValueError("configs must be a dict or None")
     configs_map = {} if configs is None else dict(configs)
     cases, curves, norm_configs, fingerprints, ordered_loaded = {}, {}, {}, {}, {}
     expected_seeds = None
@@ -953,24 +1387,28 @@ def summarize_csi_sweep_records(
         for row in rows:
             if not isinstance(row, dict):
                 raise ValueError(f"Expected seed record dict in {key}")
-            _require_int(row.get("seed"), "seed")
+            _require_uint64_int(row.get("seed"), "seed")
         rows = sorted(rows, key=lambda r: int(r["seed"]))
         cfg = configs_map.get(key)
         if cfg is None:
             cfg = {}
         if not isinstance(cfg, dict):
             raise ValueError(f"Expected configuration dict for mode {key}")
-        if "srs_csi" in cfg and cfg["srs_csi"] != srs:
+        if "dmrs_symbols" in cfg:
+            _require_dmrs_symbols(cfg["dmrs_symbols"], f"{key}/configuration.json dmrs_symbols")
+        if "srs_csi" in cfg and (not isinstance(cfg["srs_csi"], str) or cfg["srs_csi"] != srs):
             raise ValueError(f"Configuration srs_csi mismatch in {key}: expected {srs!r}, got {cfg['srs_csi']!r}")
-        if "dmrs_csi" in cfg and cfg["dmrs_csi"] != dmrs:
+        if "dmrs_csi" in cfg and (not isinstance(cfg["dmrs_csi"], str) or cfg["dmrs_csi"] != dmrs):
             raise ValueError(f"Configuration dmrs_csi mismatch in {key}: expected {dmrs!r}, got {cfg['dmrs_csi']!r}")
 
         for row in rows:
             s_key = str(int(row["seed"]))
-            if (row.get("srs_csi"), row.get("dmrs_csi")) != (srs, dmrs):
+            row_srs = row.get("srs_csi")
+            row_dmrs = row.get("dmrs_csi")
+            if not isinstance(row_srs, str) or not isinstance(row_dmrs, str) or (row_srs, row_dmrs) != (srs, dmrs):
                 raise ValueError(
                     f"Mode identity mismatch in {key} at seed {s_key}: "
-                    f"expected ({srs!r}, {dmrs!r}), got ({row.get('srs_csi')!r}, {row.get('dmrs_csi')!r})"
+                    f"expected ({srs!r}, {dmrs!r}), got ({row_srs!r}, {row_dmrs!r})"
                 )
             fp = row.get("drop_fingerprint_sha256")
             if not isinstance(fp, str) or not fp.strip():
@@ -984,7 +1422,7 @@ def summarize_csi_sweep_records(
             if has_sig:
                 if not isinstance(sig, list):
                     raise ValueError(f"Seed signature must be a list in {key} at seed {s_key}")
-                if len(sig) < 2 or sig[-2:] != [f"srs-{srs}", f"dmrs-{dmrs}"]:
+                if len(sig) < 2 or not _strict_equal(sig[-2:], [f"srs-{srs}", f"dmrs-{dmrs}"]):
                     raise ValueError(f"Seed signature mode tags mismatch in {key} at seed {s_key}")
                 base_sig = sig[:-2]
             else:
@@ -992,7 +1430,7 @@ def summarize_csi_sweep_records(
             if expected_has_sig is None:
                 expected_has_sig = has_sig
                 expected_base_sig = base_sig
-            elif has_sig != expected_has_sig or base_sig != expected_base_sig:
+            elif has_sig != expected_has_sig or not _strict_equal(base_sig, expected_base_sig):
                 raise ValueError(f"Incompatible base simulation signature in {key} at seed {s_key}")
 
             sec = _require_positive_finite(row.get("measurement_seconds"), f"measurement_seconds ({key}, seed {s_key})")
@@ -1001,29 +1439,40 @@ def summarize_csi_sweep_records(
             elif sec != expected_sec:
                 raise ValueError(f"Incompatible measurement_seconds in {key} at seed {s_key}")
 
+            has_warmup_sec = "warmup_seconds" in row
+            warmup_sec = (
+                _require_nonneg_finite(row["warmup_seconds"], f"warmup_seconds ({key}, seed {s_key})")
+                if has_warmup_sec
+                else None
+            )
+            dmrs_sym = _require_dmrs_symbols(row.get("dmrs_symbols", 1), f"dmrs_symbols ({key}, seed {s_key})")
+            for field in ("srs_model", "precoding", "codebook_subset", "full_power_mode", "ruu_mode"):
+                if field in row and not isinstance(row[field], str):
+                    raise ValueError(f"{field} must be a string in {key} at seed {s_key}")
             seed_core = (
                 row.get("srs_model"),
-                row.get("dmrs_symbols", 1),
+                dmrs_sym,
                 row.get("precoding", "svd"),
                 row.get("codebook_subset", "fullyAndPartialAndNonCoherent"),
                 row.get("full_power_mode", "full"),
                 row.get("ruu_mode", "flat"),
+                (has_warmup_sec, warmup_sec),
             )
             if expected_seed_core is None:
                 expected_seed_core = seed_core
-            elif seed_core != expected_seed_core:
+            elif not _strict_equal(seed_core, expected_seed_core):
                 raise ValueError(f"Incompatible base simulation settings in {key} at seed {s_key}")
 
         if "seed_signature_prefix" in cfg:
             if not isinstance(cfg["seed_signature_prefix"], list):
                 raise ValueError(f"seed_signature_prefix must be a list in {key}/configuration.json")
-            if cfg["seed_signature_prefix"] != expected_base_sig:
+            if not _strict_equal(cfg["seed_signature_prefix"], expected_base_sig):
                 raise ValueError(f"configuration.json seed_signature_prefix mismatch in {key}")
 
         base_cfg = {k: v for k, v in cfg.items() if k not in ("srs_csi", "dmrs_csi", "srs_nmse_db")}
         if expected_base_cfg is None:
             expected_base_cfg = base_cfg
-        elif base_cfg != expected_base_cfg:
+        elif not _strict_equal(base_cfg, expected_base_cfg):
             raise ValueError(f"Incompatible base configuration across CSI sweep modes at {key}")
 
         summary = summarize_single_run(rows, traffic=traffic, config=cfg or None)
@@ -1074,15 +1523,20 @@ def summarize_csi_sweep_records(
     return data, curves
 
 
-def summarize_csi_sweep(output_dir: str | Path, *, traffic: str = "full_buffer") -> tuple[dict, dict[str, np.ndarray]]:
-    """Load and summarize all four paired SRS x DMRS CSI-sweep subdirectories."""
-    out = _validate_output_dir(output_dir)
+def _load_csi_sweep_inputs(out: Path) -> tuple[dict[str, dict], dict[str, list[dict]]]:
     configs, loaded_rows = {}, {}
     for srs, dmrs in CSI_MODES:
         key = case_name(srs, dmrs)
         mdir = out / key
         configs[key] = _load_optional_config(mdir)
         loaded_rows[key] = load_seed_records(mdir)
+    return configs, loaded_rows
+
+
+def summarize_csi_sweep(output_dir: str | Path, *, traffic: str = "full_buffer") -> tuple[dict, dict[str, np.ndarray]]:
+    """Load and summarize all four paired SRS x DMRS CSI-sweep subdirectories."""
+    out = _validate_output_dir(output_dir)
+    configs, loaded_rows = _load_csi_sweep_inputs(out)
     return summarize_csi_sweep_records(loaded_rows, configs, traffic=traffic)
 
 
@@ -1095,13 +1549,33 @@ def _md_table(headers: list[str], rows: list[list]) -> list[str]:
     return lines
 
 
+def _effective_report_meta(cfg: dict, seed_row: dict | None) -> dict:
+    meta = {}
+    for key in ("srs_model", "dmrs_symbols", "ruu_mode", "precoding", "codebook_subset", "full_power_mode"):
+        if key in cfg:
+            meta[key] = cfg[key]
+        elif seed_row is not None and key in seed_row:
+            meta[key] = seed_row[key]
+    return meta
+
+
 def _config_badge_line(cfg: dict) -> str:
-    dmrs_sym = cfg.get("dmrs_symbols", 1)
+    dmrs_sym = _require_dmrs_symbols(cfg.get("dmrs_symbols", 1), "dmrs_symbols")
     re_prb = 12 * (14 - dmrs_sym)
     ruu_mode = cfg.get("ruu_mode", "flat")
     precoding = cfg.get("precoding", "svd")
+    codebook_subset = cfg.get("codebook_subset", "fullyAndPartialAndNonCoherent")
+    full_power_mode = cfg.get("full_power_mode", "full")
+    for label, val in (
+        ("ruu_mode", ruu_mode),
+        ("precoding", precoding),
+        ("codebook_subset", codebook_subset),
+        ("full_power_mode", full_power_mode),
+    ):
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"{label} must be a non-empty string")
     prec_txt = (
-        f"codebook (`{cfg.get('codebook_subset', 'fullyAndPartialAndNonCoherent')}`, `{cfg.get('full_power_mode', 'full')}`)"
+        f"codebook (`{codebook_subset}`, `{full_power_mode}`)"
         if precoding == "codebook"
         else "wideband SVD"
     )
@@ -1129,8 +1603,33 @@ def _commit_report_artifacts(
     title: str,
     pilot_srs: bool,
 ) -> dict:
-    # Validate strict JSON serializability BEFORE creating output_dir or writing any files.
+    # Validate target paths, strict JSON serializability, and README generation BEFORE creating out or writing files.
+    for candidate in (out, *out.parents):
+        try:
+            exists = candidate.exists()
+        except OSError as exc:
+            raise ValueError(f"Invalid output directory {out}: {exc}") from exc
+        if exists and not candidate.is_dir():
+            raise ValueError(f"Output path cannot traverse or overwrite non-directory: {candidate}")
+    target_names = ("ue_thp_ecdf.csv", "ue_thp_cdf.png", "summary.json", "README.md")
+    if out.exists():
+        for fname in target_names:
+            target = out / fname
+            try:
+                t_exists = target.exists()
+            except OSError as exc:
+                raise ValueError(f"Invalid report target path {target}: {exc}") from exc
+            if t_exists and target.is_dir():
+                raise ValueError(f"Report target path is a directory, not a file: {target}")
+            if t_exists and not target.is_file():
+                raise ValueError(f"Report target path is not a regular file: {target}")
     json.dumps(summary, ensure_ascii=False, allow_nan=False)
+    expected_steps = sum(int(step_points(rates)[0].size) for _, _, rates in ordered_items)
+    preview_summary = {**summary, "ecdf_steps_verified": expected_steps}
+    readme_text = readme_builder(preview_summary)
+    if not isinstance(readme_text, str):
+        raise ValueError("readme_builder must return a string")
+
     out.mkdir(parents=True, exist_ok=True)
     tmp_csv = _make_temp_path(out, "ue_thp_ecdf.csv")
     tmp_png = _make_temp_path(out, "ue_thp_cdf.png")
@@ -1139,10 +1638,12 @@ def _commit_report_artifacts(
     temps = [tmp_csv, tmp_png, tmp_json, tmp_readme]
     try:
         _render_ecdf_and_plot(tmp_csv, tmp_png, ordered_items, title=title, pilot_srs=pilot_srs)
-        summary["ecdf_steps_verified"] = _verify_ecdf_csv(tmp_csv, curves)
+        verified_steps = _verify_ecdf_csv(tmp_csv, curves)
+        summary["ecdf_steps_verified"] = verified_steps
         json_payload = json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         tmp_json.write_text(json_payload, encoding="utf8")
-        tmp_readme.write_text(readme_builder(summary), encoding="utf8")
+        final_readme = readme_text if verified_steps == expected_steps else readme_builder(summary)
+        tmp_readme.write_text(final_readme, encoding="utf8")
         os.replace(tmp_csv, out / "ue_thp_ecdf.csv")
         os.replace(tmp_png, out / "ue_thp_cdf.png")
         os.replace(tmp_json, out / "summary.json")
@@ -1156,9 +1657,13 @@ def _commit_report_artifacts(
 def save_csi_report(output_dir: str | Path, *, traffic: str = "full_buffer") -> dict:
     """Write ue_thp_cdf.png, ue_thp_ecdf.csv, summary.json, and README.md for a 4-mode CSI sweep."""
     out = _validate_output_dir(output_dir)
-    data, curves = summarize_csi_sweep(out, traffic=traffic)
-    first_cfg = next(iter(data["configurations"].values()), {})
-    pilot_srs = first_cfg.get("srs_model", "pilot_ls") == "pilot_ls"
+    configs, loaded_rows = _load_csi_sweep_inputs(out)
+    data, curves = summarize_csi_sweep_records(loaded_rows, configs, traffic=traffic)
+    first_key = case_name(*CSI_MODES[0])
+    first_cfg = data["configurations"].get(first_key, {})
+    first_row = loaded_rows[first_key][0]
+    badge_cfg = _effective_report_meta(first_cfg, first_row)
+    pilot_srs = badge_cfg.get("srs_model", "pilot_ls") == "pilot_ls"
     n_ues = next(iter(curves.values())).size
     title = f"NR Rel-19 UMa 256R×4T UL  ·  {len(data['seeds'])} seed(s)  ·  {n_ues:,} UE samples per curve"
     ordered_items = [(srs, dmrs, curves[case_name(srs, dmrs)]) for srs, dmrs in CSI_MODES]
@@ -1196,7 +1701,7 @@ def save_csi_report(output_dir: str | Path, *, traffic: str = "full_buffer") -> 
             "# 5G NR Rel-19 Uplink PUSCH CSI Sweep Summary",
             "",
             f"Seeds: `{final_data['seeds'][0]}..{final_data['seeds'][-1]}` ({len(final_data['seeds'])} drop(s), {n_ues:,} UE samples per curve, traffic `{traffic}`).",
-            _config_badge_line(first_cfg),
+            _config_badge_line(badge_cfg),
             "",
             "![UE Uplink Goodput CDF](ue_thp_cdf.png)",
             "",
@@ -1235,12 +1740,8 @@ def save_single_report(output_dir: str | Path, rows: list[dict] | None = None, *
     cfg = _load_optional_config(out)
     summary = summarize_single_run(rows, traffic=traffic, config=cfg or None)
     ordered_rows = sorted(rows, key=lambda r: int(r["seed"]))
-    srs_vals = {r["srs_csi"] for r in ordered_rows if "srs_csi" in r}
-    dmrs_vals = {r["dmrs_csi"] for r in ordered_rows if "dmrs_csi" in r}
-    if len(srs_vals) > 1 or len(dmrs_vals) > 1:
-        raise ValueError("Inconsistent srs_csi or dmrs_csi across seeds")
-    raw_srs = summary["srs_csi"] if "srs_csi" in summary else ordered_rows[0].get("srs_csi", "rce")
-    raw_dmrs = summary["dmrs_csi"] if "dmrs_csi" in summary else ordered_rows[0].get("dmrs_csi", "ice")
+    raw_srs = summary["srs_csi"] if "srs_csi" in summary else "rce"
+    raw_dmrs = summary["dmrs_csi"] if "dmrs_csi" in summary else "ice"
     if not isinstance(raw_srs, str) or not isinstance(raw_dmrs, str) or (raw_srs, raw_dmrs) not in CSI_MODES:
         raise ValueError(f"Unsupported CSI mode ({raw_srs!r}, {raw_dmrs!r}); expected one of {CSI_MODES}")
     srs, dmrs = raw_srs, raw_dmrs
@@ -1253,7 +1754,8 @@ def save_single_report(output_dir: str | Path, rows: list[dict] | None = None, *
         if all(ftp3_flags):
             summary["ftp3"] = summarize_single_run(ordered_rows, traffic="ftp3", config=cfg or None)
 
-    pilot_srs = (cfg.get("srs_model") or ordered_rows[0].get("srs_model")) == "pilot_ls"
+    badge_cfg = _effective_report_meta(cfg, ordered_rows[0])
+    pilot_srs = badge_cfg.get("srs_model", "pilot_ls") == "pilot_ls"
     title = f"NR Rel-19 UMa 256R×4T UL ({srs.upper()}/{dmrs.upper()})  ·  {rates.size:,} UE samples"
 
     q = summary["quantiles_mbps"]
@@ -1274,7 +1776,7 @@ def save_single_report(output_dir: str | Path, rows: list[dict] | None = None, *
             "# 5G NR Rel-19 Uplink PUSCH Single-Mode Summary",
             "",
             f"Mode: SRS `{srs.upper()}` / DMRS `{dmrs.upper()}` | Seeds: `{final_summary['seeds'][0]}..{final_summary['seeds'][-1]}` ({final_summary['num_seeds']} drop(s), {final_summary['ues']:,} UE samples).",
-            _config_badge_line(cfg),
+            _config_badge_line(badge_cfg),
             "",
             "![UE Uplink Goodput CDF](ue_thp_cdf.png)",
             "",

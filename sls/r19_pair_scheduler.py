@@ -9,6 +9,41 @@ from .harq import SchedulingForecast
 from .r19_pf_admission import AdmissionCache
 
 
+def _has_bool_item(value):
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, (list, tuple)):
+        return any(_has_bool_item(item) for item in value)
+    return False
+
+
+def _validate_olla_offsets(offsets, expected_rows, *, min_cols=6, allow_2d=True):
+    if _has_bool_item(offsets):
+        raise ValueError("pass finite OLLA offsets in dB")
+    raw = np.asarray(offsets)
+    if raw.dtype.kind == "b":
+        raise ValueError("pass finite OLLA offsets in dB")
+    arr = np.asarray(raw, dtype=float)
+    valid_1d = arr.ndim == 1 and arr.shape == (expected_rows,)
+    valid_2d = allow_2d and arr.ndim == 2 and arr.shape[0] == expected_rows and arr.shape[1] >= min_cols
+    if not (valid_1d or valid_2d) or not np.isfinite(arr).all():
+        raise ValueError("pass finite OLLA offsets in dB")
+    return arr
+
+
+def _validate_floor_probe(probe, n_users):
+    if probe is None:
+        return None
+    arr = np.asarray(probe)
+    if arr.shape != (n_users,) or arr.dtype.kind != "b":
+        raise ValueError("pass one boolean floor_probe flag per UE")
+    return arr
+
+
+def _olla_scale(offsets):
+    return np.power(10.0, np.clip(offsets, -300.0, 300.0) / 10.0)
+
+
 @dataclass
 class PairGrant:
     bands: np.ndarray
@@ -64,6 +99,7 @@ class PairScheduler:
         self._last_available = None
         self._last_cov_ver = None
         self._last_cov_obj = None
+        self._last_cov_source_id = None
         self._last_user_epoch = None
         self._all_groups = None
         self._group_coh_u = None
@@ -105,6 +141,7 @@ class PairScheduler:
         self._last_user_epoch = None if ue is None else np.asarray(ue, dtype=np.int64).copy()
         cov = getattr(predictor, "covariance", None)
         self._last_cov_obj = cov
+        self._last_cov_source_id = getattr(cov, "source_id", None)
         cbv = getattr(cov, "cb_version", None)
         self._last_cov_ver = None if cbv is None else np.asarray(cbv, dtype=np.int64).copy()
 
@@ -128,7 +165,9 @@ class PairScheduler:
                 cbv = getattr(cov, "cb_version", None)
                 cbv = None if cbv is None else np.asarray(cbv, dtype=np.int64)
                 dirty_ub = (ue != self._last_user_epoch)
-                if (cbv is not None and self._last_cov_ver is not None
+                cov_src = getattr(cov, "source_id", None)
+                same_cov_source = (cov_src is not None and cov_src == self._last_cov_source_id)
+                if (same_cov_source and cbv is not None and self._last_cov_ver is not None
                         and cbv.shape == self._last_cov_ver.shape == (self.cells, self.nbands)):
                     dirty_cb = (cbv != self._last_cov_ver)
                 elif cov is self._last_cov_obj:
@@ -285,7 +324,9 @@ class PairScheduler:
                 self.breaks[s] = np.minimum.accumulate(ratio[:, ::-1], axis=1)[:, ::-1]
 
     def _select(self, offsets, probe, available_bits=None, *, active_mask=None):
-        scale_in = np.power(10., np.asarray(offsets, dtype=float) / 10)
+        offsets_arr = _validate_olla_offsets(offsets, self.users, min_cols=6)
+        probe_arr = _validate_floor_probe(probe, self.users)
+        scale_in = _olla_scale(offsets_arr)
         n = len(self.owner)
         if active_mask is not None and not active_mask.all():
             col = np.full(n, -1, dtype=int)
@@ -321,8 +362,8 @@ class PairScheduler:
                 col_a = np.where((p <= self.link.target) & self.encodable[band_a, layers_a - 1],
                                  self.link.columns, -1).max(1)
             floor_a = (col_a < 0) & (raw0_a <= self.link.target)
-            if probe is not None:
-                floor_a &= np.asarray(probe, dtype=bool)[owner_a]
+            if probe_arr is not None:
+                floor_a &= probe_arr[owner_a]
             col_a = np.where(floor_a, 0, col_a)
             normal_tx = (col_a >= 0) & ~floor_a
             p_a = np.zeros(len(act), dtype=float)
@@ -362,8 +403,8 @@ class PairScheduler:
             col = np.where((p <= self.link.target) & self.encodable[self.band, self.layers - 1],
                            self.link.columns, -1).max(1)
         floor = (col < 0) & (self.raw0 <= self.link.target)
-        if probe is not None:
-            floor &= np.asarray(probe, dtype=bool)[self.owner]
+        if probe_arr is not None:
+            floor &= probe_arr[self.owner]
         col = np.where(floor, 0, col)
         normal_tx = (col >= 0) & ~floor
         p = np.zeros(n, dtype=float)
@@ -394,10 +435,12 @@ class PairScheduler:
 
     def nack_forecasts(self, users, levels, bands, ranks, mcs, offsets):
         """Save only causal grant forecasts for TBs that need another round."""
+        users = np.asarray(users)
+        offsets_arr = _validate_olla_offsets(offsets, len(users), allow_2d=False)
         if not len(users):
             return {}
         combined, eff, adjusted, marginal = self._combined_forecast(
-            users, levels, bands, ranks, mcs - self.link.min_mcs, np.power(10., offsets/10.))
+            users, levels, bands, ranks, mcs - self.link.min_mcs, _olla_scale(offsets_arr))
         # A NACK contradicting a predicted zero error probability cannot be
         # conditioned on. Discard that forecast and score the next round cold.
         return {ue: SchedulingForecast(combined[i], eff[i], adjusted[i], marginal[i])
@@ -405,6 +448,8 @@ class PairScheduler:
 
     def allocate(self, receiver, history, eligible, retry, retry_rank, retry_port, offset_db, probe,
                  *, scheduled_retries=(), available_bits=None):
+        offset_db = _validate_olla_offsets(offset_db, self.users, min_cols=6)
+        probe = _validate_floor_probe(probe, self.users)
         history = np.asarray(history)
         retry = np.asarray(retry, dtype=bool)
         has_retry = retry.any(axis=1)
@@ -457,12 +502,12 @@ class PairScheduler:
 
             def marginal(rows):
                 u = self.owner[rows]
-                offset = np.asarray(offset_db)[u]
+                offset = offset_db[u]
                 if offset.ndim == 2:
                     offset = offset[np.arange(len(u)), self.context[rows]]
                 levels = self.grid.reshape(-1, 2, 4)[self.grid_indices[rows]]
                 return self._combined_forecast(u, levels, self.band[rows], self.layers[rows],
-                                               fixed[u] - self.link.min_mcs, np.power(10., offset/10.))[-1]
+                                               fixed[u] - self.link.min_mcs, _olla_scale(offset))[-1]
 
             difference = (marginal(solo_rows)[inv] - marginal(idx)) / self.past_bler[ue]
             payload = self.link.tbs[band, rank - 1, j] if retry_bits is None else retry_bits[ue]

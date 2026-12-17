@@ -25,6 +25,10 @@ extend-ignore =
     E731
 per-file-ignores =
     sls/api.py: E402
+    *sls?api.py: E402
     sls/r19_channel.py: W391
+    *sls?r19_channel.py: W391
     sls/r19_mu_radio.py: E741
+    *sls?r19_mu_radio.py: E741
     tests/test_r19_phase2_cpu_optimizations.py: E702
+    *tests?test_r19_phase2_cpu_optimizations.py: E702

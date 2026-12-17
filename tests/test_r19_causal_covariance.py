@@ -155,9 +155,19 @@ class CausalCovarianceTest(unittest.TestCase):
     def test_direct_frozen_covariance_defaults_cb_version_to_none_while_snapshot_tracks_versions(self):
         direct = FrozenMuCovariance(2, 2, None, None, None, "cpu")
         self.assertIsNone(direct.cb_version)
-        cold_snap = CausalMuCovariance(2, 2, "cpu").snapshot(4)
+        self.assertIsNone(direct.source_id)
+        hist_a = CausalMuCovariance(2, 2, "cpu")
+        hist_b = CausalMuCovariance(2, 2, "cpu")
+        cold_snap = hist_a.snapshot(4)
         self.assertIsNotNone(cold_snap.cb_version)
         np.testing.assert_array_equal(cold_snap.cb_version, np.zeros((2, 2), dtype=np.int64))
+        self.assertIsNotNone(cold_snap.source_id)
+        hist_a.observe(4, [0], [0], np.arange(8)[None], torch.eye(16).expand(1, 2, 16, 16))
+        warm_snap = hist_a.snapshot(5)
+        self.assertEqual(warm_snap.source_id, cold_snap.source_id)
+        other_snap = hist_b.snapshot(4)
+        self.assertIsNotNone(other_snap.source_id)
+        self.assertNotEqual(other_snap.source_id, cold_snap.source_id)
 
     def test_parallel_eigh_and_whiten_thread_safe_under_num_threads_changes(self):
         import threading

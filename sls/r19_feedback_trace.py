@@ -5,16 +5,26 @@ import numpy as np
 
 class FeedbackTrace:
     def __init__(self, users, start, end, window_slots, slot_seconds, min_mcs=3, *, initial_offset=None):
-        if window_slots <= 0 or not 0 <= start <= end:
+        if (isinstance(users, (bool, np.bool_)) or not isinstance(users, (int, np.integer))
+                or int(users) < 1):
+            raise ValueError("Trace requires a positive integer UE count")
+        if (isinstance(slot_seconds, (bool, np.bool_))
+                or not isinstance(slot_seconds, (int, float, np.number))
+                or not np.isfinite(float(slot_seconds)) or float(slot_seconds) <= 0.0):
+            raise ValueError("Trace requires a positive finite slot duration in seconds")
+        if (isinstance(window_slots, (bool, np.bool_)) or isinstance(start, (bool, np.bool_))
+                or isinstance(end, (bool, np.bool_))
+                or window_slots <= 0 or not 0 <= start < end):
             raise ValueError("Trace requires positive window length and ordered calendar boundaries")
         self.start = start
         self.end = end
         self.width = window_slots
-        self.slot_seconds = slot_seconds
-        self.users = users
+        self.slot_seconds = float(slot_seconds)
+        self.users = int(users)
         self.min_mcs = min_mcs
         self.windows = []
         self.current = None
+        self._last_slot = -1
         self.offset_state = self._offset_state(np.zeros(users) if initial_offset is None else initial_offset)
 
     @staticmethod
@@ -41,6 +51,11 @@ class FeedbackTrace:
             left = right
 
     def begin(self, slot, offset):
+        if isinstance(slot, (bool, np.bool_)) or slot < 0 or slot >= self.end:
+            raise ValueError(f"Trace slot {slot} out of calendar range [0, {self.end})")
+        if slot < self._last_slot:
+            raise ValueError(f"Trace slots must be non-decreasing ({slot} < {self._last_slot})")
+        self._last_slot = slot
         if self.current is None or slot >= self.current["end_slot"]:
             self.offset_state = self._offset_state(offset)
             for window in self._new_windows(slot):
@@ -49,6 +64,8 @@ class FeedbackTrace:
 
     def feedback(self, ack, proposed, clipped):
         w = self.current
+        if w is None:
+            raise RuntimeError("FeedbackTrace.begin must be called before recording feedback")
         w["feedback_ack"] += int((ack == 1).sum())
         w["feedback_nack"] += int((ack == 0).sum())
         difference = clipped - proposed
@@ -57,21 +74,36 @@ class FeedbackTrace:
 
     def record(self, bands, widths, mcs, ack, is_retry, floor, delivered, offset):
         w = self.current
-        first = (mcs >= 0) & ~is_retry
-        bad = first & (ack == 0)
-        rejected = (bands >= 0) & (mcs < 0)
-        floor = first & floor
+        if w is None:
+            raise RuntimeError("FeedbackTrace.begin must be called before recording grants")
+        bands_arr = np.asarray(bands)
+        mcs_arr = np.asarray(mcs)
+        widths_arr = np.asarray(widths)
+        if (bands_arr.shape != (self.users,) or bands_arr.dtype.kind not in "iu"
+                or mcs_arr.shape != (self.users,) or mcs_arr.dtype.kind not in "iu"
+                or ((bands_arr < -1) | (bands_arr >= len(widths_arr))).any()
+                or ((bands_arr < 0) & (mcs_arr >= 0)).any()):
+            raise ValueError("Expected valid integer band (-1 for idle) and matching MCS per UE")
+        first = (mcs_arr >= 0) & ~np.asarray(is_retry, dtype=bool)
+        bad = first & (np.asarray(ack) == 0)
+        rejected = (bands_arr >= 0) & (mcs_arr < 0)
+        floor = np.zeros(len(first), dtype=bool) if floor is None else (first & np.asarray(floor, dtype=bool))
         for key, values in [("first", first), ("nacks", bad), ("outage", rejected), ("bits", delivered)]:
             w["ue_" + key] += values
-        masks = [(f"mcs{i}", mcs == i) for i in (0, 1, 2, 3, 28)]
-        for key, mask in [*masks, ("lowest_mcs", mcs == self.min_mcs), ("floor", floor)]:
+        masks = [(f"mcs{i}", mcs_arr == i) for i in (0, 1, 2, 3, 28)]
+        for key, mask in [*masks, ("lowest_mcs", mcs_arr == self.min_mcs), ("floor", floor)]:
             for suffix, group in [("_first", first), ("_nack", bad)]:
                 name = key + suffix
                 w["counts"][name] = w["counts"].get(name, 0) + int((mask & group).sum())
-        allocated = np.asarray(widths)[bands]
+        has_band = bands_arr >= 0
+        allocated = (
+            np.where(has_band, widths_arr[bands_arr.clip(min=0)], -1)
+            if widths_arr.size
+            else np.full(self.users, -1, dtype=np.int64)
+        )
         for width in set(widths):
             counts = w["widths"].setdefault(str(width), np.zeros(3, dtype=np.int64))
-            candidate = allocated == width
+            candidate = has_band & (allocated == width)
             counts += [int((candidate & mask).sum()) for mask in (first, bad, rejected)]
         self.offset_state = self._offset_state(offset)
         w.update(self.offset_state)

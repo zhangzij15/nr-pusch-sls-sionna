@@ -648,3 +648,47 @@ def test_select_tpmi_finite_validation_and_rank_deficient_high_snr_fallback():
                 torch.tensor([[scale * 0.25, 0.0], [scale * 0.25, 0.0]], dtype=torch.float32, device=dev),
                 rtol=1e-4, atol=1e-4,
             )
+
+
+def test_mmse_sinr_from_gram_c64_overflow_nonfinite_and_rank1_non_pow2():
+    from sls.r19_ul_codebook import _mmse_sinr_from_gram
+
+    devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+    for dev in devices:
+        # 1) complex64 with trace ~ 1e8 preserves +I accuracy instead of becoming singular.
+        g_c64 = torch.full((1, 2, 2), 1e8, dtype=torch.complex64, device=dev)
+        sinr_c64 = _mmse_sinr_from_gram(g_c64)
+        assert sinr_c64.dtype == torch.float32
+        torch.testing.assert_close(sinr_c64, torch.ones((1, 2), dtype=torch.float32, device=dev), rtol=1e-4, atol=1e-4)
+
+        g_diag_c64 = torch.diag(torch.tensor([1e8, 10.0], dtype=torch.complex64, device=dev)).unsqueeze(0)
+        torch.testing.assert_close(
+            _mmse_sinr_from_gram(g_diag_c64),
+            torch.tensor([[1e8, 10.0]], dtype=torch.float32, device=dev),
+            rtol=1e-5, atol=1e-5,
+        )
+
+        # 2) Overflow-safe symmetrization 0.5*g + 0.5*g.mH handles 1e308 without inf/NaN.
+        g_308 = torch.full((1, 4, 4), 1e308, dtype=torch.complex128, device=dev)
+        sinr_308 = _mmse_sinr_from_gram(g_308)
+        assert torch.isfinite(sinr_308).all()
+        torch.testing.assert_close(
+            sinr_308, torch.full((1, 4), 1.0 / 3.0, dtype=torch.float64, device=dev), rtol=1e-6, atol=1e-6
+        )
+
+        # 3) Non-finite entries return NaN cleanly without crashing CUDA eigh.
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            g_bad = torch.eye(2, dtype=torch.complex128, device=dev).unsqueeze(0)
+            g_bad[0, 0, 0] = complex(bad_val, 0.0)
+            out_bad = _mmse_sinr_from_gram(g_bad)
+            assert torch.isnan(out_bad).all()
+
+        # 4) Non-power-of-2 rank-1 Gram at 1e18..1e20 matches exact Sherman-Morrison (no +60 dB phantom SINR).
+        v = torch.tensor([0.3, 0.5, 0.7, 0.4], dtype=torch.complex128, device=dev)
+        v2 = v.abs().square()
+        expected = v2 / (v2.sum() - v2)
+        for scale in (1e18, 1e20):
+            g_r1 = torch.outer(v, v.conj()).unsqueeze(0) * scale
+            got = _mmse_sinr_from_gram(g_r1)[0]
+            assert torch.isfinite(got).all()
+            torch.testing.assert_close(got, expected, rtol=1e-6, atol=1e-6)
