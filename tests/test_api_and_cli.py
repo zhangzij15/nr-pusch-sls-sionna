@@ -29,6 +29,93 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class ApiAndCliTest(unittest.TestCase):
+    def test_interrupted_replacement_keeps_completed_run_and_fresh_checkpoints(self):
+        from dataclasses import replace
+        from sls.reporting import load_seed_records
+
+        cfg = preset_config("smoke", device="cpu", users_per_sector=1, warmup_slots=5, measurement_slots=10)
+        users = cfg.network_config().num_users
+        seed = dict(
+            seed=42, srs_csi=cfg.srs_csi, dmrs_csi=cfg.dmrs_csi, srs_model=cfg.srs_model,
+            measurement_seconds=0.005, warmup_seconds=0.0025, runtime_seconds=0.1, device="cpu",
+            channel={"seed": 42, "users": users},
+            cases={"full_buffer": {"ue_bits": [0] * users, "radio_counts": []}},
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("sls.api.draw_channel"),
+            patch("sls.api.drop_fingerprint", return_value="a" * 64),
+            patch("sls.api.BandLink"),
+        ):
+            out = Path(tmp) / "completed"
+            with patch("sls.api.simulate", return_value=seed):
+                row = run_simulation(cfg, out, generate_report=False, verbose=False)["records"][0]
+            before = {p: p.read_bytes() for p in out.rglob("*.json")}
+            changed = replace(cfg, seeds=2, p0_dbm=-80.0)
+            fresh = Path(tmp) / "fresh"
+            for directory in (fresh, out):
+                with (
+                    patch("sls.api.simulate", side_effect=[dict(row), RuntimeError("second seed")]),
+                    self.assertRaisesRegex(RuntimeError, "second seed"),
+                ):
+                    run_simulation(changed, directory, generate_report=False, verbose=False)
+            self.assertTrue((fresh / "seeds" / "seed_42.json").is_file())
+            with patch("sls.api.simulate", side_effect=AssertionError("expected a cache hit")):
+                run_simulation(replace(changed, seeds=1), fresh, generate_report=False, verbose=False)
+            self.assertEqual(before, {p: p.read_bytes() for p in out.rglob("*.json")})
+            self.assertEqual(load_seed_records(out)[0]["payload_sha256"], row["payload_sha256"])
+
+    def test_reject_mixed_single_and_sweep_output_layout(self):
+        from sls.reporting import save_csi_report, save_single_report
+
+        cfg = preset_config("smoke", device="cpu")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "seeds").mkdir()
+            with self.assertRaisesRegex(ValueError, "single"):
+                run_csi_sweep(cfg, root, verbose=False)
+            for mode in CSI_MODES:
+                (root / case_name(*mode)).mkdir()
+            with self.assertRaisesRegex(ValueError, "sweep"):
+                run_simulation(cfg, root, verbose=False)
+            with self.assertRaisesRegex(ValueError, "sweep"):
+                cli_main(["--output", tmp, "--report-only"])
+            with self.assertRaisesRegex(ValueError, "sweep"):
+                save_single_report(root)
+            with self.assertRaisesRegex(ValueError, "single"):
+                save_csi_report(root)
+
+    def test_locked_manifest_rolls_back_replacement_for_every_mode(self):
+        from sls.engine import save_json
+        from sls.result_io import simulation_outputs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dirs = {mode: Path(tmp) / case_name(*mode) for mode in CSI_MODES}
+            configs = {}
+            for (srs, dmrs), directory in dirs.items():
+                config = dict(srs_csi=srs, dmrs_csi=dmrs, seed_signature_prefix=["old"])
+                save_json(directory / "configuration.json", config)
+                save_json(directory / "seeds" / "seed_42.json", {"value": "old"})
+                configs[srs, dmrs] = dict(config, seed_signature_prefix=["new"])
+            before = {p: p.read_bytes() for p in Path(tmp).rglob("*.json")}
+            replace = os.replace
+
+            def fail_last_manifest(src, dst):
+                if Path(dst) == dirs[CSI_MODES[-1]] / "configuration.json":
+                    raise PermissionError("manifest locked")
+                replace(src, dst)
+
+            with (
+                patch("os.link", side_effect=OSError("no hard links")),
+                patch("os.replace", side_effect=fail_last_manifest),
+                self.assertRaisesRegex(PermissionError, "manifest locked"),
+                simulation_outputs(dirs, configs, save_json) as work,
+            ):
+                for directory in work.values():
+                    for seed in (42, 43):
+                        save_json(directory / "seeds" / f"seed_{seed}.json", {"value": "new"})
+            self.assertEqual({p: p.read_bytes() for p in Path(tmp).rglob("*.json")}, before)
+
     def test_resolve_device_normalizes_auto_and_bare_cuda(self):
         self.assertEqual(resolve_device("cpu"), "cpu")
         self.assertEqual(resolve_device("  cpu "), "cpu")

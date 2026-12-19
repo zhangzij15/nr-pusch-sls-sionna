@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/Sionna-2.2%2B-0D9488?style=flat-square&logo=nvidia&logoColor=white" alt="Sionna 2.2+" />
   <img src="https://img.shields.io/badge/3GPP%20Rel--19-6.7%20GHz%20UMa-1D4ED8?style=flat-square" alt="3GPP Rel-19 6.7 GHz UMa" />
   <img src="https://img.shields.io/badge/Array-256R%20%C3%97%204T%20MU--IRC-0284C7?style=flat-square" alt="256R x 4T MU-IRC" />
-  <img src="https://img.shields.io/badge/Tests-343%20Passing-059669?style=flat-square" alt="343 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-351%20Passing-059669?style=flat-square" alt="351 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square" alt="MIT License" />
   <img src="https://img.shields.io/badge/Compute-CUDA%20%26%20CPU-475569?style=flat-square" alt="CUDA and CPU" />
 </p>
@@ -153,6 +153,8 @@ if __name__ == "__main__":
 | `ue_thp_ecdf.csv` | 精确阶梯 ECDF 原始数据表，可直接导入 Excel、MATLAB 或 Python 重绘图表。 |
 | `seeds/seed_<N>.json` | 每颗随机种子的原子落盘结果与完整性校验指纹，支持 `--resume` 断点续跑与 `--report-only` 离线重绘。 |
 
+**给每个实验单独指定输出目录。** 单模式和四组 CSI 对比请分开保存。更换参数后如果沿用旧目录，程序会等新一批种子全部算完再替换旧数据。要保留两次实验，或希望中断后能接着跑新参数，请使用新目录。
+
 ---
 
 ## 核心仿真能力一览
@@ -266,7 +268,7 @@ if __name__ == "__main__":
 | 核心文档 | 适合谁看 / 主要内容 |
 | :--- | :--- |
 | [**CLI & Python API 手册**](docs/api_and_cli.md) | 想要直接跑实验或做二次开发：包含安装步骤、常用命令速查表、核心开关白话解释、全部 48 个 CLI 参数、Python API 与输出 JSON/CSV 说明。 |
-| [**系统架构与时序设计**](docs/architecture.md) | 想要理解代码怎么串起来：一文看懂每个上行时隙“探路 → 排班 → 收信 → 记账”四步流程、因果防泄露原则与 33 个源码文件的职责索引。 |
+| [**系统架构与时序设计**](docs/architecture.md) | 想要理解代码怎么串起来：一文看懂每个上行时隙“探路 → 排班 → 收信 → 记账”四步流程、因果防泄露原则与 34 个源码文件的职责索引。 |
 | [**物理与数学模型说明书**](docs/physical_models.md) | 想要核对 3GPP 无线模型与公式：每节公式前均配有通俗导读，完整覆盖 6.7 GHz 信道、SRS/DM-RS、色散 `R_uu`、4T 码本与调度推导。 |
 
 ### 仓库目录概览
@@ -274,7 +276,7 @@ if __name__ == "__main__":
 | 路径 | 职责说明 |
 | :--- | :--- |
 | [`run_pusch_sls.py`](run_pusch_sls.py) · [`pyproject.toml`](pyproject.toml) | 命令行主入口、Python 打包配置与 `pusch-sls` 命令注册 |
-| [`sls/api.py`](sls/api.py) · [`sls/engine.py`](sls/engine.py) · [`sls/reporting.py`](sls/reporting.py) | 配置预设、并行任务调度、端到端主仿真循环、统计分析与自动出图 |
+| [`sls/api.py`](sls/api.py) · [`sls/engine.py`](sls/engine.py) · [`sls/reporting.py`](sls/reporting.py) · [`sls/result_io.py`](sls/result_io.py) | 配置预设、并行任务调度、端到端主仿真循环、统计分析与自动出图 |
 | [`sls/r19_*.py`](sls/) | 无线多径信道、物理 SRS/DM-RS、4T 码本、16D 联合抗干扰接收、软判决 QAM 与 1–4 UE 调度核心 |
 | [`sls/data/`](sls/data/) | 4 份链路级 AWGN 实测校准表（`156/144 RE` 低阶 MCS 表各 1 份、大码块锚点表 1 份、双布局 13-PRB 授权表 1 份，严格隔离防混用） |
 | [`tools/`](tools/) | 链路级 AWGN 标定脚本（[`calibrate_r19_edge_bler.py`](tools/calibrate_r19_edge_bler.py)，用于复现 13-PRB 实测曲线） |
@@ -282,7 +284,7 @@ if __name__ == "__main__":
 | [`tests/`](tests/) | 37 个自动化单元测试与回归测试模块（覆盖物理不变量、3GPP 码本、调度逻辑、并发一致性与 CLI/API） |
 
 <details>
-<summary>展开查看完整文件目录（33 个 <code>sls/*.py</code> 源码模块 + 4 份校准表 + 1 个标定脚本 + 37 个测试模块）</summary>
+<summary>展开查看完整文件目录（34 个 <code>sls/*.py</code> 源码模块 + 4 份校准表 + 1 个标定脚本 + 37 个测试模块）</summary>
 
 ```text
 nr-pusch-sls-sionna/
@@ -295,6 +297,7 @@ nr-pusch-sls-sionna/
 │   ├── __main__.py              # `python -m sls` 模块入口
 │   ├── api.py                   # SimulationConfig / PRESETS / run_simulation / run_csi_sweep / CLI
 │   ├── engine.py                # R19 端到端主仿真引擎、6/7 上下文 OLLA、信道撒点、代码指纹与断点续跑
+│   ├── result_io.py             # 结果文件校验、断点保护与写入失败时的恢复
 │   ├── reporting.py             # 单模式与 4 条件成对自助法统计、ECDF 校验与绘图
 │   ├── config.py                # 基础网络配置数据类
 │   ├── tdd_traffic.py           # DDDSU TDD 帧日历
@@ -332,18 +335,18 @@ nr-pusch-sls-sionna/
 │   ├── api_and_cli.md           # 常用命令速查、核心开关白话解释、CLI 参数、API 与输出规范
 │   ├── physical_models.md       # 带通俗导读的完整物理层、码本、色散 R_uu 与调度数学说明书
 │   └── assets/                  # hero_banner.svg · simulation_scenario.png · architecture_overview.svg · ue_thp_cdf.png · benchmark_dashboard.png · hifi_vs_baseline.png
-└── tests/                       # 37 个测试模块（343 passed, 1236 subtests passed）
+└── tests/                       # 37 个测试模块（351 passed, 1248 subtests passed）
 ```
 
 </details>
 
 ### 运行测试
 
-运行本仓库完整测试套件（含 341 项核心测试与 2 项跨仓等价性测试，共 **343 项用例、1,236 个子测试**，覆盖物理模型不变量、3GPP 4T 码本、双符号 DM-RS、线性色散 `R_uu`、因果调度逻辑、并发一致性及 CLI/API）：
+运行本仓库完整测试套件（含 349 项核心测试与 2 项跨仓等价性测试，共 **351 项用例、1,248 个子测试**，覆盖物理模型不变量、3GPP 4T 码本、双符号 DM-RS、线性色散 `R_uu`、因果调度逻辑、并发一致性及 CLI/API）：
 
 ```bash
 pytest
 ```
 
 > [!NOTE]
-> 在不含同级参考仓库的独立克隆环境中会自动运行 **341 项核心测试**（2 项跨仓等价性测试自动跳过）；在纯 CPU 机器上，16 项 CUDA 专项测试会自动跳过。
+> 在不含同级参考仓库的独立克隆环境中会自动运行 **349 项核心测试**（2 项跨仓等价性测试自动跳过）；在纯 CPU 机器上，16 项 CUDA 专项测试会自动跳过。

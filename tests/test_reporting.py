@@ -2,9 +2,11 @@
 
 import copy
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -465,6 +467,94 @@ class ReportingTest(unittest.TestCase):
             candidate_tpmis(rank, subset=cfg.codebook_subset, full_power_mode=cfg.full_power_mode, device=torch.device("cpu"))
             self.assertEqual(_cached_candidate_tpmis.cache_info().hits, before_hits + 1)
 
+    def test_reject_ambiguous_json_and_incomplete_traffic_cases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            seed = out / "seeds" / "seed_42.json"
+            row = _make_seed_record(42, [123, 456])
+            save_json(seed, row)
+            encoded = json.dumps(row)
+            seed.write_text(encoded.replace('"ue_bits":', '"ue_bits": [0, 0], "ue_bits":'), encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "Duplicate.*ue_bits"):
+                read_seed(seed)
+            save_json(seed, row)
+            cfg = out / "configuration.json"
+            cfg.write_text('{"network": {"p0_dbm": 1e999}}', encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "Non-finite"):
+                load_seed_records(out)
+            for cases in (["full_buffer", "ftp3"], ["full_buffer", "full_buffer"], [None], [], "full_buffer"):
+                save_json(cfg, {"cases": cases})
+                with self.subTest(cases=cases), self.assertRaisesRegex(ValueError, "cases"):
+                    load_seed_records(out)
+
+    def test_in_memory_reports_reject_mixed_run_metadata(self):
+        first = _make_seed_record(42, [123, 456])
+        second = _make_seed_record(43, [456, 789])
+        for field, value in (
+            ("dmrs_symbols", 2), ("srs_model", "fixed_nmse"), ("precoding", "codebook"),
+            ("ruu_mode", "linear"), ("signature", ["other", "srs-ice", "dmrs-ice"]),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                summarize_single_run([first, dict(second, **{field: value})])
+        with self.assertRaisesRegex(ValueError, "cases"):
+            summarize_single_run([first], config={"cases": ["full_buffer", "ftp3"]})
+        with self.assertRaisesRegex(ValueError, "dmrs_symbols"):
+            summarize_single_run([first], config={"dmrs_symbols": 2})
+
+    def test_unrelated_readme_is_protected_before_running_or_saving(self):
+        from sls.api import preset_config, run_simulation
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            readme = out / "README.md"
+            readme.write_bytes(b"# Project documentation")
+            with self.assertRaisesRegex(ValueError, "README"):
+                save_single_report(out, [_make_seed_record(42, [123, 456])])
+            with patch("sls.api.draw_channel", side_effect=AssertionError("too late")):
+                with self.assertRaisesRegex(ValueError, "README"):
+                    run_simulation(preset_config("smoke", device="cpu"), out)
+            self.assertEqual(list(out.iterdir()), [readme])
+            self.assertEqual(readme.read_bytes(), b"# Project documentation")
+
+    def test_report_rolls_back_after_late_replace_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "summary.json").write_bytes(b"original")
+            (out / "ue_thp_ecdf.csv").write_bytes(b"locked")
+            before = {p: p.read_bytes() for p in out.iterdir()}
+            replace = os.replace
+
+            def fail_csv(src, dst):
+                if Path(dst) == out / "ue_thp_ecdf.csv":
+                    raise PermissionError("locked")
+                replace(src, dst)
+
+            with patch("os.replace", side_effect=fail_csv), self.assertRaisesRegex(PermissionError, "locked"):
+                save_single_report(out, [_make_seed_record(42, [123, 456])])
+            self.assertEqual({p: p.read_bytes() for p in out.iterdir()}, before)
+
+    def test_failed_sweep_report_restores_earlier_modes(self):
+        from sls.api import cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for srs, dmrs in CSI_MODES:
+                directory = out / case_name(srs, dmrs)
+                row = _make_seed_record(42, [100, 230], srs=srs, dmrs=dmrs)
+                save_json(directory / "seeds" / "seed_42.json", row)
+                (directory / "README.md").write_bytes(b"# 5G NR Rel-19 Uplink PUSCH Single-Mode Summary\nold")
+            before = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+            replace = os.replace
+
+            def fail_combined(src, dst):
+                if Path(dst) == out / "summary.json":
+                    raise PermissionError("combined report locked")
+                replace(src, dst)
+
+            with patch("os.replace", side_effect=fail_combined), self.assertRaisesRegex(PermissionError, "locked"):
+                cli_main(["--report-only", "--output", tmp])
+            self.assertEqual({p: p.read_bytes() for p in out.rglob("*") if p.is_file()}, before)
+
     def test_read_seed_requires_checksum_and_rejects_nonfinite_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -590,7 +680,7 @@ class ReportingTest(unittest.TestCase):
                 return sdir
 
             # 1. Missing or null drop_fingerprint_sha256 in one mode must be rejected.
-            for bad_fp in ("missing", None, ""):
+            for bad_fp in ("missing", None, "", "short", "g" * 64):
                 sdir = _build_valid_sweep(f"bad_fp_{bad_fp}")
                 p = sdir / case_name("rce", "rce") / "seeds" / "seed_42.json"
                 row = json.loads(p.read_text(encoding="utf8"))

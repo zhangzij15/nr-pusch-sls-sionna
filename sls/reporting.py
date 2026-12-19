@@ -1,6 +1,7 @@
 """Reporting, ECDF plotting, and paired bootstrap statistics for R19 PUSCH SLS runs."""
 
 import csv
+from contextlib import nullcontext
 import hashlib
 import json
 import math
@@ -8,13 +9,14 @@ from numbers import Integral, Real
 import os
 from pathlib import Path, PureWindowsPath
 import re
-import tempfile
 
 import numpy as np
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.patches import ConnectionPatch, Rectangle
 from matplotlib.ticker import FixedFormatter, FixedLocator, PercentFormatter
+
+from sls.result_io import check_cases, check_layout, load_strict_json, staged_outputs
 
 
 CSI_MODES = (("ice", "ice"), ("ice", "rce"), ("rce", "ice"), ("rce", "rce"))
@@ -57,23 +59,6 @@ def power_signature(max_dbm: float, noise_figure_db: float) -> str:
     return f"power={parameter_text(max_dbm)},nf={parameter_text(noise_figure_db)}"
 
 
-def _reject_nonfinite_json(token: str):
-    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
-
-
-def _load_strict_json(path: Path):
-    try:
-        text = path.read_text(encoding="utf-8-sig")
-    except FileNotFoundError:
-        raise
-    except OSError as exc:
-        raise ValueError(f"Unable to read JSON file {path.name}: {exc}") from exc
-    try:
-        return json.loads(text, parse_constant=_reject_nonfinite_json)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid JSON in {path.name}: {exc}") from exc
-
-
 def _load_optional_config(directory: Path) -> dict:
     cfg_path = directory / "configuration.json"
     try:
@@ -82,7 +67,7 @@ def _load_optional_config(directory: Path) -> dict:
         raise ValueError(f"Unable to inspect {cfg_path.name}: {exc}") from exc
     if not exists:
         return {}
-    cfg = _load_strict_json(cfg_path)
+    cfg = load_strict_json(cfg_path)
     if not isinstance(cfg, dict):
         raise ValueError(f"Expected a JSON object in {cfg_path.name}")
     return cfg
@@ -327,7 +312,7 @@ def seed_payload_sha256(record: dict) -> str:
 def read_seed(path: str | Path) -> dict:
     """Read and checksum-verify a single saved seed JSON record."""
     path = Path(path)
-    row = _load_strict_json(path)
+    row = load_strict_json(path)
     if not isinstance(row, dict):
         raise ValueError(f"Expected a seed record dict in {path.name}")
     checksum = row.get("payload_sha256")
@@ -438,6 +423,7 @@ def load_seed_records(directory: str | Path) -> list[dict]:
         cases = row.get("cases")
         if not isinstance(cases, dict) or not cases:
             raise ValueError(f"Seed {seed_val} is missing valid cases dict")
+        check_cases(config, row)
         valid_traffic = [k for k in ("full_buffer", "ftp3") if k in cases]
         if not valid_traffic:
             raise ValueError(f"Seed {seed_val} is missing a valid traffic case ('full_buffer' or 'ftp3')")
@@ -911,6 +897,11 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
         for enum_key in ("srs_model", "precoding", "codebook_subset", "full_power_mode", "ruu_mode"):
             if enum_key in config:
                 _validate_enum_value(enum_key, config[enum_key], "config")
+    # Direct API callers can supply records without going through load_seed_records().
+    defaults = {
+        "dmrs_symbols": 1, "srs_model": None, "precoding": "svd", "ruu_mode": "flat",
+        "codebook_subset": "fullyAndPartialAndNonCoherent", "full_power_mode": "full",
+    }
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("Each seed record must be a dict")
@@ -922,11 +913,31 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
         for enum_key in ("srs_model", "precoding", "codebook_subset", "full_power_mode", "ruu_mode"):
             if enum_key in row:
                 _validate_enum_value(enum_key, row[enum_key], f"seed {seed_val}")
+        check_cases(config or {}, row)
+        for field, default in defaults.items():
+            actual = row.get(field, default)
+            if not _strict_equal(actual, rows[0].get(field, default)):
+                raise ValueError(f"Inconsistent {field} across seeds")
+            if config and field in config and actual is not None and not _strict_equal(actual, config[field]):
+                raise ValueError(f"Seed {seed_val} disagrees with configured {field}")
+        if "signature" in row and not isinstance(row["signature"], list):
+            raise ValueError(f"Seed {seed_val} signature must be a list")
+        if not _strict_equal(row.get("signature"), rows[0].get("signature")):
+            raise ValueError("Inconsistent simulation signature across seeds")
     ordered = sorted(rows, key=lambda r: int(r["seed"]))
     seeds = [int(r["seed"]) for r in ordered]
     if len(set(seeds)) != len(seeds):
         raise ValueError("Seed records must have unique seed identifiers")
     srs_csi, dmrs_csi = _resolve_run_csi_modes(ordered, config)
+    if config and "seed_signature_prefix" in config:
+        prefix = config["seed_signature_prefix"]
+        if not isinstance(prefix, list):
+            raise ValueError("seed_signature_prefix must be a list")
+        expected = prefix
+        if srs_csi is not None and dmrs_csi is not None:
+            expected = prefix + [f"srs-{srs_csi}", f"dmrs-{dmrs_csi}"]
+        if not _strict_equal(ordered[0].get("signature"), expected):
+            raise ValueError("Seed signature does not match the configured run")
     rates = _rates_matrix(ordered, traffic)
     cases = [r["cases"][traffic] for r in ordered]
     radio = _radio_summary(cases)
@@ -1514,7 +1525,7 @@ def summarize_csi_sweep_records(
                     f"expected ({srs!r}, {dmrs!r}), got ({row_srs!r}, {row_dmrs!r})"
                 )
             fp = row.get("drop_fingerprint_sha256")
-            if not isinstance(fp, str) or not fp.strip():
+            if not isinstance(fp, str) or re.fullmatch("[0-9a-f]{64}", fp) is None:
                 raise ValueError(f"Missing or invalid drop_fingerprint_sha256 at seed {s_key} in {key}")
             if s_key in fingerprints and fingerprints[s_key] != fp:
                 raise ValueError(f"Unpaired channel drop fingerprint at seed {s_key} in {key}")
@@ -1627,6 +1638,7 @@ def summarize_csi_sweep_records(
 
 
 def _load_csi_sweep_inputs(out: Path) -> tuple[dict[str, dict], dict[str, list[dict]]]:
+    check_layout(out, is_sweep=True)
     configs, loaded_rows = {}, {}
     for srs, dmrs in CSI_MODES:
         key = case_name(srs, dmrs)
@@ -1681,15 +1693,36 @@ def _config_badge_line(cfg: dict) -> str:
     return f"DMRS: `{dmrs_sym}-symbol ({re_prb} RE/PRB)` | Ruu: `{ruu_mode}` | Precoding: {prec_txt}"
 
 
-def _make_temp_path(directory: Path, target_name: str) -> Path:
-    with tempfile.NamedTemporaryFile(
-        mode="wb",
-        dir=directory,
-        prefix=f".{target_name}.",
-        suffix=".tmp",
-        delete=False,
-    ) as handle:
-        return Path(handle.name)
+_REPORT_ARTIFACTS = ("ue_thp_ecdf.csv", "ue_thp_cdf.png", "summary.json", "README.md")
+_SINGLE_TITLE = "# 5G NR Rel-19 Uplink PUSCH Single-Mode Summary"
+_SWEEP_TITLE = "# 5G NR Rel-19 Uplink PUSCH CSI Sweep Summary"
+
+
+def _preflight_report_dir(out: Path) -> None:
+    for candidate in (out, *out.parents):
+        try:
+            exists = candidate.exists()
+        except OSError as exc:
+            raise ValueError(f"Invalid output directory {out}: {exc}") from exc
+        if exists and not candidate.is_dir():
+            raise ValueError(f"Output path cannot traverse or overwrite non-directory: {candidate}")
+    if out.exists():
+        for fname in _REPORT_ARTIFACTS:
+            target = out / fname
+            try:
+                t_exists = target.exists()
+            except OSError as exc:
+                raise ValueError(f"Invalid report target path {target}: {exc}") from exc
+            if t_exists and target.is_dir():
+                raise ValueError(f"Report target path is a directory, not a file: {target}")
+            if t_exists and not target.is_file():
+                raise ValueError(f"Report target path is not a regular file: {target}")
+        readme = out / "README.md"
+        if readme.is_file():
+            with readme.open("rb") as handle:
+                title = handle.readline(128).rstrip(b"\r\n")
+            if title not in (_SINGLE_TITLE.encode(), _SWEEP_TITLE.encode()):
+                raise ValueError(f"Refusing to overwrite unrelated README.md in {out}. Use a separate output directory.")
 
 
 def _commit_report_artifacts(
@@ -1701,27 +1734,10 @@ def _commit_report_artifacts(
     *,
     title: str,
     pilot_srs: bool,
+    stage=None,
 ) -> dict:
     # Validate target paths, strict JSON serializability, and README generation BEFORE creating out or writing files.
-    for candidate in (out, *out.parents):
-        try:
-            exists = candidate.exists()
-        except OSError as exc:
-            raise ValueError(f"Invalid output directory {out}: {exc}") from exc
-        if exists and not candidate.is_dir():
-            raise ValueError(f"Output path cannot traverse or overwrite non-directory: {candidate}")
-    target_names = ("ue_thp_ecdf.csv", "ue_thp_cdf.png", "summary.json", "README.md")
-    if out.exists():
-        for fname in target_names:
-            target = out / fname
-            try:
-                t_exists = target.exists()
-            except OSError as exc:
-                raise ValueError(f"Invalid report target path {target}: {exc}") from exc
-            if t_exists and target.is_dir():
-                raise ValueError(f"Report target path is a directory, not a file: {target}")
-            if t_exists and not target.is_file():
-                raise ValueError(f"Report target path is not a regular file: {target}")
+    _preflight_report_dir(out)
     json.dumps(summary, ensure_ascii=False, allow_nan=False)
     expected_steps = sum(int(step_points(rates)[0].size) for _, _, rates in ordered_items)
     preview_summary = {**summary, "ecdf_steps_verified": expected_steps}
@@ -1729,13 +1745,9 @@ def _commit_report_artifacts(
     if not isinstance(readme_text, str):
         raise ValueError("readme_builder must return a string")
 
-    out.mkdir(parents=True, exist_ok=True)
-    tmp_csv = _make_temp_path(out, "ue_thp_ecdf.csv")
-    tmp_png = _make_temp_path(out, "ue_thp_cdf.png")
-    tmp_json = _make_temp_path(out, "summary.json")
-    tmp_readme = _make_temp_path(out, "README.md")
-    temps = [tmp_csv, tmp_png, tmp_json, tmp_readme]
-    try:
+    with staged_outputs() if stage is None else nullcontext(stage) as staging:
+        folder = staging(out)
+        tmp_csv, tmp_png, tmp_json, tmp_readme = (folder / name for name in _REPORT_ARTIFACTS)
         _render_ecdf_and_plot(tmp_csv, tmp_png, ordered_items, title=title, pilot_srs=pilot_srs)
         verified_steps = _verify_ecdf_csv(tmp_csv, curves)
         summary["ecdf_steps_verified"] = verified_steps
@@ -1743,17 +1755,10 @@ def _commit_report_artifacts(
         tmp_json.write_text(json_payload, encoding="utf8")
         final_readme = readme_text if verified_steps == expected_steps else readme_builder(summary)
         tmp_readme.write_text(final_readme, encoding="utf8")
-        os.replace(tmp_csv, out / "ue_thp_ecdf.csv")
-        os.replace(tmp_png, out / "ue_thp_cdf.png")
-        os.replace(tmp_json, out / "summary.json")
-        os.replace(tmp_readme, out / "README.md")
-    finally:
-        for tmp_path in temps:
-            tmp_path.unlink(missing_ok=True)
     return summary
 
 
-def save_csi_report(output_dir: str | Path, *, traffic: str = "full_buffer") -> dict:
+def save_csi_report(output_dir: str | Path, *, traffic: str = "full_buffer", _stage=None) -> dict:
     """Write ue_thp_cdf.png, ue_thp_ecdf.csv, summary.json, and README.md for a 4-mode CSI sweep."""
     out = _validate_output_dir(output_dir)
     configs, loaded_rows = _load_csi_sweep_inputs(out)
@@ -1797,7 +1802,7 @@ def save_csi_report(output_dir: str | Path, *, traffic: str = "full_buffer") -> 
 
     def _build_readme(final_data: dict) -> str:
         lines = [
-            "# 5G NR Rel-19 Uplink PUSCH CSI Sweep Summary",
+            _SWEEP_TITLE,
             "",
             f"Seeds: `{final_data['seeds'][0]}..{final_data['seeds'][-1]}` ({len(final_data['seeds'])} drop(s), {n_ues:,} UE samples per curve, traffic `{traffic}`).",
             _config_badge_line(badge_cfg),
@@ -1828,12 +1833,16 @@ def save_csi_report(output_dir: str | Path, *, traffic: str = "full_buffer") -> 
         _build_readme,
         title=title,
         pilot_srs=pilot_srs,
+        stage=_stage,
     )
 
 
-def save_single_report(output_dir: str | Path, rows: list[dict] | None = None, *, traffic: str = "full_buffer") -> dict:
+def save_single_report(
+    output_dir: str | Path, rows: list[dict] | None = None, *, traffic: str = "full_buffer", _stage=None
+) -> dict:
     """Write ue_thp_cdf.png, ue_thp_ecdf.csv, summary.json, and README.md for a single-mode run."""
     out = _validate_output_dir(output_dir)
+    check_layout(out, is_sweep=False)
     if rows is None:
         rows = load_seed_records(out)
     cfg = _load_optional_config(out)
@@ -1872,7 +1881,7 @@ def save_single_report(output_dir: str | Path, rows: list[dict] | None = None, *
 
     def _build_readme(final_summary: dict) -> str:
         lines = [
-            "# 5G NR Rel-19 Uplink PUSCH Single-Mode Summary",
+            _SINGLE_TITLE,
             "",
             f"Mode: SRS `{srs.upper()}` / DMRS `{dmrs.upper()}` | Seeds: `{final_summary['seeds'][0]}..{final_summary['seeds'][-1]}` ({final_summary['num_seeds']} drop(s), {final_summary['ues']:,} UE samples).",
             _config_badge_line(badge_cfg),
@@ -1897,4 +1906,5 @@ def save_single_report(output_dir: str | Path, rows: list[dict] | None = None, *
         _build_readme,
         title=title,
         pilot_srs=pilot_srs,
+        stage=_stage,
     )

@@ -36,9 +36,11 @@ from sls.engine import (
     simulation_hash,
 )
 from sls.r19_link import BandLink
+from sls.result_io import check_layout, simulation_outputs, staged_outputs
 from sls.reporting import (
     CSI_MODES,
     _validate_output_dir,
+    _preflight_report_dir,
     case_name,
     power_signature,
     save_csi_report,
@@ -1213,30 +1215,6 @@ def _run_thread_modes(
             records[mode].append(done_rows[mode])
 
 
-_REPORT_ARTIFACTS = ("ue_thp_ecdf.csv", "ue_thp_cdf.png", "summary.json", "README.md")
-
-
-def _preflight_report_dir(directory: Path) -> None:
-    try:
-        dir_exists = directory.exists()
-    except OSError as exc:
-        raise ValueError(f"Invalid report directory {directory}: {exc}") from exc
-    if not dir_exists:
-        return
-    if not directory.is_dir():
-        raise ValueError(f"Output path cannot traverse or overwrite non-directory: {directory}")
-    for fname in _REPORT_ARTIFACTS:
-        target = directory / fname
-        try:
-            t_exists = target.exists()
-        except OSError as exc:
-            raise ValueError(f"Invalid report target path {target}: {exc}") from exc
-        if t_exists and target.is_dir():
-            raise ValueError(f"Report target path is a directory, not a file: {target}")
-        if t_exists and not target.is_file():
-            raise ValueError(f"Report target path exists and is not a regular file: {target}")
-
-
 def _preflight_output_paths(
     output_dir: Path,
     mode_dirs: dict,
@@ -1247,6 +1225,7 @@ def _preflight_output_paths(
 ) -> None:
     """Validate output directory hierarchy and target file types without creating directories."""
     _validate_output_dir(output_dir)
+    check_layout(output_dir, is_sweep=is_sweep)
     if check_reports and is_sweep:
         _preflight_report_dir(output_dir)
     checked_dirs = []
@@ -1283,7 +1262,7 @@ def _preflight_output_paths(
             raise ValueError(f"Configuration path exists and is not a regular file: {cfg_path}")
 
         if seeds_exists:
-            if len(seed_range) <= 1024:
+            if seed_range.stop - seed_range.start <= 1024:
                 for seed in seed_range:
                     seed_path = seeds_dir / f"seed_{seed}.json"
                     try:
@@ -1375,39 +1354,35 @@ def _execute_modes(
     torch.set_num_threads(resolved_threads)
     try:
         records = {mode: [] for mode in modes}
-        if backend == "process" and workers > 1:
-            _run_process_modes(
-                config,
-                net_cfg,
-                modes,
-                mode_dirs,
-                signatures,
-                output_dir,
-                resume=resume,
-                verbose=verbose,
-                workers=workers,
-                torch_threads=resolved_threads,
-                records=records,
-            )
-        else:
-            _run_thread_modes(
-                config,
-                net_cfg,
-                dev,
-                modes,
-                mode_dirs,
-                signatures,
-                output_dir,
-                resume=resume,
-                verbose=verbose,
-                workers=workers,
-                records=records,
-            )
-        if output_dir is not None:
-            for srs, dmrs in modes:
-                mdir = mode_dirs[srs, dmrs]
-                (mdir / "seeds").mkdir(parents=True, exist_ok=True)
-                save_json(mdir / "configuration.json", mode_configs[srs, dmrs])
+        with simulation_outputs(mode_dirs, mode_configs, save_json) as working_dirs:
+            if backend == "process" and workers > 1:
+                _run_process_modes(
+                    config,
+                    net_cfg,
+                    modes,
+                    working_dirs,
+                    signatures,
+                    output_dir,
+                    resume=resume,
+                    verbose=verbose,
+                    workers=workers,
+                    torch_threads=resolved_threads,
+                    records=records,
+                )
+            else:
+                _run_thread_modes(
+                    config,
+                    net_cfg,
+                    dev,
+                    modes,
+                    working_dirs,
+                    signatures,
+                    output_dir,
+                    resume=resume,
+                    verbose=verbose,
+                    workers=workers,
+                    records=records,
+                )
         return mode_dirs, mode_configs, records
     finally:
         torch.set_num_threads(prev_threads)
@@ -1460,6 +1435,14 @@ def run_simulation(
     return result
 
 
+def _save_sweep_reports(out, records=None):
+    with staged_outputs() as stage:
+        for mode in CSI_MODES:
+            rows = records[mode] if records is not None else None
+            save_single_report(out / case_name(*mode), rows, _stage=stage)
+        return save_csi_report(out, _stage=stage)
+
+
 def run_csi_sweep(
     config: SimulationConfig,
     output_dir: str | Path,
@@ -1489,9 +1472,7 @@ def run_csi_sweep(
         check_reports=generate_report,
     )
     if generate_report:
-        for mode, mdir in mode_dirs.items():
-            save_single_report(mdir, records[mode])
-        summary = save_csi_report(out)
+        summary = _save_sweep_reports(out, records)
     else:
         mode_rows = {case_name(*mode): records[mode] for mode in CSI_MODES}
         mode_cfgs = {case_name(*mode): configs[mode] for mode in CSI_MODES}
@@ -1635,15 +1616,14 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
             parser.error("--report-only requires --output")
         out = _validate_output_dir(args.output)
         is_sweep = args.csi_sweep or all((out / case_name(*m)).is_dir() for m in CSI_MODES)
+        check_layout(out, is_sweep=is_sweep)
         if is_sweep:
             # Validate all 4 modes, cross-mode pairing, and report targets before writing any report files.
             summarize_csi_sweep(out)
             _preflight_report_dir(out)
             for mode in CSI_MODES:
                 _preflight_report_dir(out / case_name(*mode))
-            for mode in CSI_MODES:
-                save_single_report(out / case_name(*mode))
-            save_csi_report(out)
+            _save_sweep_reports(out)
         else:
             save_single_report(out)
         return 0
