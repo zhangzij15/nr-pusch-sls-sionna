@@ -1,4 +1,4 @@
-"""All-ray, four-port handheld to 256-port dual-polarized planar array channel."""
+"""All-ray, four-port handheld to dual-polarized planar array channel."""
 
 import numpy as np
 import torch
@@ -72,18 +72,18 @@ class _PinnedOffloadProxy:
 class R19ExactChannel(R19Channel):
     """Retain the full Doppler, delays and Jones fields on *every* link.
 
-    A plane ray has one spatial phase progression across the 128 BS locations
+    A plane ray has one spatial phase progression across the BS element locations
     and a separate complex field at the reference location for each BS
-    polarization and UE port. These factors reproduce the 256×4 ray matrix.
+    polarization and UE port. These factors reproduce the R×4 ray matrix.
     Store both in complex64. No beam, ray or interference source is discarded.
     """
 
     @torch.inference_mode()
     def __init__(self, seed, device="cpu", subband_prbs=WIDTHS, doppler_groups=1, *,
-                 users_per_sector=5, outdoor_only=False, outdoor_mixed_speeds=False):
+                 users_per_sector=5, outdoor_only=False, outdoor_mixed_speeds=False, num_rx_ant=256):
         super().__init__(seed, device, subband_prbs, doppler_groups=doppler_groups,
                          users_per_sector=users_per_sector, outdoor_only=outdoor_only,
-                         outdoor_mixed_speeds=outdoor_mixed_speeds, keep_diffuse_bank=False)
+                         outdoor_mixed_speeds=outdoor_mixed_speeds, keep_diffuse_bank=False, num_rx_ant=num_rx_ant)
         self._beam_frequency = torch.arange(2, device=self.device)
         self._home_direct_omega = self._direct_omega[self.serving, self._uids].contiguous()
         if self.device.type == "cuda":
@@ -104,18 +104,18 @@ class R19ExactChannel(R19Channel):
         return self._freq_br.transpose(-1, -2)
 
     def _keep_exact_rays(self, cells, users, hp, fw, omega, delays, los_delays):
-        # Input [UE,sector,ray,256*4]; physical locations are contiguous
+        # Input [UE,sector,ray,R*4]; physical locations are contiguous
         # within each polarization in Sionna PanelArray.ant_pos.
-        h = hp.unflatten(-1, (2, 128, 4))
+        h = hp.unflatten(-1, (2, self.num_directions, 4))
         ref = h[:, :, :, :, 0, :]
         if not hasattr(self, "_steer_cpu"):
             n = hp.shape[2]
             shape = (21, self.users, n)
             tensor = dict(dtype=hp.dtype, device=self.device)
             if self.device.type == "cuda":
-                self._steer_cpu = torch.empty((*shape, 128), dtype=hp.dtype, device="cpu", pin_memory=True)
+                self._steer_cpu = torch.empty((*shape, self.num_directions), dtype=hp.dtype, device="cpu", pin_memory=True)
             else:
-                self._steer_cpu = torch.empty((*shape, 128), **tensor)
+                self._steer_cpu = torch.empty((*shape, self.num_directions), **tensor)
             self._fields = torch.empty((*shape, 8), **tensor)
             self._freq_br = torch.empty((21, self.users, len(self.subband_prbs), n), **tensor)
             self._doppler = torch.empty(shape, device=self.device)
@@ -143,7 +143,7 @@ class R19ExactChannel(R19Channel):
         t = slot * .0005
         los_phase = self._unit_polar(self._home_direct_omega * t)
         if self.device.type == "cuda":
-            out = torch.empty((self.users, len(self.subband_prbs), 256, 4), dtype=torch.complex64, device=self.device)
+            out = torch.empty((self.users, len(self.subband_prbs), self.num_rx_ant, 4), dtype=torch.complex64, device=self.device)
             for start in range(0, self.users, 32):
                 sl = slice(start, start + 32)
                 omega = self._home_omega[sl].to(self.device, non_blocking=True)
@@ -153,12 +153,12 @@ class R19ExactChannel(R19Channel):
                 phase = self._unit_polar(omega * t)
                 nlos = (freq * phase[:, None]) @ rays
                 los = direct * los_phase[sl, None, None]
-                out[sl] = (nlos + los).unflatten(-1, (256, 4))
+                out[sl] = (nlos + los).unflatten(-1, (self.num_rx_ant, 4))
             return out
         phase = self._unit_polar(self._home_omega * t)
         nlos = (self._home_freq * phase[:, None]) @ self._home_rays
         los = self._home_direct_cpu * los_phase[:, None, None]
-        return (nlos + los).unflatten(-1, (256, 4))
+        return (nlos + los).unflatten(-1, (self.num_rx_ant, 4))
 
     @staticmethod
     def _normalize_indices(indices, sizes):
@@ -190,7 +190,7 @@ class R19ExactChannel(R19Channel):
         if bool((counts == counts[0]).all()):
             k = int(counts[0].item())
             b_mat = uniq_b.reshape(len(u_vals), k)
-            out = self._fields.new_empty((len(u_vals), k, 256, 4))
+            out = self._fields.new_empty((len(u_vals), k, self.num_rx_ant, 4))
             u_vals_cpu = u_vals.cpu() if is_cuda else u_vals
             b_mat_cpu = b_mat.cpu() if is_cuda else b_mat
             for start in range(0, len(u_vals), 32):
@@ -210,11 +210,11 @@ class R19ExactChannel(R19Channel):
                 phase = self._unit_polar(omega * t)
                 nlos = (freq * phase[:, None]) @ rays
                 los_phase = self._unit_polar(self._home_direct_omega[u_blk] * t)
-                out[sl] = (nlos + direct * los_phase[:, None, None]).unflatten(-1, (256, 4))
-            return out.flatten(0, 1)[inv_ub].reshape(*us.shape, 256, 4)
+                out[sl] = (nlos + direct * los_phase[:, None, None]).unflatten(-1, (self.num_rx_ant, 4))
+            return out.flatten(0, 1)[inv_ub].reshape(*us.shape, self.num_rx_ant, 4)
         # Ragged band counts per UE: compute all bands only for the requested UEs.
         unique_u, inv_u = torch.unique(flat_u, return_inverse=True)
-        out = self._fields.new_empty((len(unique_u), n_bands, 256, 4))
+        out = self._fields.new_empty((len(unique_u), n_bands, self.num_rx_ant, 4))
         u_cpu = unique_u.cpu() if is_cuda else unique_u
         for start in range(0, len(unique_u), 32):
             sl = slice(start, start + 32)
@@ -232,8 +232,8 @@ class R19ExactChannel(R19Channel):
             phase = self._unit_polar(omega * t)
             nlos = (freq * phase[:, None]) @ rays
             los_phase = self._unit_polar(self._home_direct_omega[u_blk] * t)
-            out[sl] = (nlos + direct * los_phase[:, None, None]).unflatten(-1, (256, 4))
-        return out[inv_u, flat_b].reshape(*us.shape, 256, 4)
+            out[sl] = (nlos + direct * los_phase[:, None, None]).unflatten(-1, (self.num_rx_ant, 4))
+        return out[inv_u, flat_b].reshape(*us.shape, self.num_rx_ant, 4)
 
     def home(self, slot):
         if self._home_slot != slot:
@@ -249,7 +249,7 @@ class R19ExactChannel(R19Channel):
         if self._cached_slot == slot:
             return self._cached[cs, us, bs]
         if cs.numel() == 0:
-            return self._fields.new_empty((*cs.shape, 256, 4))
+            return self._fields.new_empty((*cs.shape, self.num_rx_ant, 4))
         cs, us, bs = self._normalize_indices((cs, us, bs), (21, self.users, len(self.subband_prbs)))
         if (cs == self.serving[us]).all():
             if self._home_slot == slot:
@@ -274,15 +274,15 @@ class R19ExactChannel(R19Channel):
                 c_cpu, u_cpu, b_cpu = c.cpu(), u.cpu(), b.cpu()
                 steering = self._steer_cpu[c_cpu, u_cpu].to(self.device, non_blocking=True).transpose(-1, -2)
                 los = self._direct_cpu[c_cpu[:, None], u_cpu[:, None], b_cpu].to(
-                    self.device, non_blocking=True).unflatten(-1, (256, 4))
+                    self.device, non_blocking=True).unflatten(-1, (self.num_rx_ant, 4))
             else:
                 steering = self._steer_cpu[c, u].transpose(-1, -2)
-                los = self._direct_cpu[c[:, None], u[:, None], b].unflatten(-1, (256, 4))
+                los = self._direct_cpu[c[:, None], u[:, None], b].unflatten(-1, (self.num_rx_ant, 4))
             h = (steering @ tx).unflatten(-1, (2, 2, 4)).permute(0, 2, 3, 1, 4).flatten(2, 3)
             w = self._direct_omega[c, u]
             h += self._unit_polar(w * t)[:, None, None, None] * los
             values.append(h)
-        return torch.cat(values, dim=0)[inverse, bs.flatten() % 2].reshape(*cs.shape, 256, 4)
+        return torch.cat(values, dim=0)[inverse, bs.flatten() % 2].reshape(*cs.shape, self.num_rx_ant, 4)
 
     def _prepare_beamspace(self):
         if hasattr(self, "_beam_rows"):
@@ -291,8 +291,8 @@ class R19ExactChannel(R19Channel):
         # Two small 1-D transforms provide any selected 2-D DFT bin and
         # keep the original element-domain ray bank bit-identical.
         n_sectors, n_users, n_rays = self._steer_cpu.shape[:-1]
-        self._beam_rows = self._fields.new_empty((n_sectors, n_users, 8, n_rays))
-        self._beam_cols = self._fields.new_empty((n_sectors, n_users, 16, n_rays))
+        self._beam_rows = self._fields.new_empty((n_sectors, n_users, self.rx_cols, n_rays))
+        self._beam_cols = self._fields.new_empty((n_sectors, n_users, self.rx_rows, n_rays))
         steer_flat = self._steer_cpu.flatten(0, 1)
         rows, cols = self._beam_rows.flatten(0, 1), self._beam_cols.flatten(0, 1)
         is_cuda = self.device.type == "cuda"
@@ -301,7 +301,7 @@ class R19ExactChannel(R19Channel):
             chunk = steer_flat[block]
             if is_cuda:
                 chunk = chunk.to(self.device, non_blocking=True)
-            panel = chunk.unflatten(-1, (8, 16))
+            panel = chunk.unflatten(-1, (self.rx_cols, self.rx_rows))
             rows[block] = torch.fft.fft(panel[..., :, 0].contiguous(), norm="ortho").transpose(-1, -2)
             transformed = torch.fft.fft(panel[..., 0, :].contiguous(), norm="ortho")
             # Steering was normalized at antenna zero. Remove the residual
@@ -311,7 +311,7 @@ class R19ExactChannel(R19Channel):
         los = self._direct_cpu[:, :, 0]
         if is_cuda:
             los = los.to(self.device, non_blocking=True)
-        los = los.unflatten(-1, (2, 8, 16, 4))
+        los = los.unflatten(-1, (2, self.rx_cols, self.rx_rows, 4))
         self._beam_direct = torch.fft.fft2(los, dim=(-3, -2), norm="ortho").flatten(-3, -2)
         del los
         angle = -2 * torch.pi * self._los_delays[..., None] * (self.center_hz - self.center_hz[0])
@@ -326,15 +326,15 @@ class R19ExactChannel(R19Channel):
         return torch.stack((center * step.conj()[:, None], center, center * step[:, None]), dim=2)
 
     def _selected_beams(self, cells, users, directions):
-        rows = self._beam_rows[cells[:, None], users[:, None], directions // 16]
-        cols = self._beam_cols[cells[:, None], users[:, None], directions % 16]
+        rows = self._beam_rows[cells[:, None], users[:, None], directions // self.rx_rows]
+        cols = self._beam_cols[cells[:, None], users[:, None], directions % self.rx_rows]
         index = directions[:, None, :, None].expand(-1, 2, -1, 4)
         direct = self._beam_direct[cells, users].gather(2, index).flatten(1, 2)
         return rows * cols, direct
 
     @torch.inference_mode()
     def srs_prb_links(self, cells, users, bands, slot):
-        """Element-domain CFR [link, 2 frequency groups, 3 adjacent PRBs, 256, 4].
+        """Element-domain CFR [link, 2 frequency groups, 3 adjacent PRBs, R, 4].
 
         Each three-PRB window is centered on the lower central PRB of its
         PUSCH frequency group, in increasing frequency order. The full-band
@@ -354,7 +354,7 @@ class R19ExactChannel(R19Channel):
         group = self._beam_frequency
         group_cpu = torch.arange(2, dtype=torch.long)
         t = slot * .0005
-        out = self._fields.new_empty((len(c), 2, 3, 256, 4))
+        out = self._fields.new_empty((len(c), 2, 3, self.num_rx_ant, 4))
         is_cuda = self.device.type == "cuda"
         for i in range(0, len(c), 96):
             block = slice(i, i + 96)
@@ -371,10 +371,10 @@ class R19ExactChannel(R19Channel):
                 fc = 2 * b_cpu[block, None] + group_cpu
                 steering = self._steer_cpu[cc, uc].to(self.device, non_blocking=True).transpose(-1, -2)
                 direct = self._direct_cpu[cc[:, None], uc[:, None], fc].to(
-                    self.device, non_blocking=True).unflatten(-1, (2, 128, 4))
+                    self.device, non_blocking=True).unflatten(-1, (2, self.num_directions, 4))
             else:
                 steering = self._steer_cpu[cell, user].transpose(-1, -2)
-                direct = self._direct_cpu[cell[:, None], user[:, None], f].unflatten(-1, (2, 128, 4))
+                direct = self._direct_cpu[cell[:, None], user[:, None], f].unflatten(-1, (2, self.num_directions, 4))
             freq = self._pilot_frequencies(data, step)
             fields = self._fields[cell, user]
             tx = (freq.flatten(1, 2).transpose(1, 2)[..., None] * fields[:, :, None]).flatten(-2)
@@ -417,7 +417,7 @@ class R19ExactChannel(R19Channel):
         """Selected DFT beams, [link, 2 frequency groups, 4 tones, 16 beam ports, 4 TX].
 
         Tone order is data center, then the centers of the three PRBs around
-        the representative pilot PRB. Directions index FFT bins of the 8×16
+        the representative pilot PRB. Directions index FFT bins of the spatial
         panel, with the eight selected bins for polarization 0 preceding the
         same eight for polarization 1. When data_symbol is set, data is
         evaluated at that symbol center and the pilot centers at symbol 2.
@@ -876,12 +876,12 @@ class R19ExactChannel(R19Channel):
         pilots[link,tone,4] includes transmissions overlapping this receive
         window. projection[link,tone,statistic] uses only the known local SRS.
         Linear contraction gives exactly H(f)X(f) projected over all tones,
-        without materializing the full [link,tone,256,4] channel.
+        without materializing the full [link,tone,R,4] channel.
         """
         c, u = (torch.as_tensor(v, dtype=torch.long, device=self.device) for v in (cells, users))
         freq = torch.as_tensor(frequency_hz, dtype=torch.float32, device=self.device)
         n_stat = projection.shape[-1]
-        result = pilots.new_empty((len(c), 256, n_stat))
+        result = pilots.new_empty((len(c), self.num_rx_ant, n_stat))
         if len(c) == 0:
             return result
         t = symbol_slot * .0005
@@ -910,7 +910,7 @@ class R19ExactChannel(R19Channel):
                 los = self._unit_polar(los_phase)
                 los_symbols = (pilots[block] * los[..., None]).transpose(-1, -2) @ projection[block]
                 los_ang = self._beam_direct[cell, user] @ los_symbols[:, None, :, :]
-                tot_ang = (rec_ang + los_ang).unflatten(2, (8, 16))
+                tot_ang = (rec_ang + los_ang).unflatten(2, (self.rx_cols, self.rx_rows))
                 result[block] = torch.fft.ifft2(tot_ang, dim=(2, 3), norm="ortho").flatten(1, 3)
             return result
         for i in range(0, len(c), 12):
@@ -924,7 +924,7 @@ class R19ExactChannel(R19Channel):
             fields = self._fields[cell, user].unflatten(-1, (2, 4))
             comp = (fields @ e_xp).flatten(2)
             steering = self._steer_cpu[cell, user].transpose(-1, -2)
-            direct0 = self._direct_cpu[cell, user, 0].unflatten(-1, (256, 4))
+            direct0 = self._direct_cpu[cell, user, 0].unflatten(-1, (self.num_rx_ant, 4))
             received = (steering @ comp).unflatten(-1, (2, n_stat)).transpose(1, 2).flatten(1, 2)
             # _direct[...,0] includes the LOS phase at the first stored center.
             los_phase = (self._direct_omega[cell, user, None] * t

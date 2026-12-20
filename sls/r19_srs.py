@@ -2,6 +2,7 @@
 import numpy as np
 import torch
 
+from .r19_array import rx_panel
 from .r19_srs_pilots import full_hop_filters, overlapping_noise_roots, srs_hop_resources
 
 
@@ -16,21 +17,23 @@ def estimate_sounding(observations, ls_variance):
     statistic has unit thermal variance. Magnitudes and disturbance powers
     are pooled over polarization. CFRs retain complex phase at each frequency.
     """
-    if observations.ndim != 3 or observations.shape[1] != 256 or observations.shape[2] < 8:
-        raise ValueError(f"expected observations [n, 256, >=8], got {tuple(observations.shape)}")
-    n, _, n_stat = observations.shape
+    if observations.ndim != 3 or observations.shape[2] < 8:
+        raise ValueError(f"expected observations [n, R, >=8], got {tuple(observations.shape)}")
+    n, ports, n_stat = observations.shape
+    rows, cols, _ = rx_panel(ports)
+    directions = ports // 2
     if n == 0:
         ls_var = ls_variance[:, None, :] if ls_variance.ndim == 2 else ls_variance
-        torch.broadcast_shapes((0, 128, 2), tuple(ls_var.shape))
+        torch.broadcast_shapes((0, directions, 2), tuple(ls_var.shape))
         var_dtype = torch.result_type(observations.real, ls_var)
         out_dtype = torch.result_type(observations, ls_var)
         return (
-            torch.empty((0, 2, 256, 4), dtype=out_dtype, device=observations.device),
-            torch.empty((0, 2, 128), dtype=var_dtype, device=observations.device),
+            torch.empty((0, 2, ports, 4), dtype=out_dtype, device=observations.device),
+            torch.empty((0, 2, directions), dtype=var_dtype, device=observations.device),
         )
     var_dtype = torch.result_type(observations.real, ls_variance)
     out_dtype = torch.result_type(observations, ls_variance)
-    angular = torch.fft.fft2(observations.reshape(n, 2, 8, 16, n_stat), dim=(2, 3), norm="ortho")
+    angular = torch.fft.fft2(observations.reshape(n, 2, cols, rows, n_stat), dim=(2, 3), norm="ortho")
     angular = angular.flatten(2, 3)
     raw = angular[..., :8].unflatten(-1, (2, 4))
     residual = angular[..., 8:]
@@ -38,11 +41,11 @@ def estimate_sounding(observations, ls_variance):
     if residual.shape[-1]:
         disturbance = residual.to(torch.complex128).abs().square().mean((1, 3)).clamp_min(1.)
     else:
-        disturbance = torch.ones((n, 128), dtype=torch.float64, device=observations.device)
+        disturbance = torch.ones((n, directions), dtype=torch.float64, device=observations.device)
     ls_var = (ls_variance[:, None, :] if ls_variance.ndim == 2 else ls_variance).to(torch.float64)
     variance = disturbance[:, :, None] * ls_var
     power = raw_d.abs().square().mean((1, 4))
-    # Empirical Bayes across the 128 directions of the same UE/frequency.
+    # Empirical Bayes across all directions of the same UE/frequency.
     # Eight complex LS coefficients per direction provide a noisy estimate
     # of power. Integrate over its latent SNR instead of treating a clipped
     # plug-in power as known. The noise scale remains direction-specific.
@@ -71,7 +74,7 @@ def estimate_sounding(observations, ls_variance):
     weight = torch.where(variance > 0, weight, 1.)
     uncertainty = torch.where(variance > 0, uncertainty, 0.)
     smooth = raw.to(out_dtype) * weight.to(var_dtype)[:, None, :, :, None]
-    smooth = torch.fft.ifft2(smooth.unflatten(2, (8, 16)), dim=(2, 3), norm="ortho")
+    smooth = torch.fft.ifft2(smooth.unflatten(2, (cols, rows)), dim=(2, 3), norm="ortho")
     h = smooth.flatten(1, 3).transpose(1, 2)
     if var_dtype == torch.float32 and bool((uncertainty > torch.finfo(torch.float32).max).any().item()):
         return h, uncertainty.transpose(1, 2)
@@ -135,7 +138,7 @@ class PilotSounding:
         cells, combs = rx.serving[ids], self.comb[ids]
         amplitudes = torch.as_tensor(self.amplitude[ids, bands].astype(np.float32), device=dev)
         output = torch.empty_like(truth)
-        uncertainty = truth.real.new_empty((len(ids), 2, 128))
+        uncertainty = truth.real.new_empty((len(ids), 2, truth.shape[-2] // 2))
         energy_gpu = torch.zeros((len(ids), 4), dtype=torch.float64, device=dev)
         previous_noise = {}
         batch_estimate = estimate_sounding is _DEFAULT_ESTIMATE_SOUNDING
@@ -180,7 +183,7 @@ class PilotSounding:
             selected = rx.channel.srs_projected_links(cells[dest], ids[src], tone_hz, tx[source_pos_t],
                                                       projection[dest_cells_t], slot + SRS_SYMBOL_CENTER)
             waves = selected * amplitudes[src_t, None, None]
-            received = waves.reshape(len(target), len(sources), 256, -1).sum(1)
+            received = waves.reshape(len(target), len(sources), truth.shape[-2], -1).sum(1)
             own = waves[own_pos_t]
             noise = torch.randn(received.shape, dtype=received.dtype, device=dev, generator=rx.generator)
             projected_noise = noise @ root

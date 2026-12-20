@@ -35,6 +35,7 @@ from sls.engine import (
     simulate,
     simulation_hash,
 )
+from sls.r19_array import RX_ANTENNAS, rx_panel, rx_signature
 from sls.r19_link import BandLink
 from sls.result_io import check_layout, simulation_outputs, staged_outputs
 from sls.reporting import (
@@ -99,7 +100,7 @@ def _require_bool(value, name: str) -> bool:
 
 @dataclass(frozen=True)
 class SimulationConfig:
-    """Validated configuration for the 5G NR Rel-19 256R x 4T uplink PUSCH SLS."""
+    """Validated configuration for the 5G NR Rel-19 32R/64R/128R/256R x 4T uplink PUSCH SLS."""
 
     first_seed: int = 42
     seeds: int = 1
@@ -132,6 +133,7 @@ class SimulationConfig:
     codebook_subset: str = "fullyAndPartialAndNonCoherent"
     full_power_mode: str = "full"
     ruu_mode: str = "flat"
+    num_rx_ant: int = 256
 
     def __post_init__(self):
         from sls.r19_ul_codebook import validate_codebook_config
@@ -140,6 +142,7 @@ class SimulationConfig:
         object.__setattr__(self, "seeds", _require_int(self.seeds, "seeds"))
         object.__setattr__(self, "warmup_slots", _require_int(self.warmup_slots, "warmup_slots"))
         object.__setattr__(self, "measurement_slots", _require_int(self.measurement_slots, "measurement_slots"))
+        object.__setattr__(self, "num_rx_ant", _require_int(self.num_rx_ant, "num_rx_ant"))
         object.__setattr__(self, "users_per_sector", _require_int(self.users_per_sector, "users_per_sector"))
         object.__setattr__(self, "min_mcs", _require_int(self.min_mcs, "min_mcs"))
         object.__setattr__(self, "trace_slots", _require_int(self.trace_slots, "trace_slots"))
@@ -257,6 +260,7 @@ class SimulationConfig:
         return replace(
             NETWORK,
             users_per_sector=self.users_per_sector,
+            num_rx_ant=self.num_rx_ant,
             p0_dbm=self.p0_dbm,
             alpha=self.alpha,
             max_power_dbm=self.max_power_dbm,
@@ -441,6 +445,7 @@ def _seed_signature_prefix(config: SimulationConfig, model_hash: str) -> list:
         prefix.append(f"precoding=codebook:{config.codebook_subset}:{config.full_power_mode}")
     if config.ruu_mode == "linear":
         prefix.append("ruu-mode=linear")
+    prefix.extend(rx_signature(config.num_rx_ant))
     prefix.append(power_signature(config.max_power_dbm, config.noise_figure_db))
     return prefix
 
@@ -486,7 +491,7 @@ def _configuration_record(
         outdoor_mixed_speeds=config.outdoor_mixed_speeds,
         indoor_kmh=None if config.outdoor_mixed_speeds else 3,
         outdoor_kmh=None if config.outdoor_mixed_speeds else 30,
-        bs_panel=[16, 8, 2],
+        bs_panel=list(rx_panel(config.num_rx_ant)),
         ue_ports=4,
         ranks=[1, 2, 3, 4],
         tx_power=f"open-loop PUSCH capped at {config.max_power_dbm:g} dBm",
@@ -774,7 +779,7 @@ def _install_threadsafe_home(channel) -> None:
                 omega = channel._direct_omega[channel.serving, channel._uids]
                 direct = channel._direct[channel.serving, channel._uids]
                 los = direct * torch.polar(torch.ones_like(omega), omega * (slot * 0.0005))[:, None, None]
-                tls.cache = (nlos + los).unflatten(-1, (256, 4))
+                tls.cache = (nlos + los).unflatten(-1, (-1, 4))
                 tls.slot = slot
             return tls.cache
 
@@ -789,7 +794,7 @@ def _install_threadsafe_home(channel) -> None:
                 los_angle = channel._omega[channel.serving, channel._uids, -1] * (slot * 0.0005)
                 los_phase = torch.polar(torch.ones_like(los_angle), los_angle)
                 los = channel._bank[channel.serving, channel._uids, :, -1] * los_phase[:, None, None]
-                tls.cache = (nlos + los).unflatten(-1, (256, 4))
+                tls.cache = (nlos + los).unflatten(-1, (-1, 4))
                 tls.slot = slot
             return tls.cache
 
@@ -902,6 +907,7 @@ def _run_process_modes(
                     config.srs_model,
                     only_full=config.only_full,
                     num_users=net_cfg.num_users,
+                    num_rx_ant=config.num_rx_ant,
                     dmrs_symbols=config.dmrs_symbols,
                     precoding=config.precoding,
                     codebook_subset=config.codebook_subset,
@@ -1074,6 +1080,7 @@ def _run_thread_modes(
                     config.srs_model,
                     only_full=config.only_full,
                     num_users=net_cfg.num_users,
+                    num_rx_ant=config.num_rx_ant,
                     dmrs_symbols=config.dmrs_symbols,
                     precoding=config.precoding,
                     codebook_subset=config.codebook_subset,
@@ -1496,6 +1503,8 @@ def _default_output_dir(preset_name: str | None, config: SimulationConfig, csi_s
             stem += f"_cb_{config.codebook_subset}_{config.full_power_mode}"
         if config.ruu_mode == "linear":
             stem += "_ruulin"
+    if config.num_rx_ant != 256:
+        stem += f"_{config.num_rx_ant}r"
     if csi_sweep:
         stem += "_csi_sweep"
     else:
@@ -1505,7 +1514,7 @@ def _default_output_dir(preset_name: str | None, config: SimulationConfig, csi_s
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="5G NR Rel-19 6.7 GHz UMa 256R x 4T Uplink PUSCH System-Level Simulator",
+        description="5G NR Rel-19 6.7 GHz UMa 32R/64R/128R/256R x 4T Uplink PUSCH System-Level Simulator",
     )
     parser.add_argument("--preset", choices=tuple(PRESETS), default=None, help="Named configuration preset")
     parser.add_argument("--list-presets", action="store_true", help="Print built-in presets and exit")
@@ -1558,6 +1567,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--floor-probe-ms", type=float, default=None)
     parser.add_argument("--no-floor-probe", action="store_true", help="Disable floor-probe interval gating")
     parser.add_argument("--trace-slots", type=int, default=None)
+    parser.add_argument("--num-rx-ant", type=int, choices=RX_ANTENNAS, help="BS receive ports per sector (default 256)")
     parser.add_argument("--users-per-sector", type=int, default=None)
     parser.add_argument("--first-seed", type=int, default=None)
     parser.add_argument("--seeds", type=int, default=None)
@@ -1599,7 +1609,7 @@ def _print_presets() -> None:
         prec = cfg.precoding if cfg.precoding == "svd" else f"cb:{cfg.codebook_subset}/{cfg.full_power_mode}"
         print(
             f"  {name:<14} seeds={cfg.seeds} ({cfg.first_seed}..{cfg.first_seed + cfg.seeds - 1}) "
-            f"ue/sec={cfg.users_per_sector:<2} warm={cfg.warmup_slots:<4} meas={cfg.measurement_slots:<4} "
+            f"rx={cfg.num_rx_ant}R ue/sec={cfg.users_per_sector:<2} warm={cfg.warmup_slots:<4} meas={cfg.measurement_slots:<4} "
             f"dmrs={cfg.dmrs_symbols} ruu={cfg.ruu_mode:<6} prec={prec} "
             f"mu_irc={str(cfg.mu_irc):<5} srs={cfg.srs_model:<10} env={env} traffic={'+'.join(cfg.traffic_modes)}"
         )
@@ -1640,6 +1650,7 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
         "device": args.device,
         "channel_model": args.channel_model,
         "users_per_sector": args.users_per_sector,
+        "num_rx_ant": args.num_rx_ant,
         "p0_dbm": args.p0_dbm,
         "alpha": args.alpha,
         "max_power_dbm": args.max_power_dbm,

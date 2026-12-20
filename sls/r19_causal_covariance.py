@@ -10,6 +10,8 @@ import weakref
 import numpy as np
 import torch
 
+from .r19_array import rx_panel
+
 
 _DIRECTIONS = 128
 _PORTS = 2 * _DIRECTIONS
@@ -88,21 +90,25 @@ def _as_int64_cpu(x):
     return np.asarray(x, dtype=np.int64)
 
 
-def _port_indices(directions):
+def _port_indices(directions, num_directions=_DIRECTIONS):
     # The production receiver returns all eight selected DFT directions for
     # polarization zero, followed by the same directions for polarization one.
-    return torch.cat((directions, directions + _DIRECTIONS), dim=-1)
+    return torch.cat((directions, directions + num_directions), dim=-1)
 
 
-def _matrix_indices(group, ports):
-    return ((group[:, None, None] * _PORTS + ports[:, :, None]) * _PORTS
+def _matrix_indices(group, ports, num_ports=_PORTS):
+    return ((group[:, None, None] * num_ports + ports[:, :, None]) * num_ports
             + ports[:, None, :])
 
 
 class FrozenMuCovariance:
-    def __init__(self, cells, bands, excess, exposure, prior_power, device, *, cb_version=None, source_id=None):
+    def __init__(self, cells, bands, excess, exposure, prior_power, device, *, cb_version=None, source_id=None,
+                 num_rx_ant=256):
+        rows, cols, _ = rx_panel(num_rx_ant)
         self.cells = cells
         self.bands = bands
+        self.num_rx_ant = int(num_rx_ant)
+        self.num_directions = rows * cols
         self.excess = excess
         self.exposure = exposure
         self.prior_power = prior_power
@@ -119,7 +125,7 @@ class FrozenMuCovariance:
         self._whiten_buf = None
         self._whiten_valid = None
         self._cache_size = 0
-        self._pack_single_int = (cells * bands) <= 128
+        self._pack_single_int = (cells * bands) <= 128 and self.num_directions <= 128
 
     @property
     def thermal(self):
@@ -132,8 +138,8 @@ class FrozenMuCovariance:
     def _compute_blocks_cpu(self, group_np, dirs_np):
         group = torch.from_numpy(np.ascontiguousarray(group_np, dtype=np.int64))
         dirs = torch.from_numpy(np.ascontiguousarray(dirs_np, dtype=np.int64))
-        ports = _port_indices(dirs)
-        idx = _matrix_indices(group, ports)
+        ports = _port_indices(dirs, self.num_directions)
+        idx = _matrix_indices(group, ports, self.num_rx_ant)
         matrix = self.excess[idx].permute(0, 3, 1, 2)
         mass = self.exposure[idx]
         matrix = matrix / (1.0 + mass[:, None])
@@ -175,11 +181,14 @@ class FrozenMuCovariance:
     def _ensure_canon_slots(self, group_np, sorted_dirs_np):
         """Populate canonical (sorted-direction) cache on CPU and return int64 slot array."""
         n = len(group_np)
-        dir_key = (sorted_dirs_np << _DIR_SHIFTS).sum(axis=1)
-        if self._pack_single_int:
-            keys = ((group_np << 56) | dir_key).tolist()
+        if self.num_directions <= 128:
+            dir_key = (sorted_dirs_np << _DIR_SHIFTS).sum(axis=1)
+            if self._pack_single_int:
+                keys = ((group_np << 56) | dir_key).tolist()
+            else:
+                keys = list(zip(group_np.tolist(), dir_key.tolist()))
         else:
-            keys = list(zip(group_np.tolist(), dir_key.tolist()))
+            keys = list(zip(group_np.tolist(), map(tuple, sorted_dirs_np.tolist())))
 
         cache = self._cache
         slots = np.empty(n, dtype=np.int64)
@@ -335,7 +344,7 @@ class FrozenMuCovariance:
                 raise ValueError("Pass one cell, band and eight receive directions per candidate")
             if (np.any((cells_np < 0) | (cells_np >= self.cells))
                     or np.any((bands_np < 0) | (bands_np >= self.bands))
-                    or np.any((dirs_np < 0) | (dirs_np >= _DIRECTIONS))
+                    or np.any((dirs_np < 0) | (dirs_np >= self.num_directions))
                     or np.any(np.diff(np.sort(dirs_np, axis=-1), axis=-1) == 0)):
                 raise ValueError("Expected valid cell and band indices and distinct receive directions")
         return self._lookup_unchecked(cells_np, bands_np, dirs_np)
@@ -370,9 +379,10 @@ class CausalMuCovariance:
     Each entry uses the exposure of that pair. Direction powers shrink toward
     the mean observed excess power of the same sector, band and frequency.
     """
-    def __init__(self, cells, bands, device, *, half_life_slots=160):
+    def __init__(self, cells, bands, device, *, half_life_slots=160, num_rx_ant=256):
         cells = _strict_int_value(cells, "cells")
         bands = _strict_int_value(bands, "bands")
+        rows, cols, _ = rx_panel(num_rx_ant)
         if (isinstance(half_life_slots, (bool, np.bool_))
                 or not isinstance(half_life_slots, (int, float, np.number))
                 or not math.isfinite(float(half_life_slots))
@@ -381,14 +391,17 @@ class CausalMuCovariance:
         if cells < 1 or bands < 1:
             raise ValueError("A positive number of cells, bands and a positive covariance half-life are required")
         self.cells, self.bands, self.device = cells, bands, torch.device(device)
+        self.num_rx_ant = int(num_rx_ant)
+        self.num_directions = rows * cols
         self.half_life_slots = float(half_life_slots)
         self._epoch = self._last_slot = self._forecast_slot = -1
         n_groups = self.cells * self.bands
+        ports = self.num_rx_ant
         # Keep covariance history on CPU (AVX-512 FP64 solves + zero GPU VRAM).
-        self._mass = torch.zeros(n_groups * _PORTS * _PORTS, dtype=torch.float32)
-        self._sum = torch.zeros((n_groups * _PORTS * _PORTS, 2), dtype=torch.complex64)
-        self._diag_mass = torch.zeros((n_groups, _PORTS), dtype=torch.float32)
-        self._diag_energy = torch.zeros((n_groups, _PORTS, 2), dtype=torch.float32)
+        self._mass = torch.zeros(n_groups * ports * ports, dtype=torch.float32)
+        self._sum = torch.zeros((n_groups * ports * ports, 2), dtype=torch.complex64)
+        self._diag_mass = torch.zeros((n_groups, ports), dtype=torch.float32)
+        self._diag_energy = torch.zeros((n_groups, ports, 2), dtype=torch.float32)
         self._eye16 = torch.eye(16, dtype=torch.complex64)
         self._seen = np.zeros(n_groups, dtype=bool)
         self._obs_version = np.zeros((self.cells, self.bands), dtype=np.int64)
@@ -431,7 +444,7 @@ class CausalMuCovariance:
         if (np.any(bands < 0) or np.any(bands >= self.bands)
                 or np.any(cells < 0) or np.any(cells >= self.cells)
                 or np.any(group < 0) or np.any(group >= self._seen.size)
-                or np.any(directions < 0) or np.any(directions >= _DIRECTIONS)
+                or np.any(directions < 0) or np.any(directions >= self.num_directions)
                 or np.any(np.diff(np.sort(directions, axis=-1), axis=-1) == 0)
                 or len(np.unique(group)) != len(group)):
             raise ValueError("An observation requires distinct valid directions and unique cell/band indices")
@@ -454,10 +467,10 @@ class CausalMuCovariance:
             raise ValueError("PUSCH covariance observations must be finite")
         group_ids = torch.from_numpy(np.ascontiguousarray(group, dtype=np.int64))
         dirs = torch.from_numpy(np.ascontiguousarray(directions, dtype=np.int64))
-        ports = _port_indices(dirs)
+        ports = _port_indices(dirs, self.num_directions)
         scatter = cov - self._eye16
         weight = self._weight(slot)
-        idx = _matrix_indices(group_ids, ports)
+        idx = _matrix_indices(group_ids, ports, self.num_rx_ant)
         self._sum[idx] += weight * scatter.permute(0, 2, 3, 1)
         self._mass[idx] += weight
         self._diag_mass[group_ids[:, None], ports] += weight
@@ -490,6 +503,7 @@ class CausalMuCovariance:
             return FrozenMuCovariance(
                 self.cells, self.bands, None, None, None, self.device,
                 cb_version=self._snap_cb_version, source_id=self._source_id,
+                num_rx_ant=self.num_rx_ant,
             )
         # One equivalent thermal-only matrix regularizes the pooled prior.
         prior = self._weight(slot)
@@ -509,6 +523,7 @@ class CausalMuCovariance:
         frozen = FrozenMuCovariance(
             self.cells, self.bands, sum_buf, mass_buf, prior_power, self.device,
             cb_version=self._snap_cb_version, source_id=self._source_id,
+            num_rx_ant=self.num_rx_ant,
         )
         ref = weakref.ref(frozen)
         if pool_idx >= 0:

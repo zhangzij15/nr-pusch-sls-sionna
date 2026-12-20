@@ -2,9 +2,9 @@
 
 # CLI 与 Python API 实用手册
 
-这份手册面向日常跑实验和二次开发的读者：先介绍**环境安装**与**直接可复制的常用命令**，再用大白话讲清**最常调整的核心开关**与**内置预设**，最后附上**全部 48 个命令行参数**、**Python 编程接口**以及**输出文件格式说明**。所有字段与默认值均严格对齐 [`sls/api.py`](../sls/api.py)、[`sls/reporting.py`](../sls/reporting.py) 与 [`sls/engine.py`](../sls/engine.py)。
+这份手册面向日常跑实验和二次开发的读者：先介绍**环境安装**与**直接可复制的常用命令**，再用大白话讲清**最常调整的核心开关**与**内置预设**，最后附上**全部 49 个命令行参数**、**Python 编程接口**以及**输出文件格式说明**。所有字段与默认值均严格对齐 [`sls/api.py`](../sls/api.py)、[`sls/reporting.py`](../sls/reporting.py) 与 [`sls/engine.py`](../sls/engine.py)。
 
-**目录**：[1. 安装与常用命令速查](#1-安装与常用命令速查) · [2. 核心开关白话解释](#2-核心开关白话解释) · [3. 内置预设对照表](#3-内置预设对照表) · [4. 完整 CLI 参数手册（48 项）](#4-完整-cli-参数手册48-项) · [5. Python 编程接口](#5-python-编程接口) · [6. 输出目录、断点续跑与导出数据格式](#6-输出目录断点续跑与导出数据格式)
+**目录**：[1. 安装与常用命令速查](#1-安装与常用命令速查) · [2. 核心开关白话解释](#2-核心开关白话解释) · [3. 内置预设对照表](#3-内置预设对照表) · [4. 完整 CLI 参数手册（49 项）](#4-完整-cli-参数手册49-项) · [5. Python 编程接口](#5-python-编程接口) · [6. 输出目录、断点续跑与导出数据格式](#6-输出目录断点续跑与导出数据格式)
 
 ---
 
@@ -33,6 +33,7 @@ pusch-sls [OPTIONS]          # 执行 `pip install -e .` 安装后可用
 | 我想做什么 | 场景与规模 | 直接复制就能跑的命令 |
 | :--- | :--- | :--- |
 | **冒烟验证**（检查环境是否装好） | 1 种子、42 UE、`10 + 20` 时隙 | `python run_pusch_sls.py --preset smoke --output results/smoke_demo` |
+| **试跑 64R** | 每扇区 8 行 × 4 列 × 2 极化 | `python run_pusch_sls.py --preset smoke --num-rx-ant 64` |
 | **小规模快速 4 工况对比**（看趋势） | 2 种子、84 UE、`200 + 400` 时隙 | `python run_pusch_sls.py --preset quick --csi-sweep --output results/quick_4mode` |
 | **单种子高保真全网试跑**（抽查细节） | 1 种子、210 UE、双符号 DMRS + 码本 | `python run_pusch_sls.py --preset high_fidelity --seeds 1 --csi-sweep --output results/hifi_1seed` |
 | **复现 10 种子经典 SVD 基线**（4 工况） | 10 种子、210 UE、单符号 DMRS + SVD | `python run_pusch_sls.py --preset outdoor_4mode --csi-sweep --workers 2 --output results/outdoor_4mode_full --resume` |
@@ -55,10 +56,11 @@ pusch-sls [OPTIONS]          # 执行 `pip install -e .` 安装后可用
 
 ## 2. 核心开关白话解释
 
-命令行共有 48 个开关，但日常 90% 的实验只需要关注下面这 7 组核心参数。先看懂它们各自管什么，再按需查阅后文的完整参数手册：
+命令行共有 49 个开关，但常用的有下面这 8 组参数。先看懂它们各自管什么，再按需查阅后文的完整参数手册：
 
 | 核心开关 | 可选值 | 一句话大白话解释 | 怎么选？ |
 | :--- | :--- | :--- | :--- |
+| `--num-rx-ant` | `32` / `64` / `128` / `256` | 每扇区的接收端口总数，已包含两个极化。手机始终为 4T。 | 默认 256R。对比不同阵面时固定种子，分别保存结果。 |
 | `--srs-csi` / `--dmrs-csi` | `ice` / `rce` | **`ice` = 理想已知信道**（假设基站零误差知道真实无线信道）；**`rce` = 真实导频估计**（基站只能从带噪声与邻区干扰的参考信号里现场估测）。`--srs-csi` 控制“探路排班”阶段，`--dmrs-csi` 控制“收包解调”阶段。 | 想一次性测齐 4 种组合直接加 `--csi-sweep`；只想单独跑某一种就分别指定这两个参数。 |
 | `--dmrs-symbols` | `1` / `2` | 每个时隙花 **1 个还是 2 个符号**来放解调导频。`1` 符号开销更低（每 PRB 留 156 RE 传数据，同频最多 **2 部手机**共享）；`2` 符号多占一点导频资源（每 PRB 留 144 RE），但正交端口翻倍（同频最多 **4 部手机**同时发）且干扰估计样本更多。 | 经典基线用 `1`；贴近高负荷多用户高保真场景用 `2`（`high_fidelity` 预设默认 `2`）。 |
 | `--ruu-mode` | `flat` / `linear` | 基站从导频残差估算外部干扰协方差 `R_uu` 时的去自信号方式。**`flat`** 假设相邻子载波信道平坦；**`linear`** 会额外扣掉频域上的线性斜坡，防止宽带频选信道把自家信号误当成干扰抑制掉。 | 经典基线用 `flat`；高保真宽带色散场景推荐 `linear`（`high_fidelity` 默认 `linear`）。 |
@@ -85,9 +87,9 @@ pusch-sls [OPTIONS]          # 执行 `pip install -e .` 安装后可用
 
 ---
 
-## 4. 完整 CLI 参数手册（48 项）
+## 4. 完整 CLI 参数手册（49 项）
 
-下面 5 张表收录了 [`sls/api.py`](../sls/api.py) `build_arg_parser()` 定义的全部 **48 个**命令行开关（含 `--flag` / `--no-flag` 成对布尔开关）。括号中标注了未选预设时 `SimulationConfig` 的默认值。
+下面 5 张表收录了 [`sls/api.py`](../sls/api.py) `build_arg_parser()` 定义的全部 **49 个**命令行开关（含 `--flag` / `--no-flag` 成对布尔开关）。括号中标注了未选预设时 `SimulationConfig` 的默认值。
 
 ### 4.1 预设与扫描模式（5 项）
 
@@ -129,10 +131,11 @@ pusch-sls [OPTIONS]          # 执行 `pip install -e .` 安装后可用
 | `--no-floor-probe` | 开关 | 关闭探针周期门控（不可与 `--floor-probe-ms` 同时传入） |
 | `--trace-slots` | int | 诊断轨迹记录的时隙长度（默认 `2000`，传 `0` 关闭；非零时与 `warmup_slots` 均须为 `5` 的倍数） |
 
-### 4.4 规模、随机种子与功控（9 项）
+### 4.4 规模、随机种子与功控（10 项）
 
 | 参数 | 类型 / 可选值 | 说明 |
 | :--- | :--- | :--- |
+| `--num-rx-ant` | int | 每扇区接收端口数。可选 `32`、`64`、`128`、`256`，默认 `256`。详见[阵面定义](physical_models.md)。 |
 | `--users-per-sector` | int | 每个扇区的平均手机数（默认 `10`，21 扇区全网总手机数 = `21 × users_per_sector`） |
 | `--first-seed` | int | 起始随机种子编号（`uint64` 非负整数，默认 `42`） |
 | `--seeds` | int | 连续仿真的独立随机种子个数（`>= 1`，默认 `1`） |
@@ -175,6 +178,7 @@ pusch-sls [OPTIONS]          # 执行 `pip install -e .` 安装后可用
 ### 5.1 `SimulationConfig` 配置类与校验规则
 
 `SimulationConfig` 是不可变配置对象（`@dataclass(frozen=True)`），提供以下常用属性与方法：
+- `cfg.num_rx_ant` 指定每扇区接收端口数，例如 `preset_config("smoke", num_rx_ant=64)`。
 - `cfg.only_full -> bool`：是否仅运行 `("full_buffer",)`；
 - `cfg.seed_range -> range`：待仿真的连续种子区间；
 - `cfg.probe_slots -> int | None`：将 `floor_probe_ms` 按 $`\lceil \text{floor\_probe\_ms} / 0.5 \rceil`$ 换算为时隙数；
@@ -194,7 +198,7 @@ pusch-sls [OPTIONS]          # 执行 `pip install -e .` 安装后可用
 > - `trace_slots > 0` 时，`trace_slots` 和 `warmup_slots` 均须为 TDD 周期 `5` 的整数倍。
 
 <details>
-<summary>展开查看 <code>SimulationConfig</code> 全部 31 个字段与默认值</summary>
+<summary>展开查看 <code>SimulationConfig</code> 全部 32 个字段与默认值</summary>
 
 | 字段 | 默认值 | 字段 | 默认值 |
 | :--- | :--- | :--- | :--- |
@@ -213,7 +217,7 @@ pusch-sls [OPTIONS]          # 执行 `pip install -e .` 安装后可用
 | `traffic_modes` | `("full_buffer",)` | `trace_slots` | `2000` |
 | `dmrs_symbols` | `1` | `precoding` | `"svd"` |
 | `codebook_subset` | `"fullyAndPartialAndNonCoherent"` | `full_power_mode` | `"full"` |
-| `ruu_mode` | `"flat"` | | |
+| `ruu_mode` | `"flat"` | `num_rx_ant` | `256` |
 
 </details>
 
@@ -281,6 +285,8 @@ if __name__ == "__main__":
 ---
 
 ## 6. 输出目录、断点续跑与导出数据格式
+
+未指定 `--output` 时，32R、64R、128R 的目录名分别带有 `_32r`、`_64r`、`_128r`，256R 沿用原目录名。仿真配置里的 `network.num_rx_ant` 记录接收端口总数，`bs_panel` 按行、列、极化记录阵面。例如 64R 对应 `[8, 4, 2]`。更换阵面后会重新计算，汇总报告会检查各个种子的阵面是否一致。
 
 ### 6.1 跑完后文件夹里有什么？
 

@@ -3,10 +3,12 @@ import numpy as np
 import torch
 from scipy.special import j0
 
+from .r19_array import rx_panel
 from .r19_srs import SRS_SYMBOL_CENTER
 
 
 _OLDER_4 = np.array([[(state >> j) & 1 != 0 for j in range(4)] for state in range(16)], dtype=bool)
+
 
 # A group's alternative rank choices can reuse its SRS samples. Each distinct
 # (owner, rank, layer) must retain its own response, also for rank 3 + rank 1.
@@ -35,8 +37,8 @@ _CB_PAIR_22 = torch.tensor([[1, 2, 4, 5], [7, 8, 4, 5], [1, 2, 10, 11], [7, 8, 1
 def select_directions(first, second=None, paired=None):
     """Return the eight production DFT directions for each proposed solo/pair grant."""
     first = np.asarray(first)
-    if first.ndim != 2 or first.shape[1] != 128:
-        raise ValueError("expected 128 DFT-direction powers per user")
+    if first.ndim != 2 or first.shape[1] < 8:
+        raise ValueError("expected at least 8 DFT-direction powers per user")
     # Float64 and a stable ordering preserve the operations and tie breaks of
     # the physical receiver. Shared top-four directions get the bonus once.
     score = first.astype(np.float64)
@@ -59,6 +61,9 @@ def select_directions(first, second=None, paired=None):
 
 def group_directions(powers, inverse, n_groups):
     """Pack occupied cell-band groups for the identical physical direction rule."""
+    powers = np.asarray(powers)
+    if powers.ndim != 2 or powers.shape[1] < 8:
+        raise ValueError("expected at least 8 DFT-direction powers per user")
     inverse = np.asarray(inverse)
     count = np.bincount(inverse, minlength=n_groups)
     if len(count) != n_groups or np.any((count < 1) | (count > 4)):
@@ -252,7 +257,13 @@ class MatchedPrediction:
     at publication so the scheduler can cache scores until epoch changes.
     """
     def __init__(self, serving, band_prbs, device, *, dmrs_csi="ice", speed_kmh=None, carrier_hz=6.7e9,
-                 dmrs_symbols=1):
+                 dmrs_symbols=1, num_rx_ant=256):
+        rows, cols, _ = rx_panel(num_rx_ant)
+        self.num_rx_ant = int(num_rx_ant)
+        self.num_directions = rows * cols
+        self.panel_rows = rows
+        self.panel_cols = cols
+        self._dft_shape = (2, cols, rows)
         if isinstance(serving, torch.Tensor):
             if serving.dtype == torch.bool or serving.is_complex():
                 raise ValueError("serving must contain non-negative integer sector indices")
@@ -281,14 +292,14 @@ class MatchedPrediction:
         shape = (len(self.serving), len(bands_raw))
         self.last_report = np.full(shape, -1, dtype=np.int64)
         self.user_epoch = np.zeros(shape, dtype=np.int64)
-        self.power = np.zeros((*shape, 128), dtype=np.float32)
+        self.power = np.zeros((*shape, self.num_directions), dtype=np.float32)
         self.top4 = np.zeros((*shape, 4), dtype=np.intp)
         self.solo_dirs = np.zeros((*shape, 8), dtype=np.intp)
         self._dirs_valid = np.zeros(shape, dtype=bool)
         # Keep response banks and FP64 MMSE solves on CPU (AVX-512 FP64 + zero GPU VRAM).
         # Direction is indexed before frequency and polarization to gather
         # just the eight required bins per candidate.
-        self.response = torch.empty((*shape, 128, 2, 2, 4), dtype=torch.complex64)
+        self.response = torch.empty((*shape, self.num_directions, 2, 2, 4), dtype=torch.complex64)
         self._eye4 = torch.eye(4, dtype=torch.complex128)
         self._eye16 = torch.eye(16, dtype=torch.complex128)
         self._older_4_t = torch.as_tensor(_OLDER_4)
@@ -315,7 +326,7 @@ class MatchedPrediction:
         self.coherence = np.ones(shape, dtype=np.float32)
         self.age_epoch = 0
         if self.use_aging:
-            self.last_cfr = torch.empty((*shape, 2, 256, 4), dtype=torch.complex64)
+            self.last_cfr = torch.empty((*shape, 2, self.num_rx_ant, 4), dtype=torch.complex64)
             self.prior_cfr = torch.empty_like(self.last_cfr)
             self.alternate_response = torch.empty_like(self.response)
         self.epoch = 0
@@ -345,7 +356,7 @@ class MatchedPrediction:
     def publish(self, ids, bands, h, beams, beam_energy, prb_w_over_noise, slot, *, covariance, rank_beams=None):
         """Publish local estimated H, actual TX eigenbasis (or per-rank TPMI beams) and PUSCH PRB/thermal ratio.
 
-        h is [UE,2,256,4]; beams is [UE,4,4]; optional rank_beams is [UE,4,4,4].
+        h is [UE,2,num_rx_ant,4]; beams is [UE,4,4]; optional rank_beams is [UE,4,4,4].
         covariance.lookup(cells,bands,directions) returns [candidates,2,16,16]
         in thermal-noise units, with polarization 0's eight directions preceding
         polarization 1's.
@@ -354,10 +365,20 @@ class MatchedPrediction:
         n_users, n_bands = self.last_report.shape
         ids = _strict_index_1d(ids, n_users, "ids")
         bands = _strict_index_1d(bands, n_bands, "bands")
-        if ids.shape != bands.shape or h.shape != (len(ids), 2, 256, 4):
-            raise ValueError("provide two local 256-by-4 channel estimates for every report")
+        if ids.shape != bands.shape or h.shape != (len(ids), 2, self.num_rx_ant, 4):
+            raise ValueError(f"provide two local {self.num_rx_ant}-by-4 channel estimates for every report")
+        p = (beam_energy.detach().to(device="cpu", dtype=torch.float32).numpy()
+             if isinstance(beam_energy, torch.Tensor)
+             else np.asarray(beam_energy, dtype=np.float32))
+        if p.shape != (len(ids), self.num_directions):
+            raise ValueError(f"expected {self.num_directions} DFT-direction powers for every report")
         if covariance is None:
             raise ValueError("publishing a forecast requires a frozen pre-grant covariance")
+        cov_rx = getattr(covariance, "num_rx_ant", None)
+        if cov_rx is not None and int(cov_rx) != self.num_rx_ant:
+            raise ValueError(
+                f"covariance num_rx_ant ({cov_rx}) does not match predictor num_rx_ant ({self.num_rx_ant})"
+            )
         if np.any(self.last_report[ids, bands] > slot):
             raise ValueError("cannot overwrite a released SRS with an older one")
         uses_rank_beams = rank_beams is not None
@@ -372,7 +393,7 @@ class MatchedPrediction:
                 raise ValueError(f"rank_beams must have shape [{len(ids)}, 4, 4, 4], got {tuple(rb.shape)}")
             if self.rank_response is None:
                 shape = self.last_report.shape
-                self.rank_response = torch.empty((*shape, 4, 128, 2, 2, 4), dtype=torch.complex64)
+                self.rank_response = torch.empty((*shape, 4, self.num_directions, 2, 2, 4), dtype=torch.complex64)
                 if self.use_aging:
                     self.alternate_rank_response = torch.empty_like(self.rank_response)
         self._rank_mode = uses_rank_beams
@@ -388,9 +409,11 @@ class MatchedPrediction:
         if uses_rank_beams:
             def precoded_rank_response(cfr):
                 scaled = cfr * ratio.sqrt()[:, None, None, None]
-                transformed = torch.fft.fft2(scaled.unflatten(-2, (2, 8, 16)), dim=(-3, -2), norm="ortho")
-                basis = transformed.flatten(-3, -2).permute(0, 3, 1, 2, 4).reshape(len(cfr), 1, 512, 4)
-                return (basis @ rb).reshape(len(cfr), 4, 128, 2, 2, 4)
+                transformed = torch.fft.fft2(scaled.unflatten(-2, self._dft_shape), dim=(-3, -2), norm="ortho")
+                basis = transformed.flatten(-3, -2).permute(0, 3, 1, 2, 4).reshape(
+                    len(cfr), 1, self.num_directions * 4, 4
+                )
+                return (basis @ rb).reshape(len(cfr), 4, self.num_directions, 2, 2, 4)
 
             if self.use_aging:
                 previous_slot = self.last_report[ids, bands]
@@ -421,7 +444,7 @@ class MatchedPrediction:
 
             def precoded_response(cfr):
                 response = (cfr @ b_cpu[:, None]) * ratio.sqrt()[:, None, None, None]
-                transformed = torch.fft.fft2(response.unflatten(-2, (2, 8, 16)), dim=(-3, -2), norm="ortho")
+                transformed = torch.fft.fft2(response.unflatten(-2, self._dft_shape), dim=(-3, -2), norm="ortho")
                 return transformed.flatten(-3, -2).permute(0, 3, 1, 2, 4)
 
             if self.use_aging:
@@ -447,7 +470,6 @@ class MatchedPrediction:
                 self.alternate_response[idx, band] = precoded_response(earlier)
                 self.last_cfr[idx, band] = h
             self.response[idx, band] = precoded_response(h)
-        p = np.asarray(beam_energy, dtype=np.float32)
         self.power[ids, bands] = p
         if len(ids):
             top4 = np.argsort(-p, axis=-1, kind="stable")[:, :4]

@@ -1,4 +1,4 @@
-"""Core 5G NR Rel-19 6.7 GHz UMa 256R x 4T uplink PUSCH simulation engine."""
+"""Core 5G NR Rel-19 6.7 GHz UMa multi-antenna uplink PUSCH simulation engine."""
 
 from collections import Counter, deque
 from dataclasses import replace
@@ -15,6 +15,7 @@ import torch
 from sls.config import SimConfig
 from sls.harq import HarqManager, _serving_sector_array
 from sls.link_adapt import LinkResult
+from sls.r19_array import channel_rx_ant, recorded_rx_ant
 from sls.traffic import FTP3Traffic, FullBufferSource
 
 
@@ -106,6 +107,7 @@ def resumable_seed(
     *,
     only_full=True,
     num_users=None,
+    num_rx_ant=256,
     dmrs_symbols=1,
     precoding="svd",
     codebook_subset="fullyAndPartialAndNonCoherent",
@@ -117,6 +119,8 @@ def resumable_seed(
 
     try:
         row = read_seed(path)
+        if recorded_rx_ant({}, row) != num_rx_ant:
+            return None
     except (FileNotFoundError, ValueError):
         return None
     if "payload_sha256" not in row:
@@ -793,6 +797,7 @@ def draw_channel(seed, device, channel_model, network, outdoor_only, outdoor_mix
         device=device,
         subband_prbs=FREQUENCIES,
         users_per_sector=network.users_per_sector,
+        num_rx_ant=network.num_rx_ant,
         outdoor_only=outdoor_only,
         outdoor_mixed_speeds=outdoor_mixed_speeds,
     )
@@ -801,7 +806,11 @@ def draw_channel(seed, device, channel_model, network, outdoor_only, outdoor_mix
 def drop_fingerprint(channel):
     """Hash drop geometry, velocities, large-scale coupling and a time-zero CFR sample."""
     digest = hashlib.sha256()
-    for values in (*channel.topology[:6], channel.coupling_loss_db, channel.home(0)[::10, 0, ::16]):
+    # Sample eight positions per polarization. Preserve the 256R archive fingerprint.
+    ports = channel_rx_ant(channel)
+    if ports != 256:
+        digest.update(f"rx={ports}".encode("ascii"))
+    for values in (*channel.topology[:6], channel.coupling_loss_db, channel.home(0)[::10, 0, ::ports // 16]):
         digest.update(np.ascontiguousarray(as_numpy(values)).tobytes())
     return digest.hexdigest()
 
@@ -890,6 +899,8 @@ def simulate(
         and rank_policy == "capacity"
     ):
         raise ValueError("Two DMRS symbols require receiver-matched MU with physical Type-1 DMRS and exact propagation")
+    if channel is not None and channel_rx_ant(channel) != network.num_rx_ant:
+        raise ValueError("Channel num_rx_ant does not match the network configuration")
     if channel is None:
         channel = draw_channel(seed, device, channel_model, network, outdoor_only, outdoor_mixed_speeds)
     knobs = {} if rank_policy == "capacity" else dict(rank_policy=rank_policy, link=link)
@@ -1017,6 +1028,7 @@ def simulation_hash(
     pkg_dir = Path(__file__).resolve().parent
     core_files = (
         "engine.py",
+        "r19_array.py",
         "r19_link.py",
         "r19_receiver.py",
         "r19_dmrs.py",

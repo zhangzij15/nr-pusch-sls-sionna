@@ -10,7 +10,7 @@
 
 ## 1. 一句话看懂整个系统
 
-`nr-pusch-sls-sionna` 是一个 **5G 手机上传数据（上行 PUSCH）的“虚拟城市网络”仿真器**：它在电脑里搭建出 7 座基站、21 个扇区（每扇区 256 根接收天线、覆盖 100 MHz 带宽）和最多 210 部 4 天线手机，按每半毫秒（1 个时隙）真实模拟信号在楼宇间的多径反射、手机探路、基站排班、256 根天线联合收信与出错重传。
+`nr-pusch-sls-sionna` 是一个 **5G 手机上传数据（上行 PUSCH）的“虚拟城市网络”仿真器**：它在电脑里搭建出 7 座基站、21 个扇区（每扇区可选 32R、64R、128R 或 256R、覆盖 100 MHz 带宽）和最多 210 部 4 天线手机，按每半毫秒（1 个时隙）真实模拟信号在楼宇间的多径反射、手机探路、基站排班、多天线联合收信与出错重传。
 
 它的核心目标是公平测出**“假设基站完美知道信道（理想估计 ICE）”与“只能靠真实导频去猜信道（真实估计 RCE）”之间到底差多少吞吐量**，同时支持从经典理论基线（宽带 SVD + 单符号 DM-RS）一键切换到贴近商用 5G 终端的高保真模式（3GPP 4T 码本 + 双符号 DM-RS + 抗色散干扰估计）。底层张量计算既支持在 NVIDIA CUDA GPU 上运行，也完整兼容纯 CPU 环境。
 
@@ -35,7 +35,7 @@
 2. **排班（MU-MIMO 调度器）**
    到了上行时隙 `U`，基站先冻结“历史干扰账本”和已到期的探路报告，再按**比例公平（PF）**原则给全扇区手机排班：决定这一毫秒把 5 个频段分别分给哪几部手机、要不要让多部手机挤在同一个频段同时发（单符号 DMRS 最多 2 部手机配对，双符号 DMRS 最多 4 部手机共享），并结合信道老化预测与外环余量（OLLA）决定每部手机用多快的编码速率（MCS 0–28）。
 3. **收信拆包（物理层联合接收）**
-   手机按排班把业务数据和“解调参考信号（DMRS）”一起发向基站。基站把 256 根天线收到的混合信号先压缩到最关键的 **16 个波束方向**（减少噪声与计算量，保留绝大部分能量），先用 DMRS 估计每个手机当前的有效信道和来自周边小区的干扰形态（干扰协方差 `R_uu`），再通过**联合抗干扰接收机（MMSE-IRC）**把混在一起的多个手机信号分开，换算成贴合真实译码器的软判决等效信噪比（SINR）与误块率（BLER）。
+   手机按排班把业务数据和“解调参考信号（DMRS）”一起发向基站。基站从接收阵列中选出 **8 个波束方向，每个方向保留两个极化，共 16 维**，先用 DMRS 估计每个手机当前的有效信道和来自周边小区的干扰形态（干扰协方差 `R_uu`），再通过**联合抗干扰接收机（MMSE-IRC）**把混在一起的多个手机信号分开，换算成贴合真实译码器的软判决等效信噪比（SINR）与误块率（BLER）。
 4. **记账与重传（HARQ 与吞吐统计）**
    根据误块率判定每个数据包是否成功：收对了就把有效比特计入该手机的吞吐量；收错了就把数据包放进 **4 进程异步重传队列（HARQ）**，等下次重传时把新旧两次能量叠加（Chase 合并）以提高成功率。同时把成功/失败回执（ACK/NACK）反馈给外环速率控制（OLLA）微调下次的余量，并在解调完成后把本时隙测到的干扰写回历史账本，供未来时隙参考。
 
@@ -54,13 +54,13 @@ flowchart TD
     end
 
     subgraph S1["第 1 步：探路（特殊时隙 S）"]
-        SRS_RX["5 跳 Comb-2 4 端口 SRS 导频观测与 128 维波束去噪估计"]
+        SRS_RX["5 跳 Comb-2 4 端口 SRS 导频观测与 波束去噪估计"]
         SRS_Q["延迟发布队列（至少间隔 6 时隙后调度器才可见）"]
         SRS_RX --> SRS_Q
     end
 
     subgraph S2["第 2 步：排班（上行时隙 U · 调度前）"]
-        COV_SNAP["冻结 256 维历史干扰账本并提取候选 16x16 干扰协方差"]
+        COV_SNAP["冻结 全阵列历史干扰账本并提取候选 16x16 干扰协方差"]
         PRED["结合多普勒老化预测单用户（1-4 层）与多用户共享 SINR"]
         SCH["比例公平排班（1-4 UE 共享）+ 6/7 上下文 OLLA 选 MCS + 预留重传"]
         COV_SNAP --> PRED
@@ -113,7 +113,7 @@ sequenceDiagram
 
     Note over CLK,SRS: 特殊时隙 S (slot % 5 == 3, symbol 13)
     CLK->>SRS: 触发错峰 5 跳 Comb-2 4 端口 SRS 探路
-    SRS-->>SRS: 全跳 LS + 128 维波束经验贝叶斯估计 + 预编码器
+    SRS-->>SRS: 全跳 LS + 波束经验贝叶斯估计 + 预编码器
     SRS->>SRS: 进入延迟发布队列 (release_slot >= slot + 6)
 
     Note over CLK,AUD: 上行时隙 U (slot % 5 == 4)
@@ -128,7 +128,7 @@ sequenceDiagram
     PHY->>SCH: 回报 ACK/NACK（2 个上行时隙后生效）
     PHY->>COV: observe(slot, Ruu_hat - I)（仅在 PUSCH 解码后写入）
     opt "每 160 时隙抽检一次 (slot % 160 == 4)"
-        PHY-->>AUD: 校验 256R/16D 阶梯与容量上界（零反馈）
+        PHY-->>AUD: 对照全阵列与 16 维接收结果并检查容量上界（零反馈）
     end
 ```
 
@@ -150,7 +150,7 @@ sequenceDiagram
 
 ## 5. 代码模块地图（文件 → 白话职责）
 
-整个仓库的 `sls/` 核心代码共 **34 个 Python 文件**、1 个根目录启动脚本、1 个标定脚本（[`tools/calibrate_r19_edge_bler.py`](../tools/calibrate_r19_edge_bler.py)）和 **4 份**误块率校准数据表。按职责分成 5 组，每一行用一句大白话讲清它是干什么的：
+整个仓库的 `sls/` 核心代码共 **35 个 Python 文件**、1 个根目录启动脚本、1 个标定脚本（[`tools/calibrate_r19_edge_bler.py`](../tools/calibrate_r19_edge_bler.py)）和 **4 份**误块率校准数据表。按职责分成 5 组，每一行用一句大白话讲清它是干什么的：
 
 ### 5.1 入口、并发编排与自动出报告（7 个文件）
 
@@ -164,12 +164,13 @@ sequenceDiagram
 | [`sls/result_io.py`](../sls/result_io.py) | 检查结果文件的数据格式，隔离参数不同的实验，并在文件替换失败时恢复原文件。 |
 | [`sls/reporting.py`](../sls/reporting.py) | 跑完后自动算吞吐量分位数、做 4 模式配对置信区间检验、保存 CSV/JSON 并画出 CDF 曲线图。 |
 
-### 5.2 物理信道、无线网络与 3GPP 标准导频/码本（7 个文件）
+### 5.2 物理信道、无线网络与 3GPP 标准导频/码本（8 个文件）
 
 | 文件 | 一句话白话职责 |
 | :--- | :--- |
 | [`sls/config.py`](../sls/config.py) | 存放基站数量、带宽、功控、子带划分等全网基础物理常量与配置结构体。 |
-| [`sls/r19_channel.py`](../sls/r19_channel.py) | 用 Sionna 搭出 6.7 GHz 城市宏蜂窝 7 站 21 扇区 256 天线网络，算好接入关系、定时差和 4 组近似信道。 |
+| [`sls/r19_array.py`](../sls/r19_array.py) | 根据每扇区的接收端口总数选择双极化阵面，检查仿真配置和报告中的阵面是否一致。 |
+| [`sls/r19_channel.py`](../sls/r19_channel.py) | 用 Sionna 搭出 6.7 GHz 城市宏蜂窝 7 站 21 扇区网络，算好接入关系、定时差和 4 组近似信道。 |
 | [`sls/r19_exact.py`](../sls/r19_exact.py) | 精确逐路径信道引擎：按可分离射线结构存储多径参数，按需合成逐 RE 波束域 DMRS 与全跳 SRS 信号。 |
 | [`sls/r19_dmrs.py`](../sls/r19_dmrs.py) | 按 3GPP TS 38.211 标准生成单/双符号解调参考信号（DMRS）导频序列、+3 dB 功率提升与时域分层网格。 |
 | [`sls/r19_srs_pilots.py`](../sls/r19_srs_pilots.py) | 按 3GPP TS 38.211 标准排布 Comb-2 4 端口 5 跳探路信号（SRS），并提供时延插值滤波器与重叠噪声建模。 |
@@ -180,7 +181,7 @@ sequenceDiagram
 
 | 文件 | 一句话白话职责 |
 | :--- | :--- |
-| [`sls/r19_srs.py`](../sls/r19_srs.py) | 负责手机定期发 SRS 探路，用 128 维波束域经验贝叶斯方法去噪估计信道，并算出每部手机的发信预编码。 |
+| [`sls/r19_srs.py`](../sls/r19_srs.py) | 负责手机定期发 SRS 探路，用 波束域经验贝叶斯方法去噪估计信道，并算出每部手机的发信预编码。 |
 | [`sls/r19_mu_radio.py`](../sls/r19_mu_radio.py) | 整时隙物理层总管：把同频段共享手机和邻区干扰组装起来，投影到 16 维波束空间再交给接收机解调。 |
 | [`sls/r19_mu_irc.py`](../sls/r19_mu_irc.py) | 接收机“心脏”：用局部 3-PRB 导频估出信道和外部干扰协方差（支持 `flat`/`linear`），算出联合 MMSE-IRC 权重和真实 SINR。 |
 | [`sls/r19_receiver.py`](../sls/r19_receiver.py) | 管手机开环发射功率控制、热噪声归一化、SVD/码本预编码切换，以及多模式间的 SRS 报告缓存上下文。 |
@@ -195,7 +196,7 @@ sequenceDiagram
 
 | 文件 | 一句话白话职责 |
 | :--- | :--- |
-| [`sls/r19_causal_covariance.py`](../sls/r19_causal_covariance.py) | 维护全扇区 256 维公共波束下的“历史干扰账本”，按需查询并双精度求解候选 16×16 预测干扰协方差。 |
+| [`sls/r19_causal_covariance.py`](../sls/r19_causal_covariance.py) | 维护各扇区全阵列公共波束下的“历史干扰账本”，按需查询并双精度求解候选 16×16 预测干扰协方差。 |
 | [`sls/r19_mu_prediction.py`](../sls/r19_mu_prediction.py) | 调度前的“算命先生”：挑出 8 个最佳接收方向，结合多普勒老化（$`J_0^2`$）和估计误差预测各种配对组合的 SINR。 |
 | [`sls/r19_pair_scheduler.py`](../sls/r19_pair_scheduler.py) | 单符号 DMRS 场景的排班调度器：先安排到期重传，再按比例公平贪心选出单发或双手机配对方案。 |
 | [`sls/r19_fd_occ_scheduler.py`](../sls/r19_fd_occ_scheduler.py) | 双符号 DMRS 场景的排班调度器：利用正交导频支持单频段最多 4 部手机同时发（含 3+1 层共享、末 5 人 `3+2` 防孤立拆批与 `(1,1)` 互补梳齿分配）。 |
@@ -209,7 +210,7 @@ sequenceDiagram
 
 | 文件 | 一句话白话职责 |
 | :--- | :--- |
-| [`sls/r19_mu_reference.py`](../sls/r19_mu_reference.py) | 只读阶梯体检：定期核对“256 天线全阵列理想上限 $`\ge`$ 16 维波束域理想参考 $`\ge`$ 16 维 ICE”，确保波束压缩没出怪象。 |
+| [`sls/r19_mu_reference.py`](../sls/r19_mu_reference.py) | 只读阶梯体检：定期核对“全阵列理想上限 $`\ge`$ 16 维波束域理想参考 $`\ge`$ 16 维 ICE”，确保波束压缩没出怪象。 |
 | [`sls/r19_mu_oracle.py`](../sls/r19_mu_oracle.py) | 只读容量体检：定期核对实际接收速率不超过理论 $`\log\det`$ 容量上界，并检查预编码矩阵是否合法正交。 |
 | [`sls/r19_feedback_trace.py`](../sls/r19_feedback_trace.py) | 运行期“黑匣子”：记录预测 SINR 偏差、OLLA 余量曲线和配对比例，方便事后排查调度与估计表现。 |
 
@@ -227,7 +228,7 @@ flowchart TD
 
     subgraph L3["3. 因果状态、预测与 MAC 闭环层"]
         TDD["tdd_traffic.py / traffic.py / config.py (DDDSU / 业务缓存)"]
-        COV["r19_causal_covariance.py (256D 因果干扰账本与白化)"]
+        COV["r19_causal_covariance.py (全阵列因果干扰账本与白化)"]
         PRED["r19_mu_prediction.py (多用户 SINR 预测与多普勒老化)"]
         SCHED["r19_pair_scheduler.py / r19_fd_occ_scheduler.py / r19_pf_admission.py"]
         OLLA["engine.py (6/7 上下文 OLLA) / link_adapt.py / harq.py (Chase HARQ)"]
@@ -242,14 +243,14 @@ flowchart TD
     end
 
     subgraph L1["1. 物理信道与标准导频/码本层"]
-        CH["r19_channel.py / r19_exact.py (6.7 GHz UMa 256Rx4T 精确信道)"]
+        CH["r19_channel.py / r19_exact.py (6.7 GHz UMa 双极化阵列 × 4T 精确信道)"]
         DMRS["r19_dmrs.py (TS 38.211/212 Type-1 单/双符号 DMRS)"]
         EMUP["r19_enhanced_mu_policy.py (独立 Rel-18/19 Type-2 端口策略工具，非运行期依赖)"]
         SRSP["r19_srs_pilots.py / r19_ul_codebook.py (SRS 导频与 4 端口 TPMI 码本)"]
     end
 
     subgraph L4["4. 零反馈体检与诊断层"]
-        REF["r19_mu_reference.py (256R ≥ 16D Oracle ≥ ICE)"]
+        REF["r19_mu_reference.py (全阵列 ≥ 16D Oracle ≥ ICE)"]
         ORA["r19_mu_oracle.py (速率 ≤ 固定预编码 ≤ 最优容量上界)"]
         TRC["r19_feedback_trace.py (SINR 误差与 OLLA 轨迹)"]
     end

@@ -1,4 +1,4 @@
-"""UMa Rel-19 ray draw for the 6.7 GHz, 256R × 4T uplink study."""
+"""UMa Rel-19 ray draw for the 6.7 GHz, dual-polarized 4T uplink study."""
 
 import math
 
@@ -8,6 +8,8 @@ from sionna.phy.channel.tr38901 import HandheldUTArray, PanelArray, UMa
 from sionna.phy.channel.tr38901.channel_coefficients import Topology
 from sionna.phy.channel.tr38901.rays import Rays
 from sionna.sys import gen_tr38901_multicell_topology
+
+from .r19_array import rx_panel
 
 
 WIDTHS = (32, 33, 32, 33, 32, 33, 32, 33, 6, 7)
@@ -26,7 +28,10 @@ class R19Channel:
     @torch.inference_mode()
     def __init__(self, seed, device="cpu", subband_prbs=WIDTHS, doppler_groups=4, *,
                  users_per_sector=5, outdoor_only=False, outdoor_mixed_speeds=False,
-                 keep_diffuse_bank=True):
+                 keep_diffuse_bank=True, num_rx_ant=256):
+        self.rx_rows, self.rx_cols, _ = rx_panel(num_rx_ant)
+        self.num_rx_ant = int(num_rx_ant)
+        self.num_directions = self.num_rx_ant // 2
         device = "cuda:0" if str(device) == "cuda" else str(device)
         self.device = torch.device(device)
         self._one = torch.ones((), device=self.device, dtype=torch.float32)
@@ -81,7 +86,7 @@ class R19Channel:
         topology[2][..., 0] = torch.rand(self.users, generator=rng, device=device) * (2 * math.pi)
         tx = HandheldUTArray(fc, polarization="dual", polarization_type="cross", antenna_locations=(1, 5),
                              antenna_pattern="omni", device=device)
-        rx = PanelArray(16, 8, "dual", "cross", "38.901", fc, device=device)
+        rx = PanelArray(self.rx_rows, self.rx_cols, "dual", "cross", "38.901", fc, device=device)
         channel = UMa(fc, "low", tx, rx, direction="uplink", spec_version="19.2", device=device)
         channel.set_topology(*topology)
         sc, lsp, gen = channel._scenario, channel._lsp, channel._cir_sampler
@@ -98,26 +103,26 @@ class R19Channel:
         # One extra group contains only the deterministic LOS component.
         ray_count = math.prod(rays.aoa.shape[-2:])
         if self.device.type == "cuda":
-            self._home_rays = torch.empty((self.users, ray_count, 1024), dtype=torch.complex64,
+            self._home_rays = torch.empty((self.users, ray_count, self.num_rx_ant * 4), dtype=torch.complex64,
                                           device="cpu", pin_memory=True)
             self._home_freq = torch.empty((self.users, len(widths), ray_count), dtype=torch.complex64,
                                           device="cpu", pin_memory=True)
             self._home_omega = torch.empty((self.users, ray_count), dtype=torch.float32,
                                            device="cpu", pin_memory=True)
         else:
-            self._home_rays = torch.empty((self.users, ray_count, 1024), dtype=torch.complex64, device=device)
+            self._home_rays = torch.empty((self.users, ray_count, self.num_rx_ant * 4), dtype=torch.complex64, device=device)
             self._home_freq = torch.empty((self.users, len(widths), ray_count), dtype=torch.complex64, device=device)
             self._home_omega = torch.empty((self.users, ray_count), device=device)
         if keep_diffuse_bank:
             bins = doppler_groups + 1
-            self._bank = torch.empty((21, self.users, len(widths), bins, 1024), dtype=torch.complex64, device=device)
+            self._bank = torch.empty((21, self.users, len(widths), bins, self.num_rx_ant * 4), dtype=torch.complex64, device=device)
             self._omega = torch.empty((21, self.users, bins), device=device)
         else:
             if self.device.type == "cuda":
-                self._direct_cpu = torch.empty((21, self.users, len(widths), 1024), dtype=torch.complex64,
+                self._direct_cpu = torch.empty((21, self.users, len(widths), self.num_rx_ant * 4), dtype=torch.complex64,
                                                device="cpu", pin_memory=True)
             else:
-                self._direct_cpu = torch.empty((21, self.users, len(widths), 1024), dtype=torch.complex64, device=device)
+                self._direct_cpu = torch.empty((21, self.users, len(widths), self.num_rx_ant * 4), dtype=torch.complex64, device=device)
             self._direct_omega = torch.empty((21, self.users), device=device)
         gain = channel._step_12(torch.ones_like(lsp.sf.transpose(1, 2)), lsp.sf.transpose(1, 2),
                                 lsp.pathloss)[0].T
@@ -259,7 +264,7 @@ class R19Channel:
                          downtilt_deg=4., carrier_ghz=6.7, scs_khz=30, model="Sionna TR38.901 UMa v19.2",
                          indoor=n_indoor, outdoor=self.users-n_indoor, high_loss=n_high, low_loss=n_indoor-n_high,
                          outdoor_only=outdoor_only,
-                         indoor_kmh=3., outdoor_kmh=30., rx_panel=[16, 8, 2],
+                         indoor_kmh=3., outdoor_kmh=30., rx_panel=list(rx_panel(self.num_rx_ant)),
                          tx_corner_locations=[1,5], tx_polarization="dual cross", tx_gain_dbi=0.,
                          tx_orientation="uniform azimuth, zero tilt and roll", subband_prbs=list(subband_prbs),
                          doppler_diffuse_groups=doppler_groups, los_doppler="exact",
@@ -290,7 +295,7 @@ class R19Channel:
         los_phase = self._unit_polar(los_angle)
         los = self._bank[self.serving, self._uids, :, -1] * los_phase[:, None, None]
         if self.device.type == "cuda":
-            out = torch.empty((self.users, len(self.subband_prbs), 256, 4), dtype=torch.complex64, device=self.device)
+            out = torch.empty((self.users, len(self.subband_prbs), self.num_rx_ant, 4), dtype=torch.complex64, device=self.device)
             for start in range(0, self.users, 32):
                 sl = slice(start, start + 32)
                 omega = self._home_omega[sl].to(self.device, non_blocking=True)
@@ -298,22 +303,22 @@ class R19Channel:
                 rays = self._home_rays[sl].to(self.device, non_blocking=True)
                 phase = self._unit_polar(omega * t)
                 nlos = (freq * phase[:, None]) @ rays
-                out[sl] = (nlos + los[sl]).unflatten(-1, (256, 4))
+                out[sl] = (nlos + los[sl]).unflatten(-1, (self.num_rx_ant, 4))
             return out
         angle = self._home_omega * t
         phase = self._unit_polar(angle)
         nlos = (self._home_freq * phase[:, None]) @ self._home_rays
-        return (nlos + los).unflatten(-1, (256, 4))
+        return (nlos + los).unflatten(-1, (self.num_rx_ant, 4))
 
     def home(self, slot):
-        """Return [UE,B,256,4] with exact individual Doppler for every serving ray."""
+        """Return [UE,B,R,4] with exact individual Doppler for every serving ray."""
         if self._home_slot != slot:
             self._home_cache = self._compute_home(slot)
             self._home_slot = slot
         return self._home_cache
 
     def links(self, sectors, users, bands, slot):
-        """Broadcast indices; output [...,256,4]. Each slot is 0.5 ms."""
+        """Broadcast indices; output [...,R,4]. Each slot is 0.5 ms."""
         self._require_diffuse_bank()
         cs, us, bs = torch.broadcast_tensors(*(torch.as_tensor(v, device=self.device).long()
                                                for v in (sectors, users, bands)))
@@ -322,13 +327,13 @@ class R19Channel:
         coef = self._bank[cs, us, bs]
         angle = self._omega[cs, us] * (slot * .0005)
         phase = self._unit_polar(angle)
-        approx = (phase.unsqueeze(-2) @ coef).squeeze(-2).unflatten(-1, (256, 4))
+        approx = (phase.unsqueeze(-2) @ coef).squeeze(-2).unflatten(-1, (self.num_rx_ant, 4))
         cs_norm = torch.where(cs < 0, cs + 21, cs)
         same = self.serving[us] == cs_norm
         return torch.where(same[..., None, None], self.home(slot)[us, bs], approx)
 
     def cfr(self, slot, band=None):
-        """Full network [21,UE,B,256,4], or one band [21,UE,256,4]."""
+        """Full network [21,UE,B,R,4], or one band [21,UE,R,4]."""
         self._require_diffuse_bank()
         if self._cached_slot == slot:
             return self._cached if band is None else self._cached[:, :, band]
@@ -336,7 +341,7 @@ class R19Channel:
             return self.links(self._cells[:, None], self._uids[None, :], band, slot)
         phase = self._omega * (slot * .0005)
         rot = self._unit_polar(phase)
-        self._cached = (rot[:, :, None, None, :] @ self._bank).squeeze(-2).unflatten(-1, (256, 4))
+        self._cached = (rot[:, :, None, None, :] @ self._bank).squeeze(-2).unflatten(-1, (self.num_rx_ant, 4))
         self._cached[self.serving, self._uids] = self.home(slot)
         self._cached_slot = slot
         return self._cached

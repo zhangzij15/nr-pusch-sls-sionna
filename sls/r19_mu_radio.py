@@ -2,6 +2,7 @@
 import numpy as np
 import torch
 
+from .r19_array import rx_panel
 from .r19_dmrs import double_grant_ports, slot_data_layout
 from .r19_mu_irc import _training_pilots, mu_pusch_sinr
 from .r19_mu_prediction import group_directions
@@ -45,9 +46,9 @@ def slot_mean_sinr(samples, dmrs_symbols=1):
 
 
 def sounding_beam_energy(h):
-    # PanelArray stores the two 8-column by 16-row panels polarization first.
-    spectrum = torch.fft.fft2(h.unflatten(-2, (2, 8, 16)), dim=(-3, -2), norm="ortho")
-    energy = spectrum.abs().square().sum((1, 2, -1)).reshape(len(h), 128)
+    rows, cols, _ = rx_panel(h.shape[-2])
+    spectrum = torch.fft.fft2(h.unflatten(-2, (2, cols, rows)), dim=(-3, -2), norm="ortho")
+    energy = spectrum.abs().square().sum((1, 2, -1)).reshape(len(h), rows * cols)
     return energy / energy.sum(-1, keepdim=True).clamp_min(1e-35)
 
 
@@ -361,7 +362,8 @@ def receive_mu(rx, slot, bands, ranks, starts, active, *, sample_symbols=None, m
                         band_prbs=rx.band_prbs, slot=slot, seed=rx.mu_seed, dmrs_csi=rx.dmrs_csi,
                         num_cells=rx.cells, pilot_observation=pilot_observation,
                         modulation_order=qm, secondary_data=secondary_data, additional_data=additional_data,
-                        physical_ports=np.concatenate((directions, directions + 128), axis=-1),
+                        num_rx_ant=2 * powers.shape[-1],
+                        physical_ports=np.concatenate((directions, directions + powers.shape[-1]), axis=-1),
                         return_diagnostics=check, covariance_observer=record_measurement if history is not None else None,
                         dmrs_symbols=dmrs_symbols, port_mapping=port_mapping,
                         ruu_mode=getattr(rx, "ruu_mode", "flat"))

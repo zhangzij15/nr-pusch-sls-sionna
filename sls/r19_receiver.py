@@ -10,6 +10,8 @@ import weakref
 import numpy as np
 import torch
 
+from .r19_array import channel_rx_ant, rx_panel
+
 
 _SRS_CACHE_TLS = threading.local()
 _SRS_CACHE_LOCK = threading.RLock()
@@ -72,6 +74,7 @@ def _channel_cache_key(channel, users, cells, serving, pathloss):
                 "outdoor",
                 "high_loss",
                 "carrier_ghz",
+                "rx_panel",
                 "subband_prbs",
                 "doppler_diffuse_groups",
             )
@@ -401,6 +404,9 @@ class Receiver:
         if nmse_db is not None:
             nmse_db = _finite_real(nmse_db, "nmse_db")
         self.channel = channel
+        self.num_rx_ant = channel_rx_ant(channel)
+        self.rx_rows, self.rx_cols, _ = rx_panel(self.num_rx_ant)
+        self.num_directions = self.num_rx_ant // 2
         self.device = torch.device(device)
         self.band_prbs = _as_int_index_array(band_prbs, "band_prbs")
         if self.band_prbs.ndim != 1 or self.band_prbs.size == 0 or (self.band_prbs < 2).any():
@@ -502,19 +508,20 @@ class Receiver:
                 raise ValueError("matched MU prediction requires joint reception and physical SRS reports")
             from .r19_causal_covariance import CausalMuCovariance
             from .r19_mu_prediction import MatchedPrediction
-            self.mu_covariance = CausalMuCovariance(self.cells, self.band_count, self.device)
+            self.mu_covariance = CausalMuCovariance(self.cells, self.band_count, self.device,
+                                                    num_rx_ant=self.num_rx_ant)
             speeds = getattr(channel, "speed_kmh", None)
             if torch.is_tensor(speeds):
                 speeds = speeds.detach().cpu().numpy()
             options = {} if dmrs_symbols == 1 else dict(dmrs_symbols=dmrs_symbols)
             self.mu_prediction = MatchedPrediction(self.serving, self.band_prbs, self.device, dmrs_csi=dmrs_csi,
-                                                  speed_kmh=speeds,
+                                                  num_rx_ant=self.num_rx_ant, speed_kmh=speeds,
                                                   carrier_hz=meta.get("carrier_ghz", 6.7)*1e9,
                                                   **options)
         if mu_irc:
             if dmrs_model != "nr_ls" or rank_policy != "capacity":
                 raise ValueError("joint MU receiver expects type-1 pilots and capacity rank selection")
-            self.spatial_srs = np.zeros((self.users, self.band_count, 128), dtype=np.float32)
+            self.spatial_srs = np.zeros((self.users, self.band_count, self.num_directions), dtype=np.float32)
         if rank_policy not in ("capacity", "goodput", "headroom"):
             raise ValueError("rank_policy must be capacity, goodput or headroom")
         self.rank_policy = rank_policy
@@ -575,6 +582,7 @@ class Receiver:
             else:
                 self._srs_cache_prefix = (
                     chan_key,
+                    self.num_rx_ant,
                     str(self.device),
                     int(seed),
                     tuple(self.band_prbs.tolist()),
@@ -870,7 +878,7 @@ class Receiver:
                 h_raw = h if use_cache else None
                 # A two-frequency wideband precoder; repeated rank changes at a
                 # given band use the same reported eigenbasis until the next visit.
-                if self.mu_irc or h.shape[-2] == 256:
+                if self.mu_irc or h.shape[-2] == self.num_rx_ant:
                     from .r19_mu_radio import sounding_beam_energy
                     energy = sounding_beam_energy(h)
                     if self.mu_irc:
@@ -1016,11 +1024,11 @@ class Receiver:
         # repeated calls, skipped grants and SRS RNG use cannot shift it.
         rng = self._dmrs_rng.manual_seed((self._dmrs_seed + int(slot) * 0x9E3779B97F4A7C15) % (1 << 63))
         size = (self.band_count, self.cells, template.size(-3))
-        noise_ports = 256 if beam_directions is not None else template.size(-2)
+        noise_ports = self.num_rx_ant if beam_directions is not None else template.size(-2)
         thermal = torch.randn((*size, noise_ports, 4), dtype=template.dtype, device=self.device,
                               generator=rng)[bands, cells]
         if beam_directions is not None:
-            ports = torch.cat((beam_directions, beam_directions + 128), dim=-1)
+            ports = torch.cat((beam_directions, beam_directions + self.num_directions), dim=-1)
             thermal = thermal.gather(-2, ports[:, None, :, None].expand(-1, template.size(-3), -1, 4))
         return thermal
 
@@ -1137,7 +1145,7 @@ class Receiver:
         amplitude = _tensor(np.sqrt(power),d,torch.float32)[:,:,None,None,None]
         idx, valid = _tensor(indices,d)[:,None,None,:], _tensor(used,d)[:,None,None,:]
         # Select receive directions from previously released SRS only. Applying
-        # LS in this semi-unitary subspace reduces white pilot noise from 256
+        # LS in this semi-unitary subspace reduces white pilot noise from the full array of
         # ports to 16 before the estimated channel can bias its own combiner.
         directions = None
         if self.dmrs_csi == "rce" and self.su_rx_directions is not None:
@@ -1159,7 +1167,7 @@ class Receiver:
                 time = slot if symbol is None else slot + (symbol + .5) / 14
                 h = self.channel.links(srx[row,None,None],stex[row,:,None],(sb[row]*2)[:,None,None]+self.point,time)
                 if directions is not None:
-                    spectrum = torch.fft.fft2(h.unflatten(-2, (2, 8, 16)), dim=(-3, -2), norm="ortho").flatten(-3,-2)
+                    spectrum = torch.fft.fft2(h.unflatten(-2, (2, self.rx_cols, self.rx_rows)), dim=(-3, -2), norm="ortho").flatten(-3,-2)
                     indices = directions[row][:, None, None, None, :, None]
                     h = spectrum.gather(-2, indices.expand(*spectrum.shape[:-2], 8, spectrum.size(-1))).flatten(-3,-2)
             eff = (h @ beam[row,:,None]) * amplitude[row]

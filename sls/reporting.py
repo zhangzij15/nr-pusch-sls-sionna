@@ -16,6 +16,7 @@ from matplotlib.figure import Figure
 from matplotlib.patches import ConnectionPatch, Rectangle
 from matplotlib.ticker import FixedFormatter, FixedLocator, PercentFormatter
 
+from sls.r19_array import recorded_rx_ant
 from sls.result_io import check_cases, check_layout, load_strict_json, staged_outputs
 
 
@@ -467,6 +468,7 @@ def load_seed_records(directory: str | Path) -> list[dict]:
                 raise ValueError(f"Seed {seed_val} does not match the configured run or sibling seeds")
 
         meta = (
+            recorded_rx_ant(config, row),
             has_signature,
             signature,
             row.get("srs_csi"),
@@ -914,6 +916,8 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
             if enum_key in row:
                 _validate_enum_value(enum_key, row[enum_key], f"seed {seed_val}")
         check_cases(config or {}, row)
+        if recorded_rx_ant(config or {}, row) != recorded_rx_ant(config or {}, rows[0]):
+            raise ValueError("Inconsistent num_rx_ant across seeds")
         for field, default in defaults.items():
             actual = row.get(field, default)
             if not _strict_equal(actual, rows[0].get(field, default)):
@@ -1024,6 +1028,7 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
 
     zero_ues = int((rates == 0).sum())
     summary = {
+        "num_rx_ant": recorded_rx_ant(config or {}, ordered[0]),
         "traffic": traffic,
         "seeds": seeds,
         "num_seeds": len(seeds),
@@ -1564,6 +1569,7 @@ def summarize_csi_sweep_records(
                 if field in row:
                     _validate_enum_value(field, row[field], f"{key} seed {s_key}")
             seed_core = (
+                recorded_rx_ant(cfg, row),
                 row.get("srs_model"),
                 dmrs_sym,
                 row.get("precoding", "svd"),
@@ -1608,6 +1614,7 @@ def summarize_csi_sweep_records(
         "traffic": traffic,
         "seeds": expected_seeds,
         "configurations": norm_configs,
+        "num_rx_ant": next(iter(cases.values()))["num_rx_ant"],
         "cases": cases,
         "paired_system_goodput_changes": _paired_contrasts(curves, expected_seeds),
         "srs_quantile_changes": srs_quantile_changes(curves, expected_seeds),
@@ -1665,7 +1672,7 @@ def _md_table(headers: list[str], rows: list[list]) -> list[str]:
 
 
 def _effective_report_meta(cfg: dict, seed_row: dict | None) -> dict:
-    meta = {}
+    meta = {"num_rx_ant": recorded_rx_ant(cfg, seed_row)}
     for key in ("srs_model", "dmrs_symbols", "ruu_mode", "precoding", "codebook_subset", "full_power_mode"):
         if key in cfg:
             meta[key] = cfg[key]
@@ -1690,7 +1697,7 @@ def _config_badge_line(cfg: dict) -> str:
         if precoding == "codebook"
         else "wideband SVD"
     )
-    return f"DMRS: `{dmrs_sym}-symbol ({re_prb} RE/PRB)` | Ruu: `{ruu_mode}` | Precoding: {prec_txt}"
+    return f"BS: {cfg.get('num_rx_ant', 256)}R | DMRS: `{dmrs_sym}-symbol ({re_prb} RE/PRB)` | Ruu: `{ruu_mode}` | Precoding: {prec_txt}"
 
 
 _REPORT_ARTIFACTS = ("ue_thp_ecdf.csv", "ue_thp_cdf.png", "summary.json", "README.md")
@@ -1769,7 +1776,7 @@ def save_csi_report(output_dir: str | Path, *, traffic: str = "full_buffer", _st
     badge_cfg = _effective_report_meta(first_cfg, first_row)
     pilot_srs = badge_cfg.get("srs_model", "pilot_ls") == "pilot_ls"
     n_ues = next(iter(curves.values())).size
-    title = f"NR Rel-19 UMa 256R×4T UL  ·  {len(data['seeds'])} seed(s)  ·  {n_ues:,} UE samples per curve"
+    title = f"NR Rel-19 UMa {badge_cfg['num_rx_ant']}R×4T UL  ·  {len(data['seeds'])} seed(s)  ·  {n_ues:,} UE samples per curve"
     ordered_items = [(srs, dmrs, curves[case_name(srs, dmrs)]) for srs, dmrs in CSI_MODES]
 
     headline_rows = []
@@ -1864,7 +1871,7 @@ def save_single_report(
 
     badge_cfg = _effective_report_meta(cfg, ordered_rows[0])
     pilot_srs = badge_cfg.get("srs_model", "pilot_ls") == "pilot_ls"
-    title = f"NR Rel-19 UMa 256R×4T UL ({srs.upper()}/{dmrs.upper()})  ·  {rates.size:,} UE samples"
+    title = f"NR Rel-19 UMa {badge_cfg['num_rx_ant']}R×4T UL ({srs.upper()}/{dmrs.upper()})  ·  {rates.size:,} UE samples"
 
     q = summary["quantiles_mbps"]
     rows_md = [[

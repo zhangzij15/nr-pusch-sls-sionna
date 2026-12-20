@@ -1,4 +1,4 @@
-"""5G NR Rel-19 256R x 4T Uplink PUSCH System-Level Simulator (Sionna + PyTorch)."""
+"""5G NR Rel-19 32R/64R/128R/256R x 4T Uplink PUSCH System-Level Simulator (Sionna + PyTorch)."""
 
 from sls.api import PRESETS, SimulationConfig, cli_main, preset_config, resolve_device, run_csi_sweep, run_simulation
 from sls.config import SimConfig

@@ -7,14 +7,14 @@
   <img src="https://img.shields.io/badge/PyTorch-2.9%2B-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.9+" />
   <img src="https://img.shields.io/badge/Sionna-2.2%2B-0D9488?style=flat-square&logo=nvidia&logoColor=white" alt="Sionna 2.2+" />
   <img src="https://img.shields.io/badge/3GPP%20Rel--19-6.7%20GHz%20UMa-1D4ED8?style=flat-square" alt="3GPP Rel-19 6.7 GHz UMa" />
-  <img src="https://img.shields.io/badge/Array-256R%20%C3%97%204T%20MU--IRC-0284C7?style=flat-square" alt="256R x 4T MU-IRC" />
-  <img src="https://img.shields.io/badge/Tests-351%20Passing-059669?style=flat-square" alt="351 Tests Passing" />
+  <img src="https://img.shields.io/badge/Array-32R%20%2F%2064R%20%2F%20128R%20%2F%20256R%20%C3%97%204T%20MU--IRC-0284C7?style=flat-square" alt="32R / 64R / 128R / 256R x 4T MU-IRC" />
+  <img src="https://img.shields.io/badge/Tests-362%20Passing-059669?style=flat-square" alt="362 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square" alt="MIT License" />
   <img src="https://img.shields.io/badge/Compute-CUDA%20%26%20CPU-475569?style=flat-square" alt="CUDA and CPU" />
 </p>
 
 <p>
-  <strong>5G NR Rel-19 上行大阵列（6.7 GHz · 256 天线基站）系统级仿真器</strong><br />
+  <strong>5G NR Rel-19 上行大阵列（6.7 GHz · 每扇区 32R 至 256R）系统级仿真器</strong><br />
   在 21 小区、最多 210 部手机同时发上行数据的城市网络中，精确量化“理想信道估计”与“真实导频估计”的吞吐量差距
 </p>
 
@@ -39,7 +39,7 @@
 <table width="100%">
   <tr>
     <td align="center" width="25%"><strong>7 站 · 21 扇区</strong><br /><sub>6.7 GHz UMa · ISD 500 m · 环绕拓扑</sub></td>
-    <td align="center" width="25%"><strong>256R × 4T</strong><br /><sub>210 部 4T 手机 · 1–4 UE 同频复用</sub></td>
+    <td align="center" width="25%"><strong>32R 至 256R × 4T</strong><br /><sub>210 部 4T 手机 · 1–4 UE 同频复用</sub></td>
     <td align="center" width="25%"><strong>100 MHz / 273 PRB</strong><br /><sub>5 调度子带 · TDD <code>DDDSU</code> (0.5 ms)</sub></td>
     <td align="center" width="25%"><strong>10 种子成对基准</strong><br /><sub>每曲线 2,100 UE · 零泄露因果闭环</sub></td>
   </tr>
@@ -47,7 +47,7 @@
 
 这是一个**端到端的 5G 上行（手机 → 基站）网络系统级仿真平台**，基于 PyTorch 与 NVIDIA Sionna，依据 3GPP Release 19 无线标准构建：
 
-- **它模拟的是什么网络？** 一片 **6.7 GHz 城市宏蜂窝（UMa）** 移动网络：共 **7 座基站、21 个扇区小区**（站间距 500 米、六边形环绕拓扑、100 MHz 带宽），每座基站装备 **256 根接收天线**，最多让 **210 部 4 天线手机**（80% 步行 3 km/h + 20% 车载 30 km/h）同时往基站上传数据（PUSCH 上行共享信道）。
+- **它模拟的是什么网络？** 一片 **6.7 GHz 城市宏蜂窝（UMa）** 移动网络：共 **7 座基站、21 个扇区小区**（站间距 500 米、六边形环绕拓扑、100 MHz 带宽），每扇区可选 **32、64、128 或 256 个接收端口**，最多让 **210 部 4 天线手机**（80% 步行 3 km/h + 20% 车载 30 km/h）同时往基站上传数据（PUSCH 上行共享信道）。
 - **它要回答什么核心问题？** 在完全相同的手机位置和三维无线电波环境下，对比 **“理想信道估计（ICE，基站直接知道完美信道）”** 和 **“真实导频估计（RCE，基站只能靠手机发来的参考信号现场估测）”**，到底会让单部手机和整网的上行吞吐量差多少？损失主要出在探路阶段（SRS）还是解调阶段（DM-RS）？
 - **它为什么可信？** 仿真全程坚持 **“零未来信息泄露”** 的因果闭环：基站只能用历史测到的导频信息做排班调度、选编码速率和抗干扰，真实发送后再用真实物理信道算误块率与 HARQ 重传；调制解调与编码曲线均用链路级 AWGN 实测表严格校准，并在运行期持续抽检信息论容量上界。
 
@@ -64,7 +64,7 @@
 
 | 图中信号 / 干扰类型 | 物理来源与场景含义 | 本仿真器如何建模与处理 |
 | :--- | :--- | :--- |
-| **目标上行信号（Serving UL）** | 服务扇区 256R（16×8×2 双极化）阵列接收本扇区 1–4 部同频调度手机的 PUSCH 数据流及 SRS / DM-RS 导频。 | 逐路径保留 3D 多径相位、多普勒与极化响应；先压缩至能量最强的 16 维波束域，再结合宽带 SVD 或 3GPP 4T 码本（`mode1`）定向接收。 |
+| **目标上行信号（Serving UL）** | 服务扇区的双极化阵列（默认 256R）接收本扇区 1–4 部同频调度手机的 PUSCH 数据流及 SRS / DM-RS 导频。 | 逐路径保留 3D 多径相位、多普勒与极化响应；先压缩至能量最强的 16 维波束域，再结合宽带 SVD 或 3GPP 4T 码本（`mode1`）定向接收。 |
 | **站内同扇区干扰（Intra-cell MU）** | 同一服务扇区、同一 65 PRB 频带内同时“拼车”发射的 2–4 部手机之间的空间流间干扰。 | 单符号 DM-RS 支持 ≤2 UE、双符号 FD-OCC 支持 ≤4 UE 同频复用；接收端由 16D **联合 MMSE-IRC** 按实时估计信道联合解耦分离。 |
 | **站内异扇区干扰（Intra-site）** | 同一座基站其余两个 120° 扇区的上行手机信号，经天线方向图旁瓣与楼宇多径散射泄漏进服务扇区。 | 按 3GPP TR 38.901 精确扇区阵元方向图与城市多径射线实时合成，自然进入接收信号与干扰协方差矩阵 `R_uu`。 |
 | **站外上行同频干扰（Inter-site）** | 周边 6 座邻站（及六边形环绕边界）同频发射的上行手机信号跨站到达服务基站，且携带非零几何传播时延差。 | 保留全网 21 扇区同频发射与跨站时延相位因子；通过局部 DM-RS 残差估计（`flat` / `linear` 斜率正交补）刻画干扰空间结构，并由 **MMSE-IRC 主动挖零陷抑制**。 |
@@ -78,7 +78,7 @@
 | **SRS（探测参考信号）** | 手机定期发的**“探路信号”**，基站靠它提前摸清每部手机在哪个方向、信号强不强、适合传几路数据，好安排谁跟谁一起发。 |
 | **DM-RS（解调参考信号）** | 随上行数据一起发送的**“标尺信号”**，基站收包时靠它现场校准这一瞬间无线信道的变化，并顺带估算周边干扰。 |
 | **ICE vs RCE** | **ICE** 是理想“上帝视角”（假设基站零误差知道真实信道）；**RCE** 是真实世界的测量（带热噪声、会随移动老化、会受邻区导频污染）。 |
-| **MU-MIMO（多用户复用）** | 基站利用 256 根天线的空间指向性，让 **2～4 部不同方向的手机在同一个频段“拼车”同时发数据**，成倍提升整网容量。 |
+| **MU-MIMO（多用户复用）** | 基站利用接收阵列的空间指向性，让 **2～4 部不同方向的手机在同一个频段“拼车”同时发数据**，成倍提升整网容量。 |
 | **经典模式 vs 高保真模式** | **经典模式（`outdoor_4mode`）** 用理想连续 SVD 预编码和单符号导频作理论基线；**高保真模式（`high_fidelity`）** 换成贴近真实商用 5G 终端的 **3GPP 4T 离散码本 + 双符号 DM-RS（最多 4 手机同频共享）+ 抗色散线性干扰估计**。 |
 
 ---
@@ -115,6 +115,21 @@ python run_pusch_sls.py --preset high_fidelity --seeds 10 --csi-sweep --workers 
 
 > [!TIP]
 > 运行 `python -m sls --list-presets` 可查看全部 5 套内置预设；对已经跑完的实验目录，可直接用 `python run_pusch_sls.py --report-only --output <dir>` 无需重跑重新汇总并出图。完整参数说明见 [CLI & Python API 手册](docs/api_and_cli.md)。
+
+**选择基站接收天线数**
+
+R 表示每个扇区的接收端口总数，已经包含两个极化。全网扇区使用同一档，省略参数时沿用 256R。
+
+| 命令行参数 | 阵面行数 × 列数 × 极化数 | 可选空间方向数 |
+|---|---|---:|
+| `--num-rx-ant 32` | 4 × 4 × 2 | 16 |
+| `--num-rx-ant 64` | 8 × 4 × 2 | 32 |
+| `--num-rx-ant 128` | 8 × 8 × 2 | 64 |
+| `--num-rx-ant 256` | 16 × 8 × 2 | 128 |
+
+Sionna 按所选阵面生成信道。UE 保持 4T，多用户接收机仍选 8 个方向、每个方向保留两个极化，共 16 维。切换阵面不会改变每个 UE 的最大发送层数或导频端口规则。
+
+例如，在仓库根目录运行 `python run_pusch_sls.py --preset smoke --num-rx-ant 64` 即可试跑 64R。Python 接口使用 `preset_config("smoke", num_rx_ant=64)`。四档均支持所有预设和 `--csi-sweep`。手动指定 `--output` 时，给每档使用独立目录，方便保留并对比结果。
 
 ### 3. Python API 示例
 
@@ -167,7 +182,7 @@ if __name__ == "__main__":
     </td>
     <td width="50%" valign="top">
       <strong>物理跳频 SRS 探路 + 3GPP 4T 商用码本</strong><br />
-      按 TS 38.211 合成 4 端口 Comb-2、5 跳 Zadoff-Chu 探测信号，经 128 维波束域经验贝叶斯去噪输出后验信道；支持理想宽带 SVD 与 <strong>TS 38.211 §6.3.1.5 全部 62-TPMI 码本</strong>（含 3 档天线相干能力子集与 <code>mode1</code> 单功放限幅）。
+      按 TS 38.211 合成 4 端口 Comb-2、5 跳 Zadoff-Chu 探测信号，经波束域经验贝叶斯去噪输出后验信道；支持理想宽带 SVD 与 <strong>TS 38.211 §6.3.1.5 全部 62-TPMI 码本</strong>（含 3 档天线相干能力子集与 <code>mode1</code> 单功放限幅）。
     </td>
   </tr>
   <tr>
@@ -183,7 +198,7 @@ if __name__ == "__main__":
   <tr>
     <td width="50%" valign="top">
       <strong>零泄露因果调度 + 实时物理上界审计</strong><br />
-      256 维公共 DFT 坐标因果干扰历史（80 ms 半衰期）、多普勒老化接收机匹配预测、1–4 UE 比例公平（PF）调度与按用户层数和共享情况独立更新的 OLLA 闭环；运行期实时抽检 256R/16D 阶梯与 Weyl/Fan 理论容量天花板。
+      全阵列公共 DFT 坐标因果干扰历史（80 ms 半衰期）、多普勒老化接收机匹配预测、1–4 UE 比例公平（PF）调度与按用户层数和共享情况独立更新的 OLLA 闭环；运行时对照全阵列与 16 维接收结果，并检查 Weyl/Fan 容量上界。
     </td>
     <td width="50%" valign="top">
       <strong>开箱即用预设、断点续跑与自动出图</strong><br />
@@ -196,7 +211,7 @@ if __name__ == "__main__":
 
 ## 10 种子仿真基准
 
-> **经典基线配置（`outdoor_4mode`）**：10 颗独立随机种子（`42..51`） · 每种子 210 部纯室外手机（80% 步行 `3 km/h` + 20% 车载 `30 km/h`，每条曲线共 2,100 个手机样本） · `4 s` 预热 + `4 s` 测量（`8000 + 8000` 时隙） · 开环功控 `P0 = -96 dBm`、`α = 0.8`、最大发射功率 `17 dBm` · 16 维波束域联合 MMSE-IRC · 物理跳频 SRS（`pilot_ls`） · 单符号 Type-1 DM-RS（`nr_ls`，156 RE/PRB） · MCS 0–28（含 76 条 Sionna 实测 13-PRB AWGN 曲线校准）。同一随机种子在 4 种 CSI 组合下严格共享完全相同的物理信道撒点。
+> **经典基线配置（256R × 4T，`outdoor_4mode`）**：10 颗独立随机种子（`42..51`） · 每种子 210 部纯室外手机（80% 步行 `3 km/h` + 20% 车载 `30 km/h`，每条曲线共 2,100 个手机样本） · `4 s` 预热 + `4 s` 测量（`8000 + 8000` 时隙） · 开环功控 `P0 = -96 dBm`、`α = 0.8`、最大发射功率 `17 dBm` · 16 维波束域联合 MMSE-IRC · 物理跳频 SRS（`pilot_ls`） · 单符号 Type-1 DM-RS（`nr_ls`，156 RE/PRB） · MCS 0–28（含 76 条 Sionna 实测 13-PRB AWGN 曲线校准）。同一随机种子在 4 种 CSI 组合下严格共享完全相同的物理信道撒点。
 
 <p align="center">
   <img src="docs/assets/ue_thp_cdf.png" alt="SRS 与 DM-RS 四种组合的 UE 上行有效吞吐率 CDF（含 5% 边缘放大视图）" width="88%" /><br />
@@ -267,8 +282,8 @@ if __name__ == "__main__":
 
 | 核心文档 | 适合谁看 / 主要内容 |
 | :--- | :--- |
-| [**CLI & Python API 手册**](docs/api_and_cli.md) | 想要直接跑实验或做二次开发：包含安装步骤、常用命令速查表、核心开关白话解释、全部 48 个 CLI 参数、Python API 与输出 JSON/CSV 说明。 |
-| [**系统架构与时序设计**](docs/architecture.md) | 想要理解代码怎么串起来：一文看懂每个上行时隙“探路 → 排班 → 收信 → 记账”四步流程、因果防泄露原则与 34 个源码文件的职责索引。 |
+| [**CLI & Python API 手册**](docs/api_and_cli.md) | 想要直接跑实验或做二次开发：包含安装步骤、常用命令速查表、核心开关白话解释、全部 49 个 CLI 参数、Python API 与输出 JSON/CSV 说明。 |
+| [**系统架构与时序设计**](docs/architecture.md) | 想要理解代码怎么串起来：一文看懂每个上行时隙“探路 → 排班 → 收信 → 记账”四步流程、因果防泄露原则与 35 个源码文件的职责索引。 |
 | [**物理与数学模型说明书**](docs/physical_models.md) | 想要核对 3GPP 无线模型与公式：每节公式前均配有通俗导读，完整覆盖 6.7 GHz 信道、SRS/DM-RS、色散 `R_uu`、4T 码本与调度推导。 |
 
 ### 仓库目录概览
@@ -281,10 +296,10 @@ if __name__ == "__main__":
 | [`sls/data/`](sls/data/) | 4 份链路级 AWGN 实测校准表（`156/144 RE` 低阶 MCS 表各 1 份、大码块锚点表 1 份、双布局 13-PRB 授权表 1 份，严格隔离防混用） |
 | [`tools/`](tools/) | 链路级 AWGN 标定脚本（[`calibrate_r19_edge_bler.py`](tools/calibrate_r19_edge_bler.py)，用于复现 13-PRB 实测曲线） |
 | [`docs/`](docs/) | 系统架构、CLI & API 手册、物理模型说明与项目图表资产（`docs/assets/`） |
-| [`tests/`](tests/) | 37 个自动化单元测试与回归测试模块（覆盖物理不变量、3GPP 码本、调度逻辑、并发一致性与 CLI/API） |
+| [`tests/`](tests/) | 39 个自动化单元测试与回归测试模块（覆盖物理不变量、3GPP 码本、调度逻辑、并发一致性与 CLI/API） |
 
 <details>
-<summary>展开查看完整文件目录（34 个 <code>sls/*.py</code> 源码模块 + 4 份校准表 + 1 个标定脚本 + 37 个测试模块）</summary>
+<summary>展开查看完整文件目录（35 个 <code>sls/*.py</code> 源码模块 + 4 份校准表 + 1 个标定脚本 + 39 个测试模块）</summary>
 
 ```text
 nr-pusch-sls-sionna/
@@ -308,18 +323,19 @@ nr-pusch-sls-sionna/
 │   ├── pusch_low_lookup.py      # 底层低 MCS 与 13-PRB 拟合查表辅助
 │   ├── r19_low_mcs.py           # MCS 0–2 校准查找与多码块合成（156/144 RE 隔离）
 │   ├── r19_link.py              # NR Table 1 TBS、防下溢 EESM 与多码块 BLER
-│   ├── r19_channel.py           # 6.7 GHz UMa 256R×4T 拓扑与信道构建
+│   ├── r19_array.py             # 基站双极化阵面与接收端口数校验
+│   ├── r19_channel.py           # 6.7 GHz UMa 32R–256R × 4T 拓扑与信道构建
 │   ├── r19_exact.py             # 精确逐路径可分离波束域 / 逐 RE DM-RS / 全跳 SRS 缩并
 │   ├── r19_dmrs.py              # TS 38.211 Type-1 单/双符号 DM-RS Gold+FD/TD-OCC 与 3 分层网格
 │   ├── r19_srs_pilots.py        # TS 38.211 Comb-2 4 端口 5 跳 SRS 序列与滤波器
-│   ├── r19_srs.py               # 物理 SRS 探测与 128 维波束域经验贝叶斯估计
+│   ├── r19_srs.py               # 物理 SRS 探测与波束域经验贝叶斯估计
 │   ├── r19_ul_codebook.py       # TS 38.211 §6.3.1.5 完整 62-TPMI 4 端口上行码本与 mode1 功率缩放
 │   ├── r19_enhanced_mu_policy.py# Rel-18/19 Enhanced Type-2（24 端口 / 6 UE）DCI 端口分配策略
-│   ├── r19_causal_covariance.py # 256D DFT 因果干扰协方差历史与保对角 PSD 投影
+│   ├── r19_causal_covariance.py # 全阵列 DFT 因果干扰协方差历史与保对角 PSD 投影
 │   ├── r19_mu_irc.py            # 分层 Ledoit-Wolf R_uu（flat / linear 斜率正交补）与联合 MMSE-IRC
 │   ├── r19_mu_prediction.py     # 8 方向选择与多普勒老化接收机匹配 MU 预测（1–4 UE）
 │   ├── r19_mu_radio.py          # 多用户物理层收发编排、TS 38.212 端口合法性守卫与 16D 波束投影
-│   ├── r19_mu_reference.py      # 零反馈 256R >= 16D Oracle >= ICE 阶梯审计
+│   ├── r19_mu_reference.py      # 零反馈 全阵列 >= 16D Oracle >= ICE 阶梯审计
 │   ├── r19_mu_oracle.py         # 零反馈固定/Weyl-Fan 最优预编码器 log-det 容量上界审计
 │   ├── r19_receiver.py          # 开环功控、SVD/TPMI 预编码与接收机公共状态
 │   ├── r19_soft_qam.py          # 失配 BICM APP 软判决 QAM 等效 SINR 映射
@@ -335,18 +351,18 @@ nr-pusch-sls-sionna/
 │   ├── api_and_cli.md           # 常用命令速查、核心开关白话解释、CLI 参数、API 与输出规范
 │   ├── physical_models.md       # 带通俗导读的完整物理层、码本、色散 R_uu 与调度数学说明书
 │   └── assets/                  # hero_banner.svg · simulation_scenario.png · architecture_overview.svg · ue_thp_cdf.png · benchmark_dashboard.png · hifi_vs_baseline.png
-└── tests/                       # 37 个测试模块（351 passed, 1248 subtests passed）
+└── tests/                       # 39 个测试模块（362 passed, 1300 subtests passed）
 ```
 
 </details>
 
 ### 运行测试
 
-运行本仓库完整测试套件（含 349 项核心测试与 2 项跨仓等价性测试，共 **351 项用例、1,248 个子测试**，覆盖物理模型不变量、3GPP 4T 码本、双符号 DM-RS、线性色散 `R_uu`、因果调度逻辑、并发一致性及 CLI/API）：
+运行本仓库完整测试套件（含 360 项核心测试与 2 项跨仓等价性测试，共 **362 项用例、1,300 个子测试**，覆盖物理模型不变量、3GPP 4T 码本、双符号 DM-RS、线性色散 `R_uu`、因果调度逻辑、并发一致性及 CLI/API）：
 
 ```bash
 pytest
 ```
 
 > [!NOTE]
-> 在不含同级参考仓库的独立克隆环境中会自动运行 **349 项核心测试**（2 项跨仓等价性测试自动跳过）；在纯 CPU 机器上，16 项 CUDA 专项测试会自动跳过。
+> 在不含同级参考仓库的独立克隆环境中会自动运行 **360 项核心测试**（2 项跨仓等价性测试自动跳过）；在纯 CPU 机器上，16 项 CUDA 专项测试会自动跳过。

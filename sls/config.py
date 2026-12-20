@@ -4,6 +4,8 @@ from dataclasses import dataclass, fields, replace
 import math
 from numbers import Integral, Real
 
+from .r19_array import rx_panel
+
 
 def normalize_numeric_fields(config):
     """Validate numeric settings before use and keep their JSON representation native."""
@@ -53,9 +55,11 @@ class SimConfig:
     harq_rtt_ul_slots: int = 2
     harq_max_attempts: int = 1
     min_mcs: int = 0
+    num_rx_ant: int = 256
 
     def __post_init__(self):
         normalize_numeric_fields(self)
+        rx_panel(self.num_rx_ant)
         if self.scenario not in ("umi", "uma") or self.num_rings not in (0, 1, 2):
             raise ValueError("supported scenarios are umi/uma with 0/1/2 rings")
         if min(self.users_per_sector, self.drops, self.ul_slots, self.num_prbs) < 1:

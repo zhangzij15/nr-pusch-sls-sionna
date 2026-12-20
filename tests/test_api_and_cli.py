@@ -29,6 +29,41 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class ApiAndCliTest(unittest.TestCase):
+    def test_receive_array_cli_and_config(self):
+        from sls.api import _default_output_dir, _seed_signature_prefix
+
+        defaults = preset_config("smoke", device="cpu")
+        self.assertEqual(defaults.num_rx_ant, 256)
+        prefixes, outputs = set(), set()
+        for ports in (32, 64, 128, 256):
+            with self.subTest(ports=ports), patch("sls.api.run_simulation") as run:
+                run.return_value = {"configuration": {}, "records": [], "summary": {}}
+                self.assertEqual(cli_main(["--preset", "smoke", "--device", "cpu",
+                                           "--num-rx-ant", str(ports)]), 0)
+                cfg = run.call_args.args[0]
+                self.assertEqual(cfg.network_config().num_rx_ant, ports)
+                outputs.add(_default_output_dir("smoke", cfg, False))
+                prefixes.add(tuple(_seed_signature_prefix(cfg, "id")))
+        self.assertEqual(len(outputs), 4)
+        self.assertEqual(len(prefixes), 4)
+        for invalid in (True, 64.0, 48, 512):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                preset_config("smoke", num_rx_ant=invalid)
+
+    def test_receive_panel_changed_on_resume(self):
+        from sls.reporting import load_seed_records
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for ports, panel in ((32, [4, 4, 2]), (64, [8, 4, 2])):
+                cfg = preset_config("smoke", device="cpu", num_rx_ant=ports, users_per_sector=1,
+                                    warmup_slots=5, measurement_slots=10)
+                data = run_simulation(cfg, tmp, resume=True, generate_report=False, verbose=False)
+                self.assertEqual(data["configuration"]["bs_panel"], panel)
+                self.assertEqual(data["summary"]["num_rx_ant"], ports)
+                self.assertEqual(load_seed_records(tmp)[0]["channel"]["rx_panel"], panel)
+            with patch("sls.api.draw_channel", side_effect=AssertionError("cache miss")):
+                run_simulation(cfg, tmp, resume=True, generate_report=False, verbose=False)
+
     def test_interrupted_replacement_keeps_completed_run_and_fresh_checkpoints(self):
         from dataclasses import replace
         from sls.reporting import load_seed_records

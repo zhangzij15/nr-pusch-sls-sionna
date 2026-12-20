@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "nr-pusch-sls-sionna"
 version = "0.1.0"
-description = "5G NR Rel-19 6.7 GHz UMa 256R x 4T Uplink PUSCH System-Level Simulator (Sionna + PyTorch)"
+description = "5G NR Rel-19 6.7 GHz UMa 32R/64R/128R/256R x 4T Uplink PUSCH System-Level Simulator (Sionna + PyTorch)"
 readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.11"

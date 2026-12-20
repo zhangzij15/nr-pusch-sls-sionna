@@ -12,6 +12,7 @@ import numpy as np
 import torch
 from sionna.phy.mimo import lmmse_matrix
 
+from .r19_array import rx_panel
 from .r19_dmrs import DMRS_NOISE_VARIANCE, representative_prbs, type1_pilot_grids
 
 
@@ -255,7 +256,7 @@ def _validate_port_mapping(mapping, expected_shape, limit, device, message):
 @torch.inference_mode()
 def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
                   slot, seed, dmrs_csi, num_cells, modulation_order=2, external_timing_s=None, pilot_local=None, pilot_external=None,
-                  pilot_observation=None, physical_ports=None,
+                  pilot_observation=None, physical_ports=None, num_rx_ant=256,
                   return_diagnostics=False, covariance_observer=None, secondary_data=None, additional_data=None,
                   dmrs_symbols=1, port_mapping=None, external_port_mapping=None, ruu_mode="flat"):
     """Synthesize received pilots, train joint IRC, then measure actual SINR.
@@ -345,7 +346,9 @@ def mu_pusch_sinr(local, external, local_active, bands, cells, *, band_prbs,
         ((int(seed) ^ 0x44524D55) + int(slot) * 0x9E3779B97F4A7C15) % (1 << 63))
     # Draw once by absolute DFT port so permuting or changing the selected
     # beams preserves common thermal samples on all overlapping directions.
-    port_count = d if physical_ports is None else 256
+    if physical_ports is not None:
+        rx_panel(num_rx_ant)
+    port_count = d if physical_ports is None else num_rx_ant
     shape = (len(widths), num_cells, 2, 3, port_count, 12)
     ports = None if physical_ports is None else torch.as_tensor(physical_ports, device=device, dtype=torch.long)
 

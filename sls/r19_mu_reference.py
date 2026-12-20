@@ -67,7 +67,7 @@ def oracle_sinr(channels, desired):
 @torch.inference_mode()
 def check_mu_reference(rx, slot, band, cell, users, ranks, starts, local, external, diag, group_index,
                        *, data_time=None, scored_users=None):
-    """Rows (256R oracle, beam oracle, beam ICE, beam RCE), each in dB.
+    """Rows (full-array oracle, beam oracle, beam ICE, beam RCE), each in dB.
 
     Every row refers to one frequency sample / active, served spatial layer.
     No counterfactual feeds the scheduler, the covariance fit or the decoder.
