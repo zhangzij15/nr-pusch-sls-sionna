@@ -139,6 +139,8 @@ class FTP3StudyTest(unittest.TestCase):
                     "10",
                     "--followup-slots",
                     "5",
+                    "--full-buffer-measure-slots",
+                    "5",
                     "--workers",
                     "1",
                     "--profiles",
@@ -149,6 +151,15 @@ class FTP3StudyTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
             self.assertEqual([p["key"] for p in summary["profiles"]], ["ftp3_small_low", "full_buffer"])
+            by_key = {p["key"]: p for p in summary["profiles"]}
+            self.assertAlmostEqual(by_key["ftp3_small_low"]["measurement_seconds"], 0.005)
+            self.assertAlmostEqual(by_key["full_buffer"]["measurement_seconds"], 0.0025)
+            self.assertIsNotNone(by_key["ftp3_small_low"]["zero_arrival_ues"])
+            self.assertIsNotNone(by_key["ftp3_small_low"]["half_window_drift_pct"])
+            self.assertIsNotNone(by_key["full_buffer"]["half_window_drift_pct"])
+            self.assertIsNotNone(by_key["full_buffer"]["band_utilization"])
+            self.assertIsNotNone(by_key["full_buffer"]["mu_shared_ratio"])
+            self.assertEqual(len(by_key["full_buffer"]["mu_group_pct"]), 4)
             self.assertTrue((out_dir / "ftp3_thp_cdf.png").is_file())
             self.assertTrue((out_dir / "ftp3_dashboard.png").is_file())
             self.assertTrue((out_dir / "ecdf_ue_goodput.csv").is_file())

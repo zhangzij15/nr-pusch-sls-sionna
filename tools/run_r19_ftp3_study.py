@@ -145,14 +145,29 @@ DEFAULT_PROFILES: tuple[TrafficProfile, ...] = (
 )
 
 PROFILE_BY_KEY = {p.key: p for p in DEFAULT_PROFILES}
-LPT_PRIORITY = {
-    "full_buffer": 0,
-    "ftp3_std_high": 1,
-    "ftp3_large_med": 2,
-    "ftp3_std_med": 3,
-    "ftp3_std_low": 4,
-    "ftp3_small_low": 5,
+LPT_LOAD_FACTOR = {
+    "full_buffer": 1.00,
+    "ftp3_std_high": 0.78,
+    "ftp3_std_med": 0.48,
+    "ftp3_large_med": 0.45,
+    "ftp3_std_low": 0.24,
+    "ftp3_small_low": 0.22,
 }
+
+
+def _profile_slot_budget(key: str, params: dict) -> tuple[int, int, int]:
+    warm = int(params["warmup_slots"])
+    prof = PROFILE_BY_KEY[key]
+    fb_meas = params.get("full_buffer_measure_slots")
+    meas = int(fb_meas) if (prof.traffic == "full_buffer" and fb_meas is not None) else int(params["measure_slots"])
+    followup = int(params["followup_slots"]) if prof.traffic == "ftp3" else 0
+    return warm, meas, followup
+
+
+def _estimate_profile_cost(key: str, params: dict) -> float:
+    warm, meas, followup = _profile_slot_budget(key, params)
+    return float(warm + meas + followup) * LPT_LOAD_FACTOR.get(key, 0.5)
+
 
 _WORKER_INIT_LOCK = None
 
@@ -187,9 +202,7 @@ def _simulate_single_profile(
     from sls.r19_receiver import Receiver
 
     started = time.perf_counter()
-    warm = int(params["warmup_slots"])
-    meas = int(params["measure_slots"])
-    followup = int(params["followup_slots"]) if profile.traffic == "ftp3" else 0
+    warm, meas, followup = _profile_slot_budget(profile.key, params)
     dmrs_symbols = int(params["dmrs_symbols"])
     re_per_prb = 12 * (14 - dmrs_symbols)
 
@@ -246,11 +259,21 @@ def _simulate_single_profile(
         ruu_mode=params["ruu_mode"],
     )
 
+    total_slots = warm + meas + followup
+    mid_slot = warm + meas // 2
+    progress_step = max(1, total_slots // 5) if total_slots >= 4000 else total_slots + 1
+    next_progress = progress_step
+
     ul_index = 0
     active_ue_samples = []
+    half1_bits = None
+    half1_active_count = 0
     for slot in range(warm + meas):
         if slot == warm:
             receiver.clear_interference_stats()
+        if slot == mid_slot:
+            half1_bits = int(state.measured.sum())
+            half1_active_count = len(active_ue_samples)
         state.traffic.step_arrivals(slot)
         if slot % 5 != 4:
             continue
@@ -259,12 +282,40 @@ def _simulate_single_profile(
         receiver.update_srs(slot)
         state.transmit(slot, ul_index, receiver, link)
         ul_index += 1
+        if slot + 1 >= next_progress and next_progress < total_slots:
+            pct = int(round(100.0 * (slot + 1) / total_slots))
+            elapsed = time.perf_counter() - started
+            print(
+                f"[ftp3-study] seed={seed} profile={profile.key} progress {pct}% "
+                f"({slot + 1}/{total_slots} slots, elapsed={elapsed:.0f}s)",
+                flush=True,
+            )
+            next_progress += progress_step
 
     # Capture exact [warm, warm + meas) measurement-window snapshot & accounting assertions.
     measure_res = state.result()
     measure_res["interference"] = receiver.interference_stats()
     measure_ul_slots = len(active_ue_samples)
     mean_active_ues = float(np.mean(active_ue_samples)) if active_ue_samples else 0.0
+
+    # First-half vs second-half measurement stability diagnostics.
+    slot_s = cfg.slot_seconds
+    total_bits = int(np.sum(measure_res["ue_bits"]))
+    if half1_bits is None:
+        half1_bits = 0
+    half2_bits = total_bits - half1_bits
+    half1_s = max(slot_s, (mid_slot - warm) * slot_s)
+    half2_s = max(slot_s, (warm + meas - mid_slot) * slot_s)
+    half1_sys_mbps = half1_bits / (half1_s * 1e6)
+    half2_sys_mbps = half2_bits / (half2_s * 1e6)
+    mean_half = 0.5 * (half1_sys_mbps + half2_sys_mbps)
+    half_drift_pct = ((half2_sys_mbps - half1_sys_mbps) / mean_half * 100.0) if mean_half > 0 else 0.0
+    half1_active = float(np.mean(active_ue_samples[:half1_active_count])) if half1_active_count > 0 else mean_active_ues
+    half2_active = (
+        float(np.mean(active_ue_samples[half1_active_count:]))
+        if len(active_ue_samples) > half1_active_count
+        else mean_active_ues
+    )
 
     # For FTP3, step a loaded follow-up drain window so files arriving near the end
     # of [warm, warm + meas) finish under realistic steady-state interference.
@@ -277,25 +328,43 @@ def _simulate_single_profile(
             receiver.update_srs(slot)
             state.transmit(slot, ul_index, receiver, link)
             ul_index += 1
+            if slot + 1 >= next_progress and next_progress < total_slots:
+                pct = int(round(100.0 * (slot + 1) / total_slots))
+                elapsed = time.perf_counter() - started
+                print(
+                    f"[ftp3-study] seed={seed} profile={profile.key} progress {pct}% "
+                    f"({slot + 1}/{total_slots} slots, elapsed={elapsed:.0f}s)",
+                    flush=True,
+                )
+                next_progress += progress_step
 
         file_bits = 8 * int(profile.file_bytes)
-        slot_s = cfg.slot_seconds
         cohort = state.traffic.cohort
+        arrived_per_ue = np.zeros(cfg.num_users, dtype=np.int64)
         delays_s = []
         upt_mbps = []
         censored = 0
-        for _ue, arr_slot, done_slot in cohort:
+        for ue_idx, arr_slot, done_slot in cohort:
+            arrived_per_ue[int(ue_idx)] += 1
             if done_slot is None:
                 censored += 1
             else:
                 d_s = (done_slot - arr_slot) * slot_s
                 delays_s.append(d_s)
                 upt_mbps.append(file_bits / (d_s * 1e6))
+        ue_bits_arr = np.asarray(measure_res["ue_bits"], dtype=np.int64)
+        zero_arrival_ues = int(np.count_nonzero(arrived_per_ue == 0))
+        zero_rate_with_arrivals = int(np.count_nonzero((ue_bits_arr == 0) & (arrived_per_ue > 0)))
         cohort_metrics = {
             "cohort_arrived_files": len(cohort),
             "cohort_completed_files": len(delays_s),
             "cohort_unfinished_files": censored,
             "cohort_completion_rate": (len(delays_s) / len(cohort)) if cohort else 1.0,
+            "zero_arrival_ues": zero_arrival_ues,
+            "zero_rate_with_arrivals_ues": zero_rate_with_arrivals,
+            "arrivals_per_ue_min": int(arrived_per_ue.min()) if arrived_per_ue.size else 0,
+            "arrivals_per_ue_p5": float(np.percentile(arrived_per_ue, 5)) if arrived_per_ue.size else 0.0,
+            "arrivals_per_ue_mean": float(arrived_per_ue.mean()) if arrived_per_ue.size else 0.0,
             "followup_seconds": followup * slot_s,
             "cohort_delays_s": delays_s,
             "cohort_upt_mbps": upt_mbps,
@@ -309,11 +378,18 @@ def _simulate_single_profile(
     return {
         "seed": seed,
         "profile": asdict(profile),
-        "measurement_seconds": meas * cfg.slot_seconds,
-        "warmup_seconds": warm * cfg.slot_seconds,
-        "followup_seconds": followup * cfg.slot_seconds,
+        "measurement_seconds": meas * slot_s,
+        "warmup_seconds": warm * slot_s,
+        "followup_seconds": followup * slot_s,
         "measure_ul_slots": measure_ul_slots,
         "mean_active_ues": mean_active_ues,
+        "stability": {
+            "half1_sys_mbps": round(half1_sys_mbps, 4),
+            "half2_sys_mbps": round(half2_sys_mbps, 4),
+            "half_window_drift_pct": round(half_drift_pct, 3),
+            "half1_mean_active_ues": round(half1_active, 3),
+            "half2_mean_active_ues": round(half2_active, 3),
+        },
         "prb_utilization": prb_util,
         "ue_metadata": {
             "serving": serving.tolist(),
@@ -360,24 +436,33 @@ def _worker_shard_task(task: dict) -> list[dict]:
                 torch.cuda.synchronize(dev)
                 torch.cuda.empty_cache()
 
+        max_slots = max(sum(_profile_slot_budget(k, params)) for k in profile_keys)
+        use_srs_cache = len(profile_keys) > 1 and max_slots <= 20000
         srs_cache = {}
-        for key in profile_keys:
-            profile = PROFILE_BY_KEY[key]
-            with srs_report_cache(srs_cache):
-                row = _simulate_single_profile(channel, seed, profile, params, link)
-            row["drop_fingerprint_sha256"] = fingerprint
-            sys_mbps = float(np.sum(row["measure_result"]["ue_bits"]) / (row["measurement_seconds"] * 1e6))
-            upt_note = ""
-            if row["cohort_metrics"] is not None and row["cohort_metrics"]["cohort_upt_mbps"]:
-                med_upt = float(np.median(row["cohort_metrics"]["cohort_upt_mbps"]))
-                comp = row["cohort_metrics"]["cohort_completion_rate"] * 100.0
-                upt_note = f", UPT_P50={med_upt:.2f} Mbps, comp={comp:.1f}%"
-            print(
-                f"[ftp3-study] seed={seed} profile={key} done ({row['runtime_seconds']:.1f}s): "
-                f"sys={sys_mbps:.1f} Mbps, PRB_util={row['prb_utilization']*100:.1f}%{upt_note}",
-                flush=True,
-            )
-            outputs.append(row)
+        try:
+            for key in profile_keys:
+                profile = PROFILE_BY_KEY[key]
+                cache_ctx = srs_report_cache(srs_cache) if use_srs_cache else _NullContext()
+                with cache_ctx:
+                    row = _simulate_single_profile(channel, seed, profile, params, link)
+                row["drop_fingerprint_sha256"] = fingerprint
+                sys_mbps = float(np.sum(row["measure_result"]["ue_bits"]) / (row["measurement_seconds"] * 1e6))
+                drift = row.get("stability", {}).get("half_window_drift_pct")
+                drift_note = "" if drift is None else f", drift={drift:+.1f}%"
+                upt_note = ""
+                if row["cohort_metrics"] is not None and row["cohort_metrics"]["cohort_upt_mbps"]:
+                    med_upt = float(np.median(row["cohort_metrics"]["cohort_upt_mbps"]))
+                    comp = row["cohort_metrics"]["cohort_completion_rate"] * 100.0
+                    zero_arr = row["cohort_metrics"].get("zero_arrival_ues", 0)
+                    upt_note = f", UPT_P50={med_upt:.2f} Mbps, comp={comp:.1f}%, zero_arr={zero_arr}"
+                print(
+                    f"[ftp3-study] seed={seed} profile={key} done ({row['runtime_seconds']:.1f}s): "
+                    f"sys={sys_mbps:.1f} Mbps, PRB_util={row['prb_utilization']*100:.1f}%{drift_note}{upt_note}",
+                    flush=True,
+                )
+                outputs.append(row)
+        finally:
+            srs_cache.clear()
     finally:
         channel = None
         if dev.type == "cuda":
@@ -419,9 +504,25 @@ def aggregate_study(rows: list[dict], profiles: list[TrafficProfile]) -> dict:
         upt_all = []
         delay_ms_all = []
         arrived_files = completed_files = unfinished_files = 0
+        zero_arrival_ues_total = 0
+        zero_rate_with_arrivals_total = 0
+        has_zero_arr_field = False
+        arrivals_min_list = []
+        arrivals_mean_list = []
+        half_drifts = []
+        half1_active_list = []
+        half2_active_list = []
         first_att = first_nack = all_att = all_nack = 0
         mcs_weighted = 0.0
         rank_counts = np.zeros(4, dtype=np.int64)
+        total_layer_tbs = 0
+        total_attempt_tbs = 0
+        occ_band_slots = 0
+        total_band_slots = 0
+        mu_shared_slots = 0
+        mu_groups = np.zeros(4, dtype=np.int64)
+        ue_attempts_mc = 0
+        has_mc = False
         prb_utils = []
         active_ues = []
         runtimes = []
@@ -434,12 +535,36 @@ def aggregate_study(rows: list[dict], profiles: list[TrafficProfile]) -> dict:
             prb_utils.append(float(r["prb_utilization"]))
             active_ues.append(float(r["mean_active_ues"]))
             runtimes.append(float(r["runtime_seconds"]))
+            mc = r["measure_result"].get("measurement_counts")
+            ul_slots = int(r.get("measure_ul_slots", 0))
+            if isinstance(mc, dict) and "occupied_cell_band_slots" in mc and ul_slots > 0:
+                has_mc = True
+                occ_i = int(mc["occupied_cell_band_slots"])
+                sh_i = int(mc.get("mu_shared_cell_band_slots", 0))
+                occ_band_slots += occ_i
+                total_band_slots += ul_slots * base.NETWORK.num_sectors * len(base.BANDS)
+                mu_shared_slots += sh_i
+                mu_groups[0] += max(0, occ_i - sh_i)
+                mu_groups[1] += int(mc.get("mu_shared_groups_2", 0))
+                mu_groups[2] += int(mc.get("mu_shared_groups_3", 0))
+                mu_groups[3] += int(mc.get("mu_shared_groups_4", 0))
+                ue_attempts_mc += int(mc.get("first_attempts", 0)) + int(mc.get("retries", 0))
+            stab = r.get("stability")
+            if isinstance(stab, dict):
+                if stab.get("half_window_drift_pct") is not None:
+                    half_drifts.append(float(stab["half_window_drift_pct"]))
+                if stab.get("half1_mean_active_ues") is not None:
+                    half1_active_list.append(float(stab["half1_mean_active_ues"]))
+                if stab.get("half2_mean_active_ues") is not None:
+                    half2_active_list.append(float(stab["half2_mean_active_ues"]))
 
             for rc in r["measure_result"]["radio_counts"]:
                 tbs = int(rc["tbs_count"])
                 nacks = int(rc["nacks"])
                 all_att += tbs
                 all_nack += nacks
+                total_attempt_tbs += tbs
+                total_layer_tbs += tbs * int(rc["rank"])
                 if rc["attempt"] == "initial":
                     first_att += tbs
                     first_nack += nacks
@@ -451,6 +576,12 @@ def aggregate_study(rows: list[dict], profiles: list[TrafficProfile]) -> dict:
                 arrived_files += int(cm["cohort_arrived_files"])
                 completed_files += int(cm["cohort_completed_files"])
                 unfinished_files += int(cm["cohort_unfinished_files"])
+                if "zero_arrival_ues" in cm:
+                    has_zero_arr_field = True
+                    zero_arrival_ues_total += int(cm["zero_arrival_ues"])
+                    zero_rate_with_arrivals_total += int(cm.get("zero_rate_with_arrivals_ues", 0))
+                    arrivals_min_list.append(int(cm.get("arrivals_per_ue_min", 0)))
+                    arrivals_mean_list.append(float(cm.get("arrivals_per_ue_mean", 0.0)))
                 upt_all.extend(cm["cohort_upt_mbps"])
                 delay_ms_all.extend(d * 1e3 for d in cm["cohort_delays_s"])
 
@@ -472,11 +603,19 @@ def aggregate_study(rows: list[dict], profiles: list[TrafficProfile]) -> dict:
             "traffic": prof.traffic,
             "file_bytes": prof.file_bytes if prof.traffic == "ftp3" else None,
             "lambda_per_ue": prof.lambda_per_ue if prof.traffic == "ftp3" else None,
+            "measurement_seconds": float(grp[0]["measurement_seconds"]),
             "offered_mbps_per_ue": prof.offered_mbps_per_ue,
             "offered_system_mbps": offered_sys,
             "delivered_system_mbps": float(np.mean(sys_mbps_per_seed)),
             "ue_samples": int(ue_vec.size),
             "zero_rate_ues": int(np.count_nonzero(ue_vec == 0.0)),
+            "zero_arrival_ues": zero_arrival_ues_total if (prof.traffic == "ftp3" and has_zero_arr_field) else (0 if prof.traffic == "full_buffer" else None),
+            "zero_rate_with_arrivals_ues": zero_rate_with_arrivals_total if (prof.traffic == "ftp3" and has_zero_arr_field) else (int(np.count_nonzero(ue_vec == 0.0)) if prof.traffic == "full_buffer" else None),
+            "arrivals_per_ue_min": min(arrivals_min_list) if arrivals_min_list else None,
+            "arrivals_per_ue_mean": round(float(np.mean(arrivals_mean_list)), 2) if arrivals_mean_list else None,
+            "half_window_drift_pct": round(float(np.mean(half_drifts)), 3) if half_drifts else None,
+            "half1_mean_active_ues": round(float(np.mean(half1_active_list)), 2) if half1_active_list else None,
+            "half2_mean_active_ues": round(float(np.mean(half2_active_list)), 2) if half2_active_list else None,
             "ue_goodput_mbps": _quantiles(ue_vec),
             "cohort_arrived_files": arrived_files if prof.traffic == "ftp3" else None,
             "cohort_completed_files": completed_files if prof.traffic == "ftp3" else None,
@@ -485,6 +624,21 @@ def aggregate_study(rows: list[dict], profiles: list[TrafficProfile]) -> dict:
             "file_upt_mbps": _quantiles(upt_vec) if prof.traffic == "ftp3" else None,
             "file_delay_ms": _quantiles(delay_vec) if prof.traffic == "ftp3" else None,
             "prb_utilization": float(np.mean(prb_utils)),
+            "band_utilization": (occ_band_slots / total_band_slots) if (has_mc and total_band_slots > 0) else None,
+            "mu_shared_ratio": (mu_shared_slots / occ_band_slots) if (has_mc and occ_band_slots > 0) else None,
+            "mu_group_pct": (
+                [round(float(x), 2) for x in (mu_groups / occ_band_slots * 100.0)]
+                if (has_mc and occ_band_slots > 0)
+                else None
+            ),
+            "avg_ues_per_occupied_band": (
+                round(ue_attempts_mc / occ_band_slots, 3) if (has_mc and occ_band_slots > 0) else None
+            ),
+            "avg_layers_per_occupied_band": (
+                round((ue_attempts_mc / occ_band_slots) * (total_layer_tbs / max(1, total_attempt_tbs)), 3)
+                if (has_mc and occ_band_slots > 0 and total_attempt_tbs > 0)
+                else None
+            ),
             "mean_active_ues": float(np.mean(active_ues)),
             "initial_bler": (first_nack / first_att) if first_att else None,
             "all_bler": (all_nack / all_att) if all_att else None,
@@ -607,10 +761,16 @@ def _plot_figures(out_dir: Path, agg: dict, profiles: list[TrafficProfile], meta
         handlelength=2.4,
         borderpad=0.6,
     )
+    fb_meas_s = meta.get("full_buffer_measure_seconds", meta["measure_seconds"])
+    win_str = (
+        f"FTP3 {meta['measure_seconds']:g} s + {meta['followup_seconds']:g} s drain · FB {fb_meas_s:g} s"
+        if fb_meas_s != meta["measure_seconds"]
+        else f"{meta['measure_seconds']:g} s window"
+    )
     fig1.suptitle(
         f"5G NR Rel-19 6.7 GHz UMa {meta['num_rx_ant']}R×4T High-Fidelity (SRS/DMRS RCE) · "
-        f"FTP Model 3 Traffic Profiles ({meta['total_ues_per_curve']} UEs, {meta['measure_seconds']:g} s window)",
-        fontsize=12,
+        f"FTP Model 3 Traffic Profiles ({meta['total_ues_per_curve']} UEs, {win_str})",
+        fontsize=11.5,
         fontweight="bold",
     )
     fig1.savefig(out_dir / "ftp3_thp_cdf.png", dpi=240, bbox_inches="tight", pad_inches=0.14)
@@ -727,13 +887,17 @@ def _write_markdown_report(out_dir: Path, agg: dict, meta: dict) -> None:
     def _fmt(v, fmt=".2f"):
         return "—" if v is None else format(v, fmt)
 
+    fb_meas_s = meta.get("full_buffer_measure_seconds", meta["measure_seconds"])
+    fb_win_note = (
+        f"（Full Buffer 测量窗 `{fb_meas_s:g} s`）" if fb_meas_s != meta["measure_seconds"] else ""
+    )
     lines = [
         "# 5G NR Rel-19 上行 FTP Model 3（突发缓存）典型业务模型吞吐率 CDF 仿真报告",
         "",
         f"- **无线与接收机配置**：6.7 GHz UMa 7 站 21 小区（210 室外混速 UE：80% 3 km/h + 20% 30 km/h），"
         f"**{meta['num_rx_ant']}R × 4T**，高保真 Rel-18/19 模式（双符号 Type-1 DM-RS 144-RE + 线性色散 `R_uu` + 3GPP 4T 码本 `partialAndNonCoherent / mode1` + 16D 联合 MMSE-IRC + 4-UE FD-OCC PF + 7 上下文 OLLA），"
         f"CSI 设定：`SRS {meta['srs_csi'].upper()} / DMRS {meta['dmrs_csi'].upper()}`。",
-        f"- **配对与时间窗**：种子 `{meta['seeds']}`（同种子 6 组业务共享完全相同的物理无线信道撒点），预热 `{meta['warmup_seconds']:g} s` + 正式测量 `{meta['measure_seconds']:g} s` + FTP3 稳态排空随访 `{meta['followup_seconds']:g} s`。",
+        f"- **配对与时间窗**：种子 `{meta['seeds']}`（同种子 6 组业务共享完全相同的物理无线信道撒点），预热 `{meta['warmup_seconds']:g} s` + FTP3 正式测量 `{meta['measure_seconds']:g} s` + 稳态排空随访 `{meta['followup_seconds']:g} s`{fb_win_note}。",
         "",
         "![FTP Model 3 吞吐率 CDF 主图](ftp3_thp_cdf.png)",
         "",
@@ -771,13 +935,61 @@ def _write_markdown_report(out_dir: Path, agg: dict, meta: dict) -> None:
 
     lines.extend([
         "",
-        "## 二、关键物理层与队列指标说明",
+        "## 二、各场景资源利用率（RU）与 MU-MIMO 空分复用明细",
+        "",
+        "| 业务工况 | PRB RU 率 | 子带时隙 RU 率 | MU-MIMO 复用率 | 1 / 2 / 3 / 4 UE 占用占比 | 每占用子带均 UE / 均空分层数 | 平均活跃 UE |",
+        "| --- | ---: | ---: | ---: | :---: | ---: | ---: |",
+    ])
+    for e in agg["profiles"]:
+        band_ru = "—" if e.get("band_utilization") is None else f"{e['band_utilization']*100:.2f}%"
+        mu_ru = "—" if e.get("mu_shared_ratio") is None else f"{e['mu_shared_ratio']*100:.2f}%"
+        grp_pct = (
+            "—"
+            if e.get("mu_group_pct") is None
+            else " / ".join(f"{v:.1f}%" for v in e["mu_group_pct"])
+        )
+        avg_ul = (
+            "—"
+            if e.get("avg_ues_per_occupied_band") is None
+            else f"{e['avg_ues_per_occupied_band']:.2f} UE / {_fmt(e.get('avg_layers_per_occupied_band'), '.2f')} 层"
+        )
+        lines.append(
+            f"| **{e['cn_label']}** | **{e['prb_utilization']*100:.2f}%** | {band_ru} | {mu_ru} | "
+            f"{grp_pct} | {avg_ul} | {e['mean_active_ues']:.1f} / {e['ue_samples']} |"
+        )
+
+    lines.extend([
+        "",
+        "## 三、稳态收敛与零到达核验",
+        "",
+        "| 业务工况 | 单 UE 最少/均值到达数 | 无包到达 UE | 有包零速率 UE | 前/后半窗活跃 UE | 半窗吞吐漂移 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    for e in agg["profiles"]:
+        arr_stat = (
+            "—"
+            if e.get("arrivals_per_ue_min") is None
+            else f"{e['arrivals_per_ue_min']} / {e['arrivals_per_ue_mean']:.1f}"
+        )
+        za = "—" if e.get("zero_arrival_ues") is None else str(e["zero_arrival_ues"])
+        zr = "—" if e.get("zero_rate_with_arrivals_ues") is None else str(e["zero_rate_with_arrivals_ues"])
+        act = (
+            "—"
+            if e.get("half1_mean_active_ues") is None
+            else f"{e['half1_mean_active_ues']:.1f} → {e['half2_mean_active_ues']:.1f}"
+        )
+        drift = "—" if e.get("half_window_drift_pct") is None else f"{e['half_window_drift_pct']:+.2f}%"
+        lines.append(f"| **{e['cn_label']}** | {arr_stat} | {za} | {zr} | {act} | {drift} |")
+
+    lines.extend([
+        "",
+        "## 四、关键物理层与队列指标说明",
         "",
         "- **UE 日历时间吞吐率（Calendar-Time Goodput）**：正式测量窗内单 UE 成功交付净比特除以测量时长，轻中载下紧贴名义到达负载，重载下被边缘 UE 的无线容量瓶颈和 Full-Buffer 饱和包络截断。",
         "- **突发文件用户感知吞吐率（UPT, User-Perceived Throughput）**：3GPP TR 36.872 标准非满缓存吞吐指标（`文件比特数 / 从到达至最终 ACK 完成时延`）。低负载下由于小区内竞争少、跨小区干扰轻，单次突发可瞬时占满带宽，UPT 显著高于 Full-Buffer 均摊速率；负载上升或大文件长时间占道时，UPT 随竞争与干扰增强而下降。",
         "- **同均值不同突发粒度对比（`50 kB × 5.0/s` vs `0.5 MB × 0.5/s`）**：两组名义均值负载均为 `2.0 Mbps/UE`（21 小区共 `420 Mbps`），可直接观察突发包增大 10 倍后对 UPT、传输时延及短时干扰突刺的影响。",
         "",
-        "## 三、产物文件",
+        "## 五、产物文件",
         "",
         "- 汇总指标：[summary.json](summary.json)",
         "- 经验 CDF 明细：[ecdf_ue_goodput.csv](ecdf_ue_goodput.csv) · [ecdf_file_upt.csv](ecdf_file_upt.csv)",
@@ -793,9 +1005,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--first-seed", type=int, default=42)
     parser.add_argument("--seeds", type=int, default=1)
-    parser.add_argument("--warmup-slots", type=int, default=4000)
-    parser.add_argument("--measure-slots", type=int, default=8000)
-    parser.add_argument("--followup-slots", type=int, default=2000)
+    parser.add_argument("--warmup-slots", type=int, default=8000)
+    parser.add_argument("--measure-slots", type=int, default=40000)
+    parser.add_argument("--followup-slots", type=int, default=8000)
+    parser.add_argument(
+        "--full-buffer-measure-slots",
+        type=int,
+        default=None,
+        help="Optional separate measurement slots for full_buffer (defaults to --measure-slots).",
+    )
     parser.add_argument("--num-rx-ant", type=int, choices=RX_ANTENNAS, default=256)
     parser.add_argument("--users-per-sector", type=int, default=10)
     parser.add_argument("--p0-dbm", type=float, default=-96.0)
@@ -840,13 +1058,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.replot_only:
         out_dir = Path(args.output)
         raw_dir = out_dir / "profiles"
-        meta = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))["meta"]
+        prev_summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+        meta = prev_summary["meta"]
         all_rows = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(raw_dir.glob("*.json"))]
         present_keys = {r["profile"]["key"] for r in all_rows}
         selected = [p for p in DEFAULT_PROFILES if p.key in present_keys]
         agg = aggregate_study(all_rows, selected)
+        summary_payload = {
+            "meta": meta,
+            "ecdf_ue_goodput_rows": prev_summary.get("ecdf_ue_goodput_rows"),
+            "ecdf_file_upt_rows": prev_summary.get("ecdf_file_upt_rows"),
+            "profiles": agg["profiles"],
+        }
+        (out_dir / "summary.json").write_text(json.dumps(summary_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         _plot_figures(out_dir, agg, selected, meta)
-        print(f"[ftp3-study] Replotted figures in {out_dir}", flush=True)
+        _write_markdown_report(out_dir, agg, meta)
+        print(f"[ftp3-study] Replotted figures and updated reports in {out_dir}", flush=True)
         return 0
     device = "cuda:0" if str(args.device).strip() == "cuda" else str(args.device).strip()
     selected = [PROFILE_BY_KEY[k] for k in args.profiles] if args.profiles else list(DEFAULT_PROFILES)
@@ -858,6 +1085,7 @@ def main(argv: list[str] | None = None) -> int:
         "warmup_slots": args.warmup_slots,
         "measure_slots": args.measure_slots,
         "followup_slots": args.followup_slots,
+        "full_buffer_measure_slots": args.full_buffer_measure_slots,
         "num_rx_ant": args.num_rx_ant,
         "users_per_sector": args.users_per_sector,
         "p0_dbm": args.p0_dbm,
@@ -872,15 +1100,20 @@ def main(argv: list[str] | None = None) -> int:
         "probe_slots": probe_slots,
     }
 
-    # Build LPT-ordered (seed, profile) work items; pack into `workers` shards per seed
-    # when 1 seed has multiple profiles so slowest profiles start immediately on worker 0..k-1.
-    lpt_keys = sorted([p.key for p in selected], key=lambda k: LPT_PRIORITY.get(k, 99))
+    # Build dynamic LPT-ordered (seed, profile) work items based on actual slot × load budget
+    # so the heaviest jobs always start immediately on worker 0..k-1.
+    lpt_keys = sorted([p.key for p in selected], key=lambda k: -_estimate_profile_cost(k, params))
     total_units = len(seed_list) * len(lpt_keys)
     workers, torch_threads = _auto_tune_workers(device, args.num_rx_ant, total_units, args.workers, args.torch_threads)
+    fb_tag = (
+        f", fb_measure={args.full_buffer_measure_slots}"
+        if args.full_buffer_measure_slots is not None
+        else ""
+    )
     print(
         f"[ftp3-study] Starting {len(selected)} profiles × {len(seed_list)} seed(s) "
-        f"({args.num_rx_ant}R, {args.warmup_slots}+{args.measure_slots}+{args.followup_slots} slots) "
-        f"with workers={workers}, torch_threads={torch_threads}, device={device}",
+        f"({args.num_rx_ant}R, {args.warmup_slots}+{args.measure_slots}+{args.followup_slots} slots{fb_tag}) "
+        f"with workers={workers}, torch_threads={torch_threads}, device={device}, lpt={lpt_keys}",
         flush=True,
     )
 
@@ -930,6 +1163,9 @@ def main(argv: list[str] | None = None) -> int:
         (raw_dir / fname).write_text(json.dumps(row, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     agg = aggregate_study(all_rows, selected)
+    fb_meas_slots = (
+        args.full_buffer_measure_slots if args.full_buffer_measure_slots is not None else args.measure_slots
+    )
     meta = {
         "seeds": seed_list,
         "num_rx_ant": args.num_rx_ant,
@@ -938,6 +1174,7 @@ def main(argv: list[str] | None = None) -> int:
         "warmup_seconds": args.warmup_slots * base.NETWORK.slot_seconds,
         "measure_seconds": args.measure_slots * base.NETWORK.slot_seconds,
         "followup_seconds": args.followup_slots * base.NETWORK.slot_seconds,
+        "full_buffer_measure_seconds": fb_meas_slots * base.NETWORK.slot_seconds,
         "srs_csi": args.srs_csi,
         "dmrs_csi": args.dmrs_csi,
         "dmrs_symbols": args.dmrs_symbols,

@@ -38,7 +38,7 @@ pusch-sls [OPTIONS]          # 执行 `pip install -e .` 安装后可用
 | **单种子高保真全网试跑**（抽查细节） | 1 种子、210 UE、双符号 DMRS + 码本 | `python run_pusch_sls.py --preset high_fidelity --seeds 1 --csi-sweep --output results/hifi_1seed` |
 | **复现 10 种子经典 SVD 基线**（4 工况） | 10 种子、210 UE、单符号 DMRS + SVD | `python run_pusch_sls.py --preset outdoor_4mode --csi-sweep --workers 2 --output results/outdoor_4mode_full --resume` |
 | **复现 10 种子高保真 4 工况对照** | 10 种子、210 UE、双符号 DMRS + 码本 | `python run_pusch_sls.py --preset high_fidelity --seeds 10 --csi-sweep --workers 2 --output results/hifi_4mode_10seed --resume` |
-| **配对评估 6 组 FTP Model 3 突发业务** | 210 UE 高保真、`50 kB/0.5 MB/2 MB` + Full Buffer | `python tools/run_r19_ftp3_study.py --device cuda:0 --output results/ftp3_study`（离线重绘可加 `--replot-only`） |
+| **配对评估 6 组 FTP Model 3 突发业务（20 s 稳态 + RU）** | 210 UE 高保真、`4s+20s+4s` + Full Buffer | `python tools/run_r19_ftp3_study.py --device cuda:0 --full-buffer-measure-slots 8000 --output results/ftp3_study_20s`（离线重绘可加 `--replot-only`） |
 | **中断后断点续跑**（自动跳过已完成种子） | 仅补跑未完成的种子 | 重新运行原命令（`--resume` 默认开启，已完成的种子会自动校验并跳过） |
 | **自定义功控或在纯 CPU 上跑单工况** | 以 `quick` 为基础修改 `P0` 与设备 | `python run_pusch_sls.py --preset quick --srs-csi rce --dmrs-csi rce --p0-dbm -100 --device cpu --output results/custom_p0` |
 | **不重跑仿真，仅重绘图表与报告** | 从已有 `seeds/*.json` 重新汇总 | `python run_pusch_sls.py --report-only --output results/outdoor_4mode_full` |
