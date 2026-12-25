@@ -1020,10 +1020,18 @@ def simulation_hash(
     """Hash core engine sources, calibration data, and dependency versions for cache safety."""
     source = hashlib.sha256()
     source.update(f"table1.min_mcs={min_mcs}\n".encode())
-    from importlib.metadata import version
+    from importlib.metadata import PackageNotFoundError, version
     from importlib.resources import files
     from sls.pusch_bler_table import DATA as cb_calibration
     from sls.r19_low_mcs import source_files
+
+    def package_version(name):
+        try:
+            return version(name)
+        except PackageNotFoundError:
+            if name == "sionna":
+                return version("sionna-no-rt")
+            raise
 
     pkg_dir = Path(__file__).resolve().parent
     core_files = (
@@ -1058,7 +1066,7 @@ def simulation_hash(
     ]:
         source.update(read_text_bytes(name))
     for dependency in ("sionna", "torch", "numpy", "scipy"):
-        source.update(f"{dependency}={version(dependency)}\n".encode())
+        source.update(f"{dependency}={package_version(dependency)}\n".encode())
     source.update(read_text_bytes(files("sionna.sys").joinpath("bler_tables", "PDSCH_table1.json")))
     if pf_admission or mu_irc:
         source.update(read_text_bytes(pkg_dir / "r19_pf_admission.py"))

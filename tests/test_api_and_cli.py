@@ -1255,6 +1255,41 @@ class ApiAndCliTest(unittest.TestCase):
             with self.subTest(bad_tc=bad_tc), self.assertRaises(ValueError):
                 TrafficCase("full_buffer", 42, bad_tc["serving"], bad_tc["start"], bad_tc["end"], network=net)
 
+    def test_simulation_hash_falls_back_to_sionna_no_rt_with_identical_digest(self):
+        from importlib.metadata import PackageNotFoundError, version as real_version
+        from sls.engine import simulation_hash
+
+        try:
+            installed_ver = real_version("sionna")
+        except PackageNotFoundError:
+            installed_ver = real_version("sionna-no-rt")
+
+        def fake_sionna(name):
+            if name == "sionna":
+                return installed_ver
+            return real_version(name)
+
+        def fake_no_rt(name):
+            if name == "sionna":
+                raise PackageNotFoundError("sionna")
+            if name == "sionna-no-rt":
+                return installed_ver
+            return real_version(name)
+
+        opts = (True, True, "pilot_ls", "receiver", 0)
+        kw = dict(
+            dmrs_symbols=2,
+            precoding="codebook",
+            codebook_subset="partialAndNonCoherent",
+            full_power_mode="mode1",
+            ruu_mode="linear",
+        )
+        with patch("importlib.metadata.version", side_effect=fake_sionna):
+            digest_full = simulation_hash(*opts, **kw)
+        with patch("importlib.metadata.version", side_effect=fake_no_rt):
+            digest_no_rt = simulation_hash(*opts, **kw)
+        self.assertEqual(digest_full, digest_no_rt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,7 @@ from numbers import Integral, Real
 import os
 import re
 import tempfile
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path, PureWindowsPath
 
 import numpy as np
@@ -240,6 +240,13 @@ def _validate_output_path(raw_output: str | Path) -> Path:
     return path
 
 
+def _sionna_version() -> str:
+    try:
+        return version("sionna")
+    except PackageNotFoundError:
+        return version("sionna-no-rt")
+
+
 def _source_sha256(path: Path | None = None) -> str:
     target = Path(__file__) if path is None else Path(path)
     return hashlib.sha256(target.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
@@ -348,7 +355,7 @@ def main(argv=None):
     output_path = _validate_output_path(args.output)
     torch.set_num_threads(2)
     settings = dict(prbs=13, blocks_per_point=args.blocks, device=device, iterations=20,
-                    sionna=version("sionna"), torch=str(torch.__version__),
+                    sionna=_sionna_version(), torch=str(torch.__version__),
                     source_sha256=_source_sha256(),
                     procedure="PUSCH RV0 TB CRC, APP QAM, boxplus-phi BP; 5-point probit boundary fit; disjoint pilot, fit and holdout seeds.")
     data = _load_existing_calibration(output_path) if output_path.exists() else dict(settings=settings, curves=[])

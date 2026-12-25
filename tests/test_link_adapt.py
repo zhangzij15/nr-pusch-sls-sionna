@@ -262,3 +262,59 @@ class LinkAdaptationTests(unittest.TestCase):
         ):
             with self.subTest(bad_adm=str(bad_adm)), self.assertRaises(ValueError):
                 la.first_transmission(sinr, alloc, admitted=bad_adm)
+
+    def test_short_grant_min_sinr_and_olla_recovery_use_first_encodable_mcs(self):
+        from sls.config import SimConfig
+
+        # At 12 RE/PRB, 1-PRB QPSK MCS 0..9 exceed the 0.95 LDPC rate cap while MCS 10..24 are encodable.
+        la12 = LinkAdapter(SimConfig(num_prbs=2, re_per_prb=12, min_mcs=0))
+        self.assertFalse(bool(la12.encodable[1, :10].any()))
+        self.assertTrue(bool(la12.encodable[1, 10]))
+        self.assertTrue(bool(la12.encodable[2, 0]))
+
+        thr = la12.min_mcs_sinr_by_prbs
+        self.assertTrue(torch.isposinf(thr[0]))
+        self.assertTrue(torch.isfinite(thr[1:]).all())
+        self.assertGreater(thr[1].item(), thr[2].item())
+        for width, first_mcs in ((1, 10), (2, 0)):
+            w_t = torch.tensor([width])
+            col_t = torch.tensor([first_mcs])
+            good = la12._tbler(first_mcs, thr[width].unsqueeze(0), w_t, col_t)
+            bad = la12._tbler(first_mcs, torch.nextafter(thr[width], torch.tensor(0.0)).unsqueeze(0), w_t, col_t)
+            self.assertLessEqual(good.item(), la12.bler_target)
+            self.assertGreater(bad.item(), la12.bler_target)
+
+        sinr = torch.tensor([[10.0, 10.0], [1.0, 1.0], [10.0, 10.0]])
+        alloc = torch.tensor([[True, False], [True, False], [False, False]])
+        recovered = la12.first_transmission(sinr, alloc, torch.full((3,), -15.0))
+        self.assertEqual(recovered.mcs.tolist(), [10, -1, -1])
+        self.assertEqual(recovered.outage.tolist(), [False, True, False])
+        self.assertLessEqual(recovered.tbler[0].item(), la12.bler_target)
+        self.assertGreater(recovered.tbs_bits[0].item(), 0)
+
+        # At 8 RE/PRB, 1-PRB first encodable MCS is 17 (64-QAM, threshold > +7 dB above low-MCS knot range).
+        la8 = LinkAdapter(SimConfig(num_prbs=1, re_per_prb=8, min_mcs=0))
+        self.assertFalse(bool(la8.encodable[1, :17].any()))
+        self.assertTrue(bool(la8.encodable[1, 17]))
+        thr8 = la8.min_mcs_sinr_by_prbs[1]
+        self.assertTrue(math.isfinite(thr8.item()) and thr8.item() > 5.0)
+        self.assertLessEqual(
+            la8._tbler(17, thr8.unsqueeze(0), torch.tensor([1]), torch.tensor([17])).item(),
+            la8.bler_target,
+        )
+        self.assertGreater(
+            la8._tbler(
+                17, torch.nextafter(thr8, torch.tensor(0.0)).unsqueeze(0), torch.tensor([1]), torch.tensor([17])
+            ).item(),
+            la8.bler_target,
+        )
+        rec8 = la8.select_first(torch.tensor([[100.0]]), torch.tensor([[True]]), torch.tensor([-30.0]))
+        self.assertEqual(rec8.tolist(), [17])
+
+        # Width with zero encodable MCS stays +inf and never recovers to an unencodable MCS.
+        la1 = LinkAdapter(SimConfig(num_prbs=1, re_per_prb=1, min_mcs=0))
+        self.assertFalse(bool(la1.encodable[1].any()))
+        self.assertTrue(torch.isposinf(la1.min_mcs_sinr_by_prbs[1]))
+        unenc = la1.first_transmission(torch.tensor([[100.0]]), torch.tensor([[True]]), torch.tensor([-15.0]))
+        self.assertEqual(unenc.mcs.tolist(), [-1])
+        self.assertEqual(unenc.outage.tolist(), [True])

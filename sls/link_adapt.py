@@ -149,26 +149,33 @@ class LinkAdapter:
 
     @cached_property
     def min_mcs_sinr_by_prbs(self) -> torch.Tensor:
-        """Minimum flat linear SINR meeting the lowest enabled MCS target for each width.
+        """Minimum flat linear SINR meeting the lowest encodable MCS target for each width.
 
         Sionna rounds to the nearest interpolation-grid index. Find the first
         admissible grid cell, then refine its lower edge in the lookup's own
         float32 precision. An empty grant or absent qualifying cell has +inf.
         """
-        grid_db = torch.arange(*self.phy.snr_db_interp_min_max_delta, dtype=torch.float64)
+        phy_db = torch.arange(*self.phy.snr_db_interp_min_max_delta, dtype=torch.float64)
         if self.low is not None:
-            knots = torch.as_tensor(self.low.db_knots)
-            grid_db = torch.cat((knots[:1] - 10., knots, knots[-1:] + 10.))
-        grid = (10 ** (grid_db / 10)).float()
+            knots = torch.as_tensor(self.low.db_knots, dtype=torch.float64)
+            grid_db = torch.unique(torch.cat((knots[:1] - 10., knots, knots[-1:] + 10., phy_db)), sorted=True)
+        else:
+            grid_db = phy_db
+        grid = torch.unique((10 ** (grid_db / 10)).float(), sorted=True)
         widths = torch.arange(1, self.tbs.shape[0])
+        first_col = self.encodable[widths].int().argmax(dim=1)
+        first_mcs = self.mcs[first_col]
         levels = grid.expand(len(widths), -1)
-        acceptable = self._tbler(self.min_mcs, levels, widths[:, None].expand_as(levels), 0) <= self.bler_target
+        acceptable = (
+            self._tbler(first_mcs[:, None], levels, widths[:, None].expand_as(levels), first_col[:, None])
+            <= self.bler_target
+        )
         first = acceptable.int().argmax(dim=1)
         upper = grid[first]
         lower = grid[(first - 1).clamp_min(0)]
-        for _ in range(24):
+        for _ in range(32):
             mid = (upper + lower) / 2
-            ok = self._tbler(self.min_mcs, mid, widths, 0) <= self.bler_target
+            ok = self._tbler(first_mcs, mid, widths, first_col) <= self.bler_target
             upper, lower = torch.where(ok, mid, upper), torch.where(ok, lower, mid)
         # Values below the source grid are clamped to the first grid cell.
         threshold = torch.where(first == 0, 0., upper)
@@ -201,9 +208,11 @@ class LinkAdapter:
         selected = torch.where(eligible, mcs_grid, -1).amax(dim=1)
         if offset_db is not None:
             # An overly pessimistic controller would otherwise never get new
-            # feedback. The lowest enabled MCS must still meet its unshifted target.
-            recover = (selected == -1) & (counts > 0) & (baseline[:, 0] <= self.bler_target)
-            selected = torch.where(recover, self.min_mcs, selected)
+            # feedback. The lowest encodable MCS must still meet its unshifted target.
+            ue = torch.arange(len(counts), device=counts.device)
+            first_col = self.encodable[counts].int().argmax(dim=1)
+            recover = (selected == -1) & (counts > 0) & (baseline[ue, first_col] <= self.bler_target)
+            selected = torch.where(recover, self.mcs[first_col], selected)
         return selected, baseline, counts
 
     def _first_transmission(self, sinr, allocation, offset_db, measure, admitted):
