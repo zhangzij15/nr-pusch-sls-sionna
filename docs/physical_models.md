@@ -474,7 +474,7 @@ $$
 > 通俗理解：为了同时回答“网络满载极限能跑多快”和“日常突发传文件卡不卡”两个问题，仿真内置了两种截然不同的数据源：满缓存让每部手机一直有发不完的数据包，用来压测系统峰值吞吐与 MU-MIMO 配对效率；FTP Model 3 则让手机随机突发上传 500 KB 文件，并严格核对每个字节从排队、重传到签收的完整守恒。
 
 - **满缓存业务（`FullBufferSource`）**：每个 UE 持续有无限待发比特，用于评估饱和负载下的系统容量、MU-MIMO 配对效率与全网 UE 吞吐量 CDF。
-- **3GPP TR 36.872 FTP Model 3（`FTP3Traffic`）**：每 UE 独立泊松到达（默认到达率 $`0.2\ \text{file/s}`$、单文件 $`500{,}000\ \text{bytes}`$），严格按“载荷预留 → ACK 确认交付 / HARQ 耗尽释放回队列”语义与 `HarqManager` 联动，实现精确比特守恒。
+- **3GPP TR 36.872 FTP Model 3（`FTP3Traffic`）**：每 UE 独立泊松到达（默认到达率 $`0.2\ \text{file/s}`$、单文件 $`500{,}000\ \text{bytes}`$），严格按“载荷预留 → ACK 确认交付 / HARQ 耗尽释放回队列”语义与 `HarqManager` 联动，实现精确比特守恒。配合 [`tools/run_r19_ftp3_study.py`](../tools/run_r19_ftp3_study.py) 可在同物理撒点上对多组典型 `(file_bytes, \lambda)` 突发业务与 Full Buffer 进行配对评估，并在测量窗后追加稳态排空随访窗统计 3GPP 突发文件用户感知吞吐率 $`\text{UPT} = \text{file\_bits} / (t_{\text{done}} - t_{\text{arr}})`$ 与完成时延 CDF。
 
 ---
 

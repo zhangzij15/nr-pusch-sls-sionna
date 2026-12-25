@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/Sionna-2.2%2B-0D9488?style=flat-square&logo=nvidia&logoColor=white" alt="Sionna 2.2+" />
   <img src="https://img.shields.io/badge/3GPP%20Rel--19-6.7%20GHz%20UMa-1D4ED8?style=flat-square" alt="3GPP Rel-19 6.7 GHz UMa" />
   <img src="https://img.shields.io/badge/Array-32R%20%2F%2064R%20%2F%20128R%20%2F%20256R%20%C3%97%204T%20MU--IRC-0284C7?style=flat-square" alt="32R / 64R / 128R / 256R x 4T MU-IRC" />
-  <img src="https://img.shields.io/badge/Tests-362%20Passing-059669?style=flat-square" alt="362 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-367%20Passing-059669?style=flat-square" alt="367 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square" alt="MIT License" />
   <img src="https://img.shields.io/badge/Compute-CUDA%20%26%20CPU-475569?style=flat-square" alt="CUDA and CPU" />
 </p>
@@ -25,6 +25,7 @@
   <a href="#核心仿真能力一览">核心能力</a> &nbsp;·&nbsp;
   <a href="#10-种子仿真基准">10 种子基准</a> &nbsp;·&nbsp;
   <a href="#高保真模式对照">高保真对照</a> &nbsp;·&nbsp;
+  <a href="#ftp-model-3-突发业务对照">FTP3 突发业务</a> &nbsp;·&nbsp;
   <a href="docs/architecture.md">架构设计</a> &nbsp;·&nbsp;
   <a href="docs/api_and_cli.md">CLI &amp; API</a> &nbsp;·&nbsp;
   <a href="docs/physical_models.md">物理模型</a>
@@ -276,6 +277,46 @@ if __name__ == "__main__":
 
 ---
 
+## FTP Model 3 突发业务对照
+
+> **配对突发业务配置（256R × 4T 高保真 `SRS RCE / DMRS RCE`）**：在同一物理无线信道撒点（`seed = 42`、210 部纯室外混速 UE、双符号 Type-1 DM-RS `144 RE/PRB`、线性色散 `R_uu`、3GPP 4T 码本 `partialAndNonCoherent / mode1`）上，配对评估 **5 组典型 3GPP TR 36.872 / TR 38.802 FTP Model 3 突发缓存业务**与 **Full Buffer 满缓存上界参照**（`2 s` 预热 + `4 s` 正式测量 + `1 s` 稳态加载排空随访，按 3GPP 口径分别统计 UE 日历时间吞吐率与突发文件用户感知吞吐率 UPT）。复现脚本见 [`tools/run_r19_ftp3_study.py`](tools/run_r19_ftp3_study.py)。
+
+<p align="center">
+  <img src="docs/assets/ftp3_thp_cdf.png" alt="Rel-19 256R×4T 高保真模式下 6 组典型 FTP Model 3 与 Full Buffer 业务的 UE 日历吞吐率 CDF 与突发文件 UPT CDF" width="100%" /><br />
+  <em>图 5：Rel-19 256R × 4T 高保真（SRS/DMRS RCE）配对信道下的 6 组典型业务吞吐率 CDF — (a) UE 日历时间有效吞吐率 CDF（对比 Full Buffer 容量包络）；(b) 3GPP TR 36.872 突发文件用户感知吞吐率（UPT）CDF。</em>
+</p>
+
+<p align="center">
+  <img src="docs/assets/ftp3_dashboard.png" alt="FTP Model 3 四联综合评估仪表板：UE 吞吐 CDF、文件 UPT CDF、完成时延 CDF 及系统交付与 PRB 利用率" width="100%" /><br />
+  <em>图 6：FTP Model 3 综合四联仪表板 — 同时呈现 UE 日历吞吐 CDF、文件 UPT CDF、文件完成时延对数 CDF 与 21 小区名义提供/实测交付吞吐及 PRB 利用率。</em>
+</p>
+
+### 6 组典型业务模型核心指标对比（256R × 4T，`SRS RCE / DMRS RCE`，`seed = 42`）
+
+| 业务模型 | 包大小 · 到达率 λ | 名义负载 (UE · 系统) | 实测交付 (Mbps) | UE 吞吐 P5 / P50 / P95 (Mbps) | 文件 UPT P5 / P50 / P95 (Mbps) | 文件时延 P50 / P95 (ms) | 队列完成率 | PRB 利用率 | 首传 BLER |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **小包高频轻载** | `50 kB` · `5.0/s` | `2` · `420` | **429.1** | 1.41 / 2.00 / 2.84 | 6.35 / **23.53** / 47.06 | 17.0 / 63.0 | 99.7% | 20.6% | 12.94% |
+| **3GPP 标准轻载** | `0.5 MB` · `0.5/s` | `2` · `420` | **420.6** | 0.00 / 2.00 / 4.00 | 5.57 / **24.58** / 42.69 | 162.8 / 718.0 | 99.8% | 18.3% | 14.96% |
+| **3GPP 标准中载** | `0.5 MB` · `1.5/s` | `6` · `1260` | **1220.6** | 2.41 / 5.47 / 10.00 | 4.48 / **16.77** / 36.20 | 238.5 / 892.1 | 96.0% | 45.2% | 10.62% |
+| **大文件强突发** | `2 MB` · `0.5/s` | `8` · `1680` | **1495.8** | 0.00 / 7.11 / 14.84 | 6.49 / **17.13** / 35.07 | 934.2 / 2465.2 | 80.7% | 51.5% | 10.75% |
+| **3GPP 标准重载** | `0.5 MB` · `3.0/s` | `12` · `2520` | **2214.9** | 4.28 / 10.97 / 16.10 | 2.07 / **10.54** / 30.74 | 379.5 / 1931.8 | 84.4% | 75.2% | 9.88% |
+| **Full Buffer 参照** | `∞`（满缓存） | 满载 | **3115.1** | 4.05 / 14.14 / 29.23 | — | — | — | 89.5% | 9.56% |
+
+> [!IMPORTANT]
+> **四项突发缓存核心规律**
+> 1. **轻载突发 UPT 显著高于 Full Buffer 均摊速率**：在 `2 Mbps/UE` 轻载（`18.3%–20.6%` PRB 利用率，均值仅 `22–24 / 210` 部活跃 UE）下，突发文件可瞬时占用更高空口带宽且跨小区干扰轻，**UPT 中位数达 `23.53–24.58 Mbps`**（约为 Full Buffer UE 中位数 `14.14 Mbps` 的 **1.7×**），P95 达 `42.7–47.1 Mbps`。
+> 2. **同均值不同突发粒度（`50 kB × 5.0/s` vs `0.5 MB × 0.5/s`）**：两者系统交付几乎一致（`429.1` vs `420.6 Mbps`），但 `50 kB` 高频小包在 4 s 窗内无零到达 UE（时延 P50 仅 `17 ms`），而 `0.5 MB` 低频突发出现 `11.4%` 窗内零到达离散阶梯（日历 P5 为 `0`），同时因更长的连续传包摊薄了 TDD 帧长与 HARQ 开销，初始均 MCS 更高（`16.93` vs `15.57`）、中位 UPT 略高（`24.58` vs `23.53 Mbps`）。
+> 3. **中载与大文件强突发（`0.5 MB × 1.5/s` vs `2 MB × 0.5/s`）**：两者 PRB 负载接近（`45.2%` vs `51.5%`），**文件 UPT 曲线几乎重合**（中位数 `16.77` vs `17.13 Mbps`），表明突发速率主要取决于瞬时干扰与并发负载；但 `2 MB` 强突发将完成时延 P50 拉长至 `934 ms`（`~3.9×`）。
+> 4. **重载迫近饱和与 Rank-1 偏移**：在 `12 Mbps/UE`（`75.2%` PRB，均值 `152.1` 部活跃 UE）下，MU-MIMO 空间竞争推动 Rank-1 占比从轻载 `25.7%` 升至 `57.7%`（Full Buffer 为 `64.6%`），UPT 中位数降至 **`10.54 Mbps`**（较轻载下降 `57%`），边缘 UE 触及 Full Buffer 下界（日历 P5 `4.28` vs `4.05 Mbps`）并形成持续排队。
+
+一键复现上述 6 组配对实验（支持自动多进程并行与 `--replot-only` 离线重绘）：
+
+```bash
+python tools/run_r19_ftp3_study.py --device cuda:0 --output results/ftp3_study
+```
+
+---
+
 ## 文档导航、仓库结构与测试
 
 按需求选择对应文档深入阅读：
@@ -294,12 +335,12 @@ if __name__ == "__main__":
 | [`sls/api.py`](sls/api.py) · [`sls/engine.py`](sls/engine.py) · [`sls/reporting.py`](sls/reporting.py) · [`sls/result_io.py`](sls/result_io.py) | 配置预设、并行任务调度、端到端主仿真循环、统计分析与自动出图 |
 | [`sls/r19_*.py`](sls/) | 无线多径信道、物理 SRS/DM-RS、4T 码本、16D 联合抗干扰接收、软判决 QAM 与 1–4 UE 调度核心 |
 | [`sls/data/`](sls/data/) | 4 份链路级 AWGN 实测校准表（`156/144 RE` 低阶 MCS 表各 1 份、大码块锚点表 1 份、双布局 13-PRB 授权表 1 份，严格隔离防混用） |
-| [`tools/`](tools/) | 链路级 AWGN 标定脚本（[`calibrate_r19_edge_bler.py`](tools/calibrate_r19_edge_bler.py)，用于复现 13-PRB 实测曲线） |
+| [`tools/`](tools/) | 链路级 AWGN 标定脚本（[`calibrate_r19_edge_bler.py`](tools/calibrate_r19_edge_bler.py)）与 6 组配对 FTP Model 3 突发业务评估脚本（[`run_r19_ftp3_study.py`](tools/run_r19_ftp3_study.py)） |
 | [`docs/`](docs/) | 系统架构、CLI & API 手册、物理模型说明与项目图表资产（`docs/assets/`） |
-| [`tests/`](tests/) | 39 个自动化单元测试与回归测试模块（覆盖物理不变量、3GPP 码本、调度逻辑、并发一致性与 CLI/API） |
+| [`tests/`](tests/) | 40 个自动化单元测试与回归测试模块（覆盖物理不变量、3GPP 码本、调度逻辑、FTP3 评估、并发一致性与 CLI/API） |
 
 <details>
-<summary>展开查看完整文件目录（35 个 <code>sls/*.py</code> 源码模块 + 4 份校准表 + 1 个标定脚本 + 39 个测试模块）</summary>
+<summary>展开查看完整文件目录（35 个 <code>sls/*.py</code> 源码模块 + 4 份校准表 + 2 个工具脚本 + 40 个测试模块）</summary>
 
 ```text
 nr-pusch-sls-sionna/
@@ -345,24 +386,25 @@ nr-pusch-sls-sionna/
 │   ├── r19_feedback_trace.py    # 预测误差与 OLLA 轨迹诊断
 │   └── data/                    # 4 份链路级 AWGN 校准表（low_mcs_awgn[_144]、pusch_cb_awgn、r19_edge_awgn）
 ├── tools/
-│   └── calibrate_r19_edge_bler.py # 13-PRB 单/双符号 PUSCH AWGN 标定与独立留出复验脚本
+│   ├── calibrate_r19_edge_bler.py # 13-PRB 单/双符号 PUSCH AWGN 标定与独立留出复验脚本
+│   └── run_r19_ftp3_study.py      # 6 组典型 3GPP FTP Model 3 突发业务与 Full Buffer 配对 CDF 评估脚本
 ├── docs/
 │   ├── architecture.md          # 系统分层架构、4 步时隙流程与模块白话索引
 │   ├── api_and_cli.md           # 常用命令速查、核心开关白话解释、CLI 参数、API 与输出规范
 │   ├── physical_models.md       # 带通俗导读的完整物理层、码本、色散 R_uu 与调度数学说明书
-│   └── assets/                  # hero_banner.svg · simulation_scenario.png · architecture_overview.svg · ue_thp_cdf.png · benchmark_dashboard.png · hifi_vs_baseline.png
-└── tests/                       # 39 个测试模块（362 passed, 1300 subtests passed）
+│   └── assets/                  # hero_banner.svg · simulation_scenario.png · architecture_overview.svg · ue_thp_cdf.png · benchmark_dashboard.png · hifi_vs_baseline.png · ftp3_thp_cdf.png · ftp3_dashboard.png
+└── tests/                       # 40 个测试模块（367 passed, 1300 subtests passed）
 ```
 
 </details>
 
 ### 运行测试
 
-运行本仓库完整测试套件（含 360 项核心测试与 2 项跨仓等价性测试，共 **362 项用例、1,300 个子测试**，覆盖物理模型不变量、3GPP 4T 码本、双符号 DM-RS、线性色散 `R_uu`、因果调度逻辑、并发一致性及 CLI/API）：
+运行本仓库完整测试套件（含 365 项核心测试与 2 项跨仓等价性测试，共 **367 项用例、1,300 个子测试**，覆盖物理模型不变量、3GPP 4T 码本、双符号 DM-RS、线性色散 `R_uu`、因果调度逻辑、FTP3 评估脚本、并发一致性及 CLI/API）：
 
 ```bash
 pytest
 ```
 
 > [!NOTE]
-> 在不含同级参考仓库的独立克隆环境中会自动运行 **360 项核心测试**（2 项跨仓等价性测试自动跳过）；在纯 CPU 机器上，16 项 CUDA 专项测试会自动跳过。
+> 在不含同级参考仓库的独立克隆环境中会自动运行 **365 项核心测试**（2 项跨仓等价性测试自动跳过）；在纯 CPU 机器上，16 项 CUDA 专项测试会自动跳过。

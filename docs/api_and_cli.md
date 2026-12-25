@@ -38,6 +38,7 @@ pusch-sls [OPTIONS]          # 执行 `pip install -e .` 安装后可用
 | **单种子高保真全网试跑**（抽查细节） | 1 种子、210 UE、双符号 DMRS + 码本 | `python run_pusch_sls.py --preset high_fidelity --seeds 1 --csi-sweep --output results/hifi_1seed` |
 | **复现 10 种子经典 SVD 基线**（4 工况） | 10 种子、210 UE、单符号 DMRS + SVD | `python run_pusch_sls.py --preset outdoor_4mode --csi-sweep --workers 2 --output results/outdoor_4mode_full --resume` |
 | **复现 10 种子高保真 4 工况对照** | 10 种子、210 UE、双符号 DMRS + 码本 | `python run_pusch_sls.py --preset high_fidelity --seeds 10 --csi-sweep --workers 2 --output results/hifi_4mode_10seed --resume` |
+| **配对评估 6 组 FTP Model 3 突发业务** | 210 UE 高保真、`50 kB/0.5 MB/2 MB` + Full Buffer | `python tools/run_r19_ftp3_study.py --device cuda:0 --output results/ftp3_study`（离线重绘可加 `--replot-only`） |
 | **中断后断点续跑**（自动跳过已完成种子） | 仅补跑未完成的种子 | 重新运行原命令（`--resume` 默认开启，已完成的种子会自动校验并跳过） |
 | **自定义功控或在纯 CPU 上跑单工况** | 以 `quick` 为基础修改 `P0` 与设备 | `python run_pusch_sls.py --preset quick --srs-csi rce --dmrs-csi rce --p0-dbm -100 --device cpu --output results/custom_p0` |
 | **不重跑仿真，仅重绘图表与报告** | 从已有 `seeds/*.json` 重新汇总 | `python run_pusch_sls.py --report-only --output results/outdoor_4mode_full` |
@@ -65,7 +66,7 @@ pusch-sls [OPTIONS]          # 执行 `pip install -e .` 安装后可用
 | `--dmrs-symbols` | `1` / `2` | 每个时隙花 **1 个还是 2 个符号**来放解调导频。`1` 符号开销更低（每 PRB 留 156 RE 传数据，同频最多 **2 部手机**共享）；`2` 符号多占一点导频资源（每 PRB 留 144 RE），但正交端口翻倍（同频最多 **4 部手机**同时发）且干扰估计样本更多。 | 经典基线用 `1`；贴近高负荷多用户高保真场景用 `2`（`high_fidelity` 预设默认 `2`）。 |
 | `--ruu-mode` | `flat` / `linear` | 基站从导频残差估算外部干扰协方差 `R_uu` 时的去自信号方式。**`flat`** 假设相邻子载波信道平坦；**`linear`** 会额外扣掉频域上的线性斜坡，防止宽带频选信道把自家信号误当成干扰抑制掉。 | 经典基线用 `flat`；高保真宽带色散场景推荐 `linear`（`high_fidelity` 默认 `linear`）。 |
 | `--precoding` | `svd` / `codebook` | 手机 4 天线发射时的波束赋形方式。**`svd`** 是理想连续特征预编码；**`codebook`** 是 3GPP 标准 4 端口离散码本（从标准 62 个固定档位 `TPMI` 里挑选，并可配合 `--codebook-subset` 与 `--full-power-mode mode1` 模拟真实商用手机的天线相干能力与单功放限幅）。 | 理论基线选 `svd`；模拟现网商用终端选 `codebook`（`high_fidelity` 默认 `codebook` + `partialAndNonCoherent` + `mode1`）。 |
-| `--only-full` / `--no-only-full` | 布尔开关（默认开启） | 业务流量模型：**`--only-full`** 只跑“满队列（Full-Buffer）”业务，假设每部手机始终有数据可发，用来评估极限容量；**`--no-only-full`** 会额外再跑一套“突发文件上传（3GPP FTP3）”业务。 | 吞吐量基准保持默认即可；需对比突发业务体验时传 `--no-only-full`。 |
+| `--only-full` / `--no-only-full` | 布尔开关（默认开启） | 业务流量模型：**`--only-full`** 只跑“满队列（Full-Buffer）”业务，假设每部手机始终有数据可发，用来评估极限容量；**`--no-only-full`** 会额外再跑一套“突发文件上传（3GPP FTP3）”业务。 | 吞吐量基准保持默认即可；需对比突发业务体验时传 `--no-only-full`，或直接运行 [`tools/run_r19_ftp3_study.py`](../tools/run_r19_ftp3_study.py) 评估多组典型 FTP3 负载并导出文件 UPT / 时延 CDF。 |
 | `--device` / `--workers` / `--parallel-backend` | 设备与并发参数 | 控制在哪里算、同时跑几路：`--device auto` 自动选用 GPU 或 CPU；`--workers 1..4` 控制并发路数；`--parallel-backend auto` 会按设备自动选择多进程或多线程后端。 | 单次小实验保持默认；跑多种子或 `--csi-sweep` 时按机器资源设 `--workers 2..4`。 |
 | `--resume` / `--report-only` | 缓存与出图开关 | `--resume`（默认开启）会自动校验并复用已完成的种子结果；`--report-only` 不重新仿真，只根据输出目录里已有的数据重新生成图表、CSV 和 Markdown 报告。 | 长实验保持默认 `--resume`；改了报告样式或只需补出图时用 `--report-only`。 |
 
