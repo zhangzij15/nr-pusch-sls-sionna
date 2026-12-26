@@ -1,15 +1,15 @@
-[← 返回首页](../README.md) · [系统架构](architecture.md) · [物理模型](physical_models.md) · **CLI & API**
+[← 返回首页](../README.md) · [系统架构](architecture.md) · [物理模型](physical_models.md) · **CLI & API** · [实验基准](benchmarks.md)
 
-# CLI 与 Python API 实用手册
+# CLI 与 Python API 手册
 
-这份手册面向日常跑实验与二次开发的读者，按 **实战操作（How-To，第 1–3 节）** 与 **完整参考与排障（Reference，第 4–7 节）** 两层组织：先给出环境安装、可复制实验脚本、FTP Model 3 20 s 专题脚本、核心开关与预设对照，再提供全部 49 个 CLI 参数、Python 编程接口、输出目录/Schema 规范与常见报错排障。所有参数名、默认值与字段均严格对齐 [`sls/api.py`](../sls/api.py)、[`sls/reporting.py`](../sls/reporting.py)、[`sls/engine.py`](../sls/engine.py)、[`sls/result_io.py`](../sls/result_io.py) 与 [`tools/run_r19_ftp3_study.py`](../tools/run_r19_ftp3_study.py)。
+按 **实战操作（§§1–3）** 与 **完整参考与排障（§§4–7）** 两层组织，所有参数名、默认值与字段均严格对齐 [`sls/api.py`](../sls/api.py)、[`sls/reporting.py`](../sls/reporting.py)、[`sls/engine.py`](../sls/engine.py)、[`sls/result_io.py`](../sls/result_io.py) 与 [`tools/run_r19_ftp3_study.py`](../tools/run_r19_ftp3_study.py)。
 
-- **实战操作（How-To）**：[1. 安装与常用命令速查](#1-安装与常用命令速查)（含 [FTP3 20 s 专题脚本](#13-ftp-model-3-20-s-稳态专题脚本含-ru-与离线重绘)） · [2. 核心开关白话解释](#2-核心开关白话解释) · [3. 内置预设对照表](#3-内置预设对照表)
-- **完整参考（Reference）**：[4. 完整 CLI 参数手册（49 项）](#4-完整-cli-参数手册49-项) · [5. Python 编程接口](#5-python-编程接口) · [6. 输出目录、断点续跑与导出数据格式](#6-输出目录断点续跑与导出数据格式) · [7. 常见问题与排障速查](#7-常见问题与排障速查)
+- **实战操作**：[1. 安装与常用命令](#1-安装与常用命令)（含 [FTP3 20 s 专题脚本](#13-ftp-model-3-20-s-稳态专题脚本)） · [2. 8 组核心开关](#2-8-组核心开关) · [3. 5 套内置预设](#3-5-套内置预设)
+- **完整参考**：[4. 全部 49 项 CLI 参数](#4-全部-49-项-cli-参数) · [5. Python API](#5-python-api) · [6. 输出目录、断点续跑与 Schema](#6-输出目录断点续跑与-schema) · [7. 常见报错排障](#7-常见报错排障)
 
 ---
 
-## 1. 安装与常用命令速查
+## 1. 安装与常用命令
 
 ### 1.1 环境安装与启动方式
 
@@ -88,10 +88,10 @@ python run_pusch_sls.py --report-only --output results/outdoor_4mode_full
 python run_pusch_sls.py --list-presets
 ```
 
-- **中断后断点续跑**：直接重新执行原命令即可。`--resume` 默认开启，程序会自动校验并跳过已完成且指纹一致的种子，仅补跑剩余部分。
-- **评估 6 组 FTP Model 3 20 s 突发业务与 RU**：请直接查看下方 [1.3 节](#13-ftp-model-3-20-s-稳态专题脚本含-ru-与离线重绘)。
+- **中断后断点续跑**：直接重新执行原命令即可（`--resume` 默认开启，自动跳过已完成且指纹一致的种子）。
+- **评估 6 组 FTP Model 3 20 s 突发业务与 RU**：见下方 [1.3 节](#13-ftp-model-3-20-s-稳态专题脚本)。
 
-### 1.3 FTP Model 3 20 s 稳态专题脚本（含 RU 与离线重绘）
+### 1.3 FTP Model 3 20 s 稳态专题脚本
 
 主入口 `run_pusch_sls.py --no-only-full` 适合顺带运行一组默认 FTP3（`0.5 MB`、`λ = 0.2/s/UE`）；若需在同一批物理无线信道撒点上系统对比 **6 组 3GPP 典型突发负载**并导出**文件 UPT / 时延 CDF、资源利用率（RU）明细与稳态漂移核验**，请直接使用独立专题脚本 [`tools/run_r19_ftp3_study.py`](../tools/run_r19_ftp3_study.py)。
 
@@ -137,9 +137,9 @@ python tools/run_r19_ftp3_study.py --replot-only --output results/ftp3_study_20s
 
 ---
 
-## 2. 核心开关白话解释
+## 2. 8 组核心开关
 
-主命令行共有 49 个参数，但日常最常调整的是下面这 **8 组核心开关**。先理清每组开关的物理含义与选型建议，其余精细参数可按需查阅 [第 4 节](#4-完整-cli-参数手册49-项)。
+主命令行共有 49 个参数，日常最常调整以下 **8 组核心开关**（其余参数见 [第 4 节](#4-全部-49-项-cli-参数)）：
 
 | 核心开关 | 常用可选值（默认） | 一句话白话作用 | 怎么选？ |
 | :--- | :--- | :--- | :--- |
@@ -148,13 +148,13 @@ python tools/run_r19_ftp3_study.py --replot-only --output results/ftp3_study_20s
 | `--dmrs-symbols` | **`1`** / `2` | 每时隙放置 1 个或 2 个前置 DMRS 符号。`1` 符号留 `156 RE/PRB` 传数据（同频最多 **2 UE**）；`2` 符号留 `144 RE/PRB`，但正交端口翻倍（同频最多 **4 UE**）且干扰估计样本翻倍。 | 经典基线用 `1`；高负荷高保真场景用 `2`（`high_fidelity` 默认 `2`）。 |
 | `--ruu-mode` | **`flat`** / `linear` | 基站从 DMRS 残差估算外部干扰协方差 `R_uu` 时的去自信号模型。`flat` 假设子载波间信道平坦；`linear` 额外扣除频域线性斜坡，防止频选衰落把自家信号误当干扰。 | 经典基线用 `flat`；高保真宽带色散场景选 `linear`（`high_fidelity` 默认 `linear`）。 |
 | `--precoding` | **`svd`** / `codebook` | 手机 4 天线预编码方式。`svd` 为理想连续特征预编码；`codebook` 为 3GPP 4 端口 62 档离散码本（可配 `--codebook-subset` 与 `--full-power-mode mode1` 模拟商用终端天线相干能力与单功放限幅）。 | 理论基线用 `svd`；模拟商用 5G 终端用 `codebook`（`high_fidelity` 默认 `codebook` + `partialAndNonCoherent` + `mode1`）。 |
-| `--only-full` / `--no-only-full` | **`--only-full`** / `--no-only-full` | 业务流量模式：`--only-full` 仅跑满队列（Full-Buffer）极限容量；`--no-only-full` 额外附跑一组默认 3GPP FTP3 突发业务。 | 容量基准保持默认；系统评估多档突发负载与 RU 请用 [1.3 节 FTP3 专题脚本](#13-ftp-model-3-20-s-稳态专题脚本含-ru-与离线重绘)。 |
+| `--only-full` / `--no-only-full` | **`--only-full`** / `--no-only-full` | 业务流量模式：`--only-full` 仅跑满队列（Full-Buffer）极限容量；`--no-only-full` 额外附跑一组默认 3GPP FTP3 突发业务。 | 容量基准保持默认；系统评估多档突发负载与 RU 请用 [1.3 节 FTP3 专题脚本](#13-ftp-model-3-20-s-稳态专题脚本)。 |
 | `--device` / `--workers` / `--parallel-backend` | **`auto`** · **`1`** (`1..4`) · **`auto`** | 控制计算设备与并发方式：`--device auto` 自动选 GPU/CPU，`--workers` 控并发路数，`--parallel-backend auto` 按设备自动选多进程或多线程。 | 冒烟或单种子保持默认；多种子或 `--csi-sweep` 设 `--workers 2..4`。 |
 | `--resume` / `--report-only` | **`--resume`** · `--report-only` | `--resume` 自动校验并跳过已完成种子；`--report-only` 跳过仿真，仅基于已有种子重出图表、CSV 与报告。 | 长实验保持 `--resume`；修改绘图或仅需补报告时加 `--report-only`。 |
 
 ---
 
-## 3. 内置预设对照表
+## 3. 5 套内置预设
 
 不传 `--preset` 时，CLI 以 `SimulationConfig()` 默认配置为起点；传入 `--preset <名称>` 后，先加载对应预设，再用命令行显式指定的其他参数覆写个别字段。5 套预设默认均采用 **`256R × 4T`**、`max_power_dbm = 17.0 dBm`、`noise_figure_db = 5.0 dB`、`min_mcs = 0`。
 
@@ -171,7 +171,7 @@ python tools/run_r19_ftp3_study.py --replot-only --output results/ftp3_study_20s
 
 ---
 
-## 4. 完整 CLI 参数手册（49 项）
+## 4. 全部 49 项 CLI 参数
 
 下面 5 张表收录 [`sls/api.py`](../sls/api.py) `build_arg_parser()` 定义的全部 **49 个**命令行开关（42 组参数定义，其中 7 组为 `--flag` / `--no-flag` 成对布尔开关，合计 `42 + 7 = 49` 项）。“默认值”列给出未选预设时 `SimulationConfig()` 或解析器的默认行为。
 
@@ -253,7 +253,7 @@ python tools/run_r19_ftp3_study.py --replot-only --output results/ftp3_study_20s
 
 ---
 
-## 5. Python 编程接口
+## 5. Python API
 
 > **源码位置**：[`sls/__init__.py`](../sls/__init__.py) · [`sls/api.py`](../sls/api.py) · [`sls/reporting.py`](../sls/reporting.py) · [`sls/engine.py`](../sls/engine.py) · [`sls/r19_ul_codebook.py`](../sls/r19_ul_codebook.py)
 
@@ -384,7 +384,7 @@ if __name__ == "__main__":
 
 ---
 
-## 6. 输出目录、断点续跑与导出数据格式
+## 6. 输出目录、断点续跑与 Schema
 
 **默认输出目录命名规则**：未指定 `--output` 时，结果自动写入 `results/` 下；其中 `32R`、`64R`、`128R` 目录名分别追加 `_32r`、`_64r`、`_128r`，`256R` 沿用原目录名，再按运行模式追加 `_csi_sweep` 或 `_srs_<mode>_dmrs_<mode>`。`configuration.json` 中以 `network.num_rx_ant` 记录接收端口总数，`bs_panel` 按 `[行, 列, 极化]` 记录阵面（如 `64R -> [8, 4, 2]`、`256R -> [16, 8, 2]`）。更换阵面后会触发重算，汇总报告也会校验全部种子的阵面一致性。
 
@@ -487,7 +487,7 @@ srs_csi,dmrs_csi,ue_goodput_mbps,ues_at_or_below,ues_total,cdf
 
 ---
 
-## 7. 常见问题与排障速查
+## 7. 常见报错排障
 
 以下高频报错与现象均直接对应 [`sls/api.py`](../sls/api.py)（`SimulationConfig.__post_init__`）、[`sls/result_io.py`](../sls/result_io.py) 与 [`sls/reporting.py`](../sls/reporting.py) 的校验逻辑：
 
@@ -503,4 +503,4 @@ srs_csi,dmrs_csi,ue_goodput_mbps,ues_at_or_below,ues_total,cdf
 
 ---
 
-[← 物理模型](physical_models.md) · [系统架构](architecture.md) · [返回首页](../README.md)
+[← 物理模型](physical_models.md) · [系统架构](architecture.md) · [实验基准](benchmarks.md) · [返回首页](../README.md)
