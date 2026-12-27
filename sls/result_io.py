@@ -9,6 +9,19 @@ import shutil
 import tempfile
 
 
+def _strict_equal(left, right):
+    """Compare JSON-compatible values without conflating bool with int/float."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left is right
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_strict_equal(a, b) for a, b in zip(left, right))
+    if isinstance(left, tuple) and isinstance(right, tuple):
+        return len(left) == len(right) and all(_strict_equal(a, b) for a, b in zip(left, right))
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_strict_equal(left[k], right[k]) for k in left)
+    return left == right
+
+
 def _unique_fields(pairs):
     result = {}
     for name, value in pairs:
@@ -124,7 +137,7 @@ def simulation_outputs(directories, configs, save_json):
             except ValueError:
                 old = None
             keys = ("seed_signature_prefix", "srs_csi", "dmrs_csi")
-            if not isinstance(old, dict) or any(old.get(k) != configs[mode][k] for k in keys):
+            if not isinstance(old, dict) or any(not _strict_equal(old.get(k), configs[mode][k]) for k in keys):
                 working[mode] = stage(directory)
                 (working[mode] / "seeds").mkdir()
         yield working

@@ -227,7 +227,10 @@ class PairScheduler:
                     self.seen = stamp
                     return
 
-        by_band = (available[self.members] & self.present[:, :, None]).transpose(0, 2, 1)
+        if self.users:
+            by_band = (available[self.members] & self.present[:, :, None]).transpose(0, 2, 1)
+        else:
+            by_band = np.zeros((self.cells, self.nbands, self.locals), dtype=bool)
         valid = by_band[:, :, self.left] & by_band[:, :, self.right]
         c, b, g = np.nonzero(valid)
         self.grid.fill(0)
@@ -484,11 +487,14 @@ class PairScheduler:
                 self.past_effective[ue] = forecast.effective
                 self.past_adjusted[ue] = forecast.adjusted
                 self.past_bler[ue] = forecast.marginal_bler
-        reservations = retry[self.members] & self.present[:, :, None]
-        n_retry = reservations.sum(axis=1)
-        wide = (reservations & (ranks[self.members] > 2)[:, :, None]).any(axis=1)
-        space = (n_retry < 2) & ~wide
-        free = fresh & (np.asarray(receiver.available) & space[self.sector]).any(axis=1)
+        if self.users:
+            reservations = retry[self.members] & self.present[:, :, None]
+            n_retry = reservations.sum(axis=1)
+            wide = (reservations & (ranks[self.members] > 2)[:, :, None]).any(axis=1)
+            space = (n_retry < 2) & ~wide
+            free = fresh & (np.asarray(receiver.available) & space[self.sector]).any(axis=1)
+        else:
+            free = np.zeros(0, dtype=bool)
         pred = np.zeros((self.users, 2, 4), dtype=np.float32)
         mcs = fixed.copy()
         floor = np.zeros(self.users, dtype=bool)

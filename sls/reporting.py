@@ -74,24 +74,44 @@ def _load_optional_config(directory: Path) -> dict:
     return cfg
 
 
+def _validate_windows_component(comp: str, label: str) -> None:
+    if comp in ("", ".", ".."):
+        return
+    if any(ch in '<>:"|?*' for ch in comp):
+        raise ValueError(f"Invalid Windows path component {comp!r} in {label}")
+    if comp[-1] in (" ", "."):
+        raise ValueError(f"Windows path component {comp!r} must not end with a space or period")
+    stem = comp.split(".", 1)[0].rstrip(" .")
+    if _WIN_RESERVED_DEVICE_RE.fullmatch(stem):
+        raise ValueError(f"Reserved Windows device name {comp!r} is not allowed in {label}")
+
+
 def _validate_path_syntax(raw: str, label: str = "output_dir") -> None:
     if "\x00" in raw:
         raise ValueError(f"{label} must not contain NUL bytes")
     if os.name == "nt":
         if any(ord(ch) < 32 for ch in raw):
             raise ValueError(f"{label} must not contain ASCII control characters")
+        norm = raw.replace("/", "\\")
+        if norm.startswith("\\\\.\\"):
+            raise ValueError(f"Windows device namespace path {raw!r} is not allowed in {label}")
+        if norm.startswith("\\\\?\\"):
+            rest = norm[4:]
+            if rest.upper().startswith("UNC\\"):
+                unc_parts = rest[4:].split("\\")
+                if len(unc_parts) < 2 or not unc_parts[0] or not unc_parts[1]:
+                    raise ValueError(f"Invalid Windows UNC path {raw!r} in {label}")
+                _validate_windows_component(unc_parts[0], label)
+                _validate_windows_component(unc_parts[1], label)
+            elif not re.match(r"^[A-Za-z]:(?:\\|$)", rest):
+                raise ValueError(f"Windows device namespace path {raw!r} is not allowed in {label}")
         win_path = PureWindowsPath(raw)
+        if win_path.drive.startswith("\\\\") and not norm.startswith("\\\\?\\"):
+            for comp in (p for p in win_path.drive.lstrip("\\").split("\\") if p):
+                _validate_windows_component(comp, label)
         components = win_path.parts[1:] if (win_path.drive or win_path.root) else win_path.parts
         for comp in components:
-            if comp in ("", ".", ".."):
-                continue
-            if any(ch in '<>:"|?*' for ch in comp):
-                raise ValueError(f"Invalid Windows path component {comp!r} in {label}")
-            if comp[-1] in (" ", "."):
-                raise ValueError(f"Windows path component {comp!r} must not end with a space or period")
-            stem = comp.split(".", 1)[0].rstrip(" .")
-            if _WIN_RESERVED_DEVICE_RE.fullmatch(stem):
-                raise ValueError(f"Reserved Windows device name {comp!r} is not allowed in {label}")
+            _validate_windows_component(comp, label)
 
 
 def _validate_enum_value(key: str, val, context: str) -> str:
@@ -155,7 +175,10 @@ def _require_dmrs_symbols(value, name: str = "dmrs_symbols") -> int:
 def _require_finite_real(value, name: str) -> float:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
         raise ValueError(f"{name} must be a finite number")
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a finite number") from exc
     if not math.isfinite(val):
         raise ValueError(f"{name} must be a finite number")
     return val
@@ -171,7 +194,10 @@ def _require_nonneg_finite(value, name: str) -> float:
 def _require_positive_finite(value, name: str) -> float:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
         raise ValueError(f"{name} must be a positive finite number")
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a positive finite number") from exc
     if not math.isfinite(val) or val <= 0.0:
         raise ValueError(f"{name} must be a positive finite number")
     return val
@@ -183,7 +209,10 @@ def _strict_key(key):
     if isinstance(key, Integral):
         return (1, int(key))
     if isinstance(key, Real):
-        return (2, float(key))
+        try:
+            return (2, float(key))
+        except OverflowError:
+            return (2, key)
     return (3, type(key), key)
 
 
@@ -194,7 +223,12 @@ def _strict_equal(a, b) -> bool:
     if isinstance(a, Integral) or isinstance(b, Integral):
         return isinstance(a, Integral) and isinstance(b, Integral) and int(a) == int(b)
     if isinstance(a, Real) or isinstance(b, Real):
-        return isinstance(a, Real) and isinstance(b, Real) and float(a) == float(b)
+        if not (isinstance(a, Real) and isinstance(b, Real)):
+            return False
+        try:
+            return float(a) == float(b)
+        except OverflowError:
+            return bool(a == b)
     if isinstance(a, dict) or isinstance(b, dict):
         if not (isinstance(a, dict) and isinstance(b, dict)) or len(a) != len(b):
             return False
@@ -383,12 +417,9 @@ def load_seed_records(directory: str | Path) -> list[dict]:
         config.get(k)
         for k in ("simulation_sha256", "warmup_slots", "measurement_slots", "device", "channel_model")
     ]
-    declared = config.get("seed_signature_prefix")
-    if declared is not None:
-        if not isinstance(declared, list):
-            raise ValueError("seed_signature_prefix in configuration.json must be a list")
-        if "srs_csi" in config and "dmrs_csi" in config:
-            declared = list(declared) + [f"srs-{config['srs_csi']}", f"dmrs-{config['dmrs_csi']}"]
+    declared_prefix = config.get("seed_signature_prefix")
+    if declared_prefix is not None and not isinstance(declared_prefix, list):
+        raise ValueError("seed_signature_prefix in configuration.json must be a list")
 
     rows = []
     seen_seeds = set()
@@ -406,7 +437,7 @@ def load_seed_records(directory: str | Path) -> list[dict]:
         signature = row.get("signature")
         if has_signature and not isinstance(signature, list):
             raise ValueError(f"Seed {seed_val} signature must be a list")
-        if (declared is not None or any(v is not None for v in expected)) and not isinstance(signature, list):
+        if (declared_prefix is not None or any(v is not None for v in expected)) and not isinstance(signature, list):
             raise ValueError(f"Seed {seed_val} does not match the configured run or sibling seeds")
 
         sec = _require_positive_finite(row.get("measurement_seconds"), f"measurement_seconds (seed {seed_val})")
@@ -444,8 +475,17 @@ def load_seed_records(directory: str | Path) -> list[dict]:
         case_keys = frozenset(cases.keys())
 
         if has_config:
+            expected_declared = None
+            if declared_prefix is not None:
+                eff_srs = config["srs_csi"] if "srs_csi" in config else row.get("srs_csi")
+                eff_dmrs = config["dmrs_csi"] if "dmrs_csi" in config else row.get("dmrs_csi")
+                expected_declared = (
+                    list(declared_prefix) + [f"srs-{eff_srs}", f"dmrs-{eff_dmrs}"]
+                    if eff_srs is not None and eff_dmrs is not None
+                    else declared_prefix
+                )
             if (
-                (declared is not None and not _strict_equal(signature, declared))
+                (expected_declared is not None and not _strict_equal(signature, expected_declared))
                 or any(
                     value is not None
                     and (not isinstance(signature, list) or len(signature) <= i or not _strict_equal(signature[i], value))
@@ -519,7 +559,7 @@ def _as_numeric_float_array(values, label: str) -> np.ndarray:
         raise ValueError(f"{label} must contain real numbers, not booleans")
     try:
         return np.asarray(values, dtype=float)
-    except (TypeError, ValueError) as exc:
+    except (OverflowError, TypeError, ValueError) as exc:
         raise ValueError(f"{label} must contain real numbers: {exc}") from exc
 
 
@@ -629,7 +669,10 @@ def _finite_values(sequences, label: str = "diagnostic values") -> np.ndarray:
                 continue
             if isinstance(v, (bool, np.bool_)) or not isinstance(v, Real):
                 raise ValueError(f"{label} must contain numeric values or None")
-            fv = float(v)
+            try:
+                fv = float(v)
+            except OverflowError:
+                continue
             if math.isfinite(fv):
                 vals.append(fv)
     return np.asarray(vals, dtype=float)
@@ -656,7 +699,10 @@ def _parse_mu_reference(raw_ref) -> np.ndarray:
         for elem in item:
             if isinstance(elem, (bool, np.bool_)) or not isinstance(elem, Real):
                 raise ValueError("interference.mu_reference entries must be numeric")
-            row_vals.append(float(elem))
+            try:
+                row_vals.append(float(elem))
+            except OverflowError as exc:
+                raise ValueError("interference.mu_reference entries must be finite numeric values") from exc
         rows.append(row_vals)
     return np.asarray(rows, dtype=float)
 
@@ -904,12 +950,28 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
         "dmrs_symbols": 1, "srs_model": None, "precoding": "svd", "ruu_mode": "flat",
         "codebook_subset": "fullyAndPartialAndNonCoherent", "full_power_mode": "full",
     }
+    ref_sec = None
+    ref_warmup = None
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("Each seed record must be a dict")
         seed_val = _require_uint64_int(row.get("seed"), "seed")
-        if "warmup_seconds" in row:
+        sec = _require_positive_finite(row.get("measurement_seconds"), f"measurement_seconds (seed {seed_val})")
+        if ref_sec is None:
+            ref_sec = sec
+        elif sec != ref_sec:
+            raise ValueError("Inconsistent measurement_seconds across seeds")
+        has_warmup = "warmup_seconds" in row
+        warmup_val = (
             _require_nonneg_finite(row["warmup_seconds"], f"warmup_seconds (seed {seed_val})")
+            if has_warmup
+            else None
+        )
+        warmup_meta = (has_warmup, warmup_val)
+        if ref_warmup is None:
+            ref_warmup = warmup_meta
+        elif not _strict_equal(warmup_meta, ref_warmup):
+            raise ValueError("Inconsistent warmup_seconds across seeds")
         if "dmrs_symbols" in row:
             _require_dmrs_symbols(row["dmrs_symbols"], f"dmrs_symbols (seed {seed_val})")
         for enum_key in ("srs_model", "precoding", "codebook_subset", "full_power_mode", "ruu_mode"):
@@ -947,11 +1009,14 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
     radio = _radio_summary(cases)
 
     per_seed = []
+    seed_all_attempts = []
     for row, seed_rates, case in zip(ordered, rates, cases, strict=True):
         s_radio = _radio_summary([case])
-        rt = row.get("runtime_seconds", 0.0)
-        if isinstance(rt, (bool, np.bool_)) or not isinstance(rt, Real) or not math.isfinite(float(rt)) or float(rt) < 0.0:
-            raise ValueError(f"runtime_seconds must be finite and nonnegative (seed {row.get('seed')})")
+        seed_all_attempts.append(s_radio["all_attempts"])
+        rt = _require_nonneg_finite(
+            row.get("runtime_seconds", 0.0),
+            f"runtime_seconds (seed {row.get('seed')})",
+        )
         per_seed.append({
             "seed": int(row["seed"]),
             "system_mbps": float(seed_rates.sum()),
@@ -961,7 +1026,7 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
             "initial_attempts": s_radio["initial_attempts"],
             "initial_bler": s_radio["initial_bler"],
             "all_attempt_bler": s_radio["all_attempt_bler"],
-            "runtime_seconds": float(rt),
+            "runtime_seconds": rt,
         })
 
     for r in ordered:
@@ -1009,19 +1074,40 @@ def summarize_single_run(rows: list[dict], *, traffic: str = "full_buffer", conf
         if len(bases) != 1:
             raise ValueError(f"Inconsistent power_statistics_basis across seeds: {sorted(bases)}")
         power_extra["power_statistics_basis"] = next(iter(bases))
-    if all("power_capped_attempts" in c.get("measurement_counts", {}) for c in cases):
+    has_power_capped = ["power_capped_attempts" in c.get("measurement_counts", {}) for c in cases]
+    can_infer_power_capped = [
+        has_cap
+        or (
+            att == 0
+            and (
+                "power_statistics_basis" in c
+                or "power_target_capped_attempts" in c.get("measurement_counts", {})
+            )
+        )
+        for c, att, has_cap in zip(cases, seed_all_attempts, has_power_capped, strict=True)
+    ]
+    if all(can_infer_power_capped) and (any(has_power_capped) or "power_statistics_basis" in power_extra):
         power_capped = sum(
             _require_nonneg_int(c["measurement_counts"]["power_capped_attempts"], "power_capped_attempts")
-            for c in cases
+            if has_cap
+            else 0
+            for c, has_cap in zip(cases, has_power_capped, strict=True)
         )
         power_extra["power_capped_attempts"] = power_capped
         power_extra["power_capped_fraction"] = _ratio(power_capped, radio["all_attempts"])
-    if all("power_target_capped_attempts" in c.get("measurement_counts", {}) for c in cases):
+    has_target_capped = ["power_target_capped_attempts" in c.get("measurement_counts", {}) for c in cases]
+    can_infer_target_capped = [
+        has_tgt or (att == 0 and "power_statistics_basis" in c)
+        for c, att, has_tgt in zip(cases, seed_all_attempts, has_target_capped, strict=True)
+    ]
+    if all(can_infer_target_capped) and (any(has_target_capped) or "power_statistics_basis" in power_extra):
         target_capped = sum(
             _require_nonneg_int(
                 c["measurement_counts"]["power_target_capped_attempts"], "power_target_capped_attempts"
             )
-            for c in cases
+            if has_tgt
+            else 0
+            for c, has_tgt in zip(cases, has_target_capped, strict=True)
         )
         power_extra["power_target_capped_attempts"] = target_capped
         power_extra["power_target_capped_fraction"] = _ratio(target_capped, radio["all_attempts"])
@@ -1116,12 +1202,18 @@ def paired_bootstrap_change(base, variant, seeds=None, *, draws: int = 4000, rng
 
 def srs_quantile_changes(curves: dict, seeds=None, *, draws: int = 4000, rng_seed: int = 41803) -> dict:
     """Compute paired drop-resampled P5/P50/P95 shifts when switching SRS ICE -> RCE."""
+    if not isinstance(curves, dict):
+        raise ValueError("curves must be a dict")
     draws = _require_positive_int(draws, "draws")
     rng_seed = _require_nonneg_int(rng_seed, "rng_seed")
     result = {}
     for dmrs in ("ice", "rce"):
-        ice = _as_numeric_float_array(curves[case_name("ice", dmrs)], f"curves[srs_ice_dmrs_{dmrs}]")
-        rce = _as_numeric_float_array(curves[case_name("rce", dmrs)], f"curves[srs_rce_dmrs_{dmrs}]")
+        ice_key = case_name("ice", dmrs)
+        rce_key = case_name("rce", dmrs)
+        if ice_key not in curves or rce_key not in curves:
+            raise ValueError(f"curves must contain both {ice_key!r} and {rce_key!r}")
+        ice = _as_numeric_float_array(curves[ice_key], f"curves[{ice_key}]")
+        rce = _as_numeric_float_array(curves[rce_key], f"curves[{rce_key}]")
         if ice.ndim == 1:
             ice = ice[None, :]
         if rce.ndim == 1:

@@ -395,8 +395,8 @@ class R19ExactChannel(R19Channel):
             if data_symbol.device.type == "cpu":
                 if ((data_symbol < 0) | (data_symbol >= 14)).any():
                     raise ValueError("provide a normal-CP symbol from 0 through 13 per link")
-                return data_symbol.to(device=self.device)
-            symbols = data_symbol.to(device=self.device)
+                return data_symbol.to(device=self.device, dtype=torch.long)
+            symbols = data_symbol.to(device=self.device, dtype=torch.long)
             if ((symbols < 0) | (symbols >= 14)).any():
                 raise ValueError("provide a normal-CP symbol from 0 through 13 per link")
             return symbols

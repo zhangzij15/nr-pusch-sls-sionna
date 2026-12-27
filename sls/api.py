@@ -87,9 +87,15 @@ def _require_int(value, name: str) -> int:
 
 
 def _require_float(value, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(float(value)):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
         raise ValueError(f"{name} must be a finite number")
-    return float(value)
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a finite number") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be a finite number")
+    return out
 
 
 def _require_bool(value, name: str) -> bool:
@@ -163,6 +169,8 @@ class SimulationConfig:
         if isinstance(self.traffic_modes, str) or not isinstance(self.traffic_modes, Sequence):
             raise ValueError("traffic_modes must be a sequence such as ('full_buffer',) or ('full_buffer', 'ftp3')")
         modes = tuple(self.traffic_modes)
+        if any(not isinstance(m, str) for m in modes):
+            raise ValueError("traffic_modes must be ('full_buffer',) or ('full_buffer', 'ftp3')")
         mode_set = set(modes)
         if len(modes) != len(mode_set) or mode_set not in ({"full_buffer"}, {"full_buffer", "ftp3"}):
             raise ValueError("traffic_modes must be ('full_buffer',) or ('full_buffer', 'ftp3')")
@@ -395,7 +403,7 @@ PRESETS: dict[str, SimulationConfig] = {
 
 def preset_config(name: str, **overrides) -> SimulationConfig:
     """Return a built-in preset SimulationConfig with optional field overrides."""
-    if name not in PRESETS:
+    if not isinstance(name, str) or name not in PRESETS:
         raise ValueError(f"Unknown preset {name!r}; available presets: {', '.join(PRESETS)}")
     updates = dict(overrides)
     updates.setdefault("device", "auto")
@@ -1625,7 +1633,7 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
         if args.output is None:
             parser.error("--report-only requires --output")
         out = _validate_output_dir(args.output)
-        is_sweep = args.csi_sweep or all((out / case_name(*m)).is_dir() for m in CSI_MODES)
+        is_sweep = args.csi_sweep or any((out / case_name(*m)).is_dir() for m in CSI_MODES)
         check_layout(out, is_sweep=is_sweep)
         if is_sweep:
             # Validate all 4 modes, cross-mode pairing, and report targets before writing any report files.

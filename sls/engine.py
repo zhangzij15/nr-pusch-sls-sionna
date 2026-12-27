@@ -197,6 +197,8 @@ def allocate(rates, available, history, eligible, retry, members):
     """Assign at most one contiguous band per user and one user per cell/band."""
     u, n = rates.shape
     assignment = np.where(retry.any(1), retry.argmax(1), -1)
+    if u == 0 or len(members) == 0 or members.shape[1] == 0:
+        return assignment
     priority = (rates * np.asarray(BANDS) / history[:, None])[members]
     present = (members >= 0)[:, :, None]
     occupied = (retry[members] & present).any(1)
@@ -224,12 +226,14 @@ def allocate_mu(solo, paired, history, eligible, retry, members, retry_rank, ret
     """
     solo_ok, solo_rank, solo_rate = solo
     pair_ok, pair_rank, pair_rate = paired
+    bands = np.where(retry.any(1), retry.argmax(1), -1)
+    ranks, ports = retry_rank.copy(), retry_port.copy()
+    if len(history) == 0 or len(members) == 0 or members.shape[1] == 0:
+        return bands, ranks, ports
     priority_scale = np.asarray(BANDS) / history[:, None]
     available = eligible[:, None] & ~retry.any(axis=1)[:, None]
     sp = np.where(available & solo_ok, solo_rate * priority_scale, -np.inf)[members]
     pp = np.where(available & pair_ok, pair_rate * priority_scale, -np.inf)[members]
-    bands = np.where(retry.any(1), retry.argmax(1), -1)
-    ranks, ports = retry_rank.copy(), retry_port.copy()
     present = (members >= 0)[:, :, None]
     sp = np.where(present, sp, -np.inf)
     pp = np.where(present, pp, -np.inf)
@@ -238,8 +242,6 @@ def allocate_mu(solo, paired, history, eligible, retry, members, retry_rank, ret
     open_band = ~(occupied0 & occupied2)
     empty = ~occupied0 & ~occupied2
     cells, n_users, n_bands = pp.shape
-    if cells == 0 or n_users == 0:
-        return bands, ranks, ports
     cs = np.arange(cells)
     for _ in range(n_bands):
         order = np.argsort(-pp, axis=1, kind="stable")[:, :2]
@@ -323,6 +325,10 @@ class TrafficCase:
         self.history = np.ones(cfg.num_users)
         self.offset = np.zeros(cfg.num_users)
         self.feedback = deque()
+        if probe_slots is not None:
+            if not _is_strict_int(probe_slots) or not 0 <= int(probe_slots) <= np.iinfo(np.int64).max:
+                raise ValueError("probe_slots must be a non-negative int64 integer or None")
+            probe_slots = int(probe_slots)
         self.probe_slots = probe_slots
         self.pf_admission = pf_admission
         self.rank1_rescue = rank1_rescue

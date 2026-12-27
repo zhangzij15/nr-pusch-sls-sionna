@@ -41,7 +41,8 @@ class MeasuredGrantLookup:
 
     def apply(self, base, mcs, units, effective, layers):
         device = self.fit_ids.device
-        layer_idx = torch.as_tensor(layers, device=device).long() - 1
+        layers_t = torch.as_tensor(layers, device=device).long()
+        layer_idx = layers_t - 1
         units_idx = torch.as_tensor(units, device=device).long()
         mcs_long = torch.as_tensor(mcs, device=device).long()
         mcs_idx = mcs_long - self.min_mcs
@@ -56,7 +57,7 @@ class MeasuredGrantLookup:
         fit = torch.where(in_range, self.fit_ids[safe_layer, safe_units, safe_mcs], 0)
         db = 10 * torch.log10(effective.double())
         measured = torch.sigmoid((self.midpoints[fit] - db) * self.slopes[fit])
-        return torch.where((fit != 0) & (layers == self.profile_ranks[fit]), measured.to(base.dtype), base)
+        return torch.where((fit != 0) & (layers_t == self.profile_ranks[fit]), measured.to(base.dtype), base)
 
 
 class LowMCSLookup:

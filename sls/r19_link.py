@@ -64,6 +64,7 @@ class BandLink:
         widths = np.asarray(band_prbs)
         if widths.ndim != 1 or not widths.size or widths.dtype.kind not in "iu" or (widths < 1).any():
             raise ValueError("band_prbs must give the positive integer width of every band")
+        widths = widths.astype(np.int64, copy=True)
         if not 0 < target < 1:
             raise ValueError("target must be in (0,1)")
         if (isinstance(min_mcs, bool) or not isinstance(min_mcs, (int, np.integer))
@@ -74,7 +75,7 @@ class BandLink:
         _, self.data_weights = slot_data_layout(dmrs_symbols)
         self.dmrs_symbols = int(dmrs_symbols)
         self.re_per_prb = 12 * (14 - self.dmrs_symbols)
-        self.widths = widths.copy()
+        self.widths = widths
         self.weights = np.column_stack((widths // 2, widths - widths // 2)) / widths[:, None]
         self.mcs = np.arange(self.min_mcs, 29)
         self.columns = np.arange(len(self.mcs))
@@ -325,9 +326,11 @@ class BandLink:
                 or bands.dtype.kind not in "iu" or ranks.dtype.kind not in "iu"
                 or (bands < -1).any() or (bands >= len(self.widths)).any()):
             raise ValueError("expected SINR [UE,2,4] or [UE,2,4,3], one integer band and rank per UE")
+        bands = bands.astype(np.int64, copy=False)
         active = bands >= 0
         if ((ranks[active] < 1) | (ranks[active] > 4)).any():
             raise ValueError("a granted UE must have one to four layers")
+        ranks = np.where(active, ranks, 0).astype(np.int64)
         mask = np.arange(4)[None, :] < ranks[:, None]
         used = active[:, None, None] & mask[:, None, :]
         if x.ndim == 4:
@@ -793,6 +796,7 @@ class BandLink:
         if (mcs.shape != bands.shape or mcs.dtype.kind not in "iu"
                 or ((mcs != -1) & (~active | (mcs < self.min_mcs) | (mcs > 28))).any()):
             raise ValueError(f"expected MCS {self.min_mcs}..28 on an admitted grant or -1")
+        mcs = mcs.astype(np.int64, copy=False)
         probability, bits = np.full(bands.size, -1.), np.zeros(bands.size, dtype=np.int64)
         tx = mcs >= self.min_mcs
         if tx.any():

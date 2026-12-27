@@ -179,8 +179,8 @@ def _integrate_sharp_compact(real, imag, assumed, order, metric_scale, aligned, 
     hi = edges[..., 1:]
     half = 0.5 * (hi - lo)
     k_int = lo.shape[-1]
-    if dtype == torch.float32:
-        # exp(-8^2) = 1.6e-28 is 3+ orders below the 1e-25 sensitive fallback threshold.
+    if dtype == torch.float32 and decoder_excess:
+        # exp(-8^2) = 1.6e-28 is 3+ orders below the 1e-25 sensitive fallback threshold when LLRs are clipped.
         active = (half > 0) & (hi > -8.0) & (lo < 8.0)
     else:
         active = half > 0
@@ -553,7 +553,8 @@ def soft_decision_sinr(wanted, assumed, variance, modulation_order=2, *, metric_
                     same_axes, False, is_sharp, clip_llr, False,
                 ).double()
         log_loss = loss.log()
-        sensitive = ~torch.isfinite(loss) | (loss < 1e-25) | ((loss - zero_information).abs() < 1e-4)
+        tail_floor = 1e-25 if clip_llr else (1e-25 + 1e-12 * (scale_d - 1.).clamp_min(0.))
+        sensitive = ~torch.isfinite(loss) | (loss < tail_floor) | ((loss - zero_information).abs() < 1e-4)
         axis, db = _awgn_curve(order, device, clip_llr)
         target = -log_loss
         upper = torch.searchsorted(axis, target).clamp(1, len(axis) - 1)

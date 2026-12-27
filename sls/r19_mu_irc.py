@@ -10,7 +10,6 @@ import math
 
 import numpy as np
 import torch
-from sionna.phy.mimo import lmmse_matrix
 
 from .r19_array import rx_panel
 from .r19_dmrs import DMRS_NOISE_VARIANCE, representative_prbs, type1_pilot_grids
@@ -171,11 +170,110 @@ def estimate_from_pilots(observation, own_pilots, nullspace, active, *, return_s
     return (ls, *covariance_from_snapshots(residual, strata=2, return_sample=return_sample))
 
 
+def _robust_joint_weights_subset(h, r):
+    """Exact whitened-SVD MMSE combiner for ill-conditioned or extreme-scale batches."""
+    m = h.size(-2)
+    eps64 = torch.finfo(torch.float64).eps
+    r_sym = 0.5 * (r + r.mH)
+    if r_sym.is_complex():
+        r_max = torch.maximum(r_sym.real.abs(), r_sym.imag.abs()).amax(dim=(-2, -1))
+    else:
+        r_max = r_sym.abs().amax(dim=(-2, -1))
+    _, r_exp = torch.frexp(r_max.clamp_min(1e-300))
+    # Force even exponent so 2^(-r_even/2) = 2^(-r_half_exp) is exact with zero roundoff.
+    r_half_exp = r_exp >> 1
+    r_scaled = r_sym * torch.ldexp(torch.ones_like(r_max), -(r_half_exp * 2))[:, None, None]
+    evals, evecs = torch.linalg.eigh(r_scaled)
+    eig_max = evals[:, -1:].clamp_min(1e-300)
+    floor = torch.where(evals[:, :1] <= 0.0, eps64 * m * eig_max, torch.full_like(eig_max, 1e-300))
+    inv_sqrt_scaled = torch.maximum(evals, floor).rsqrt()
+
+    if h.is_complex():
+        h_max = torch.maximum(h.real.abs(), h.imag.abs()).amax(dim=(-2, -1))
+    else:
+        h_max = h.abs().amax(dim=(-2, -1))
+    _, h_exp = torch.frexp(h_max.clamp_min(1e-300))
+    h_scaled = h * torch.ldexp(torch.ones_like(h_max), -h_exp)[:, None, None]
+
+    ht_scaled = inv_sqrt_scaled[:, :, None] * (evecs.mH @ h_scaled)
+    if ht_scaled.is_complex():
+        ht_max = torch.maximum(ht_scaled.real.abs(), ht_scaled.imag.abs()).amax(dim=(-2, -1))
+    else:
+        ht_max = ht_scaled.abs().amax(dim=(-2, -1))
+    _, ht_exp = torch.frexp(ht_max.clamp_min(1e-300))
+    ht_unit = ht_scaled * torch.ldexp(torch.ones_like(ht_max), -ht_exp)[:, None, None]
+
+    u_h, s_unit, vh_h = torch.linalg.svd(ht_unit, full_matrices=False)
+    s_unit = torch.where(s_unit > 64.0 * eps64 * s_unit[:, :1], s_unit, torch.zeros_like(s_unit))
+
+    tot_exp = ht_exp + h_exp - r_half_exp
+    s_nz = s_unit > 0
+    s_f, s_e = torch.frexp(torch.where(s_nz, s_unit, torch.ones_like(s_unit)))
+    eff_exp = tot_exp[:, None] + s_e
+    large_s = eff_exp > 0
+    inv_s = torch.ldexp(1.0 / s_f, -eff_exp.clamp(0, 1070))
+    small_s = torch.ldexp(s_f, eff_exp.clamp(-1070, 0))
+    c_large = torch.ldexp(1.0 / (s_f * (1.0 + inv_s * inv_s)), (-eff_exp - r_half_exp[:, None]).clamp(-1074, 1020))
+    c_small = torch.ldexp(s_f / (1.0 + small_s * small_s), (eff_exp - r_half_exp[:, None]).clamp(-1074, 1020))
+    coeff_r = torch.where(s_nz, torch.where(large_s, c_large, c_small), torch.zeros_like(s_unit))
+    return evecs @ ((inv_sqrt_scaled[:, :, None] * u_h) @ (coeff_r[:, :, None] * vh_h))
+
+
 def joint_weights(channel_estimate, covariance):
     """One multiuser MMSE combiner for all local layers in the receive basis."""
     # Keep double precision through the factorization to retain the noise
-    # floor for nearly collinear layers. The stored weights act via Wᴴ.
-    return lmmse_matrix(channel_estimate, covariance, precision="double").mH.to(channel_estimate.dtype)
+    # floor for nearly collinear layers, falling back to whitened SVD when
+    # forming H Hᴴ + R loses precision or Cholesky fails. Stored weights act via Wᴴ.
+    work_dtype = torch.complex128 if (channel_estimate.is_complex() or covariance.is_complex()) else torch.float64
+    h = channel_estimate.to(work_dtype)
+    r = covariance.to(work_dtype)
+    batch_shape = torch.broadcast_shapes(h.shape[:-2], r.shape[:-2])
+    if h.numel() == 0 or r.numel() == 0:
+        return torch.empty((*batch_shape, *h.shape[-2:]), dtype=channel_estimate.dtype, device=channel_estimate.device)
+    h = h.expand(*batch_shape, *h.shape[-2:])
+    r = r.expand(*batch_shape, *r.shape[-2:])
+    a = h @ h.mH + r
+    chol, info = torch.linalg.cholesky_ex(a)
+    r_diag = r.diagonal(dim1=-2, dim2=-1).real
+    min_r = r_diag.amin(dim=-1)
+    max_r = r_diag.amax(dim=-1)
+    c_diag = chol.diagonal(dim1=-2, dim2=-1).real
+    min_c = c_diag.amin(dim=-1)
+    max_c = c_diag.amax(dim=-1)
+    if h.is_complex():
+        h_fin = torch.isfinite(h.real).all(dim=(-2, -1)) & torch.isfinite(h.imag).all(dim=(-2, -1))
+        r_fin = torch.isfinite(r.real).all(dim=(-2, -1)) & torch.isfinite(r.imag).all(dim=(-2, -1))
+        c_fin = torch.isfinite(chol.real).all(dim=(-2, -1)) & torch.isfinite(chol.imag).all(dim=(-2, -1))
+        h_norm_sq = (h.real.square() + h.imag.square()).sum(dim=(-2, -1))
+    else:
+        h_fin = torch.isfinite(h).all(dim=(-2, -1))
+        r_fin = torch.isfinite(r).all(dim=(-2, -1))
+        c_fin = torch.isfinite(chol).all(dim=(-2, -1))
+        h_norm_sq = h.square().sum(dim=(-2, -1))
+    finite_in = h_fin & r_fin
+    bad = (
+        (~finite_in)
+        | (info != 0)
+        | (~c_fin)
+        | (~torch.isfinite(h_norm_sq))
+        | (min_r <= 0.0)
+        | (min_c <= 0.0)
+        | (max_c > 1e6 * min_c)
+        | (max_r > 1e12 * min_r)
+        | (h_norm_sq > 1e11 * min_r)
+    )
+    if not bad.any():
+        return torch.cholesky_solve(h, chol).to(channel_estimate.dtype)
+    chol_safe = chol.clone()
+    eye_m = torch.eye(r.size(-1), dtype=work_dtype, device=h.device)
+    chol_safe[bad] = eye_m
+    w = torch.cholesky_solve(h, chol_safe)
+    if (~finite_in).any():
+        w[~finite_in] = float("nan")
+    fix = bad & finite_in
+    if fix.any():
+        w[fix] = _robust_joint_weights_subset(h[fix], r[fix])
+    return w.to(channel_estimate.dtype)
 
 
 def _data_sinr_terms(weights, local, external, gain_estimate=None, *, covariance_estimate=None):

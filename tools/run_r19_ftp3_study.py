@@ -23,10 +23,12 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
 from dataclasses import asdict, dataclass, replace
 import json
+import math
 import multiprocessing
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -46,6 +48,7 @@ try:
 except ImportError:
     import run_r19_ue_cdf as base  # noqa: E402
 from sls.r19_array import RX_ANTENNAS  # noqa: E402
+from sls.r19_ul_codebook import CODEBOOK_SUBSETS, FULL_POWER_MODES, validate_codebook_config  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -155,6 +158,38 @@ LPT_LOAD_FACTOR = {
 }
 
 
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            newline="",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    text = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    _write_text_atomic(path, text)
+
+
 def _profile_slot_budget(key: str, params: dict) -> tuple[int, int, int]:
     warm = int(params["warmup_slots"])
     prof = PROFILE_BY_KEY[key]
@@ -260,7 +295,8 @@ def _simulate_single_profile(
     )
 
     total_slots = warm + meas + followup
-    mid_slot = warm + meas // 2
+    expected_measure_ul = sum(1 for s in range(warm, warm + meas) if s % 5 == 4)
+    half1_ul_target = expected_measure_ul // 2
     progress_step = max(1, total_slots // 5) if total_slots >= 4000 else total_slots + 1
     next_progress = progress_step
 
@@ -271,9 +307,6 @@ def _simulate_single_profile(
     for slot in range(warm + meas):
         if slot == warm:
             receiver.clear_interference_stats()
-        if slot == mid_slot:
-            half1_bits = int(state.measured.sum())
-            half1_active_count = len(active_ue_samples)
         state.traffic.step_arrivals(slot)
         if slot % 5 != 4:
             continue
@@ -281,6 +314,9 @@ def _simulate_single_profile(
             active_ue_samples.append(int(state.traffic.active_mask().sum().item()))
         receiver.update_srs(slot)
         state.transmit(slot, ul_index, receiver, link)
+        if slot >= warm and half1_ul_target > 0 and len(active_ue_samples) == half1_ul_target:
+            half1_bits = int(state.measured.sum())
+            half1_active_count = len(active_ue_samples)
         ul_index += 1
         if slot + 1 >= next_progress and next_progress < total_slots:
             pct = int(round(100.0 * (slot + 1) / total_slots))
@@ -298,18 +334,24 @@ def _simulate_single_profile(
     measure_ul_slots = len(active_ue_samples)
     mean_active_ues = float(np.mean(active_ue_samples)) if active_ue_samples else 0.0
 
-    # First-half vs second-half measurement stability diagnostics.
+    # First-half vs second-half measurement stability diagnostics (aligned to DDDSU UL slots).
     slot_s = cfg.slot_seconds
     total_bits = int(np.sum(measure_res["ue_bits"]))
-    if half1_bits is None:
-        half1_bits = 0
-    half2_bits = total_bits - half1_bits
-    half1_s = max(slot_s, (mid_slot - warm) * slot_s)
-    half2_s = max(slot_s, (warm + meas - mid_slot) * slot_s)
-    half1_sys_mbps = half1_bits / (half1_s * 1e6)
-    half2_sys_mbps = half2_bits / (half2_s * 1e6)
-    mean_half = 0.5 * (half1_sys_mbps + half2_sys_mbps)
-    half_drift_pct = ((half2_sys_mbps - half1_sys_mbps) / mean_half * 100.0) if mean_half > 0 else 0.0
+    half1_ul = half1_active_count
+    half2_ul = measure_ul_slots - half1_ul
+    if half1_ul > 0 and half2_ul > 0 and half1_bits is not None:
+        half2_bits = total_bits - half1_bits
+        half1_s = half1_ul * 5.0 * slot_s
+        half2_s = half2_ul * 5.0 * slot_s
+        half1_sys_mbps = half1_bits / (half1_s * 1e6)
+        half2_sys_mbps = half2_bits / (half2_s * 1e6)
+        mean_half = 0.5 * (half1_sys_mbps + half2_sys_mbps)
+        half_drift_pct = ((half2_sys_mbps - half1_sys_mbps) / mean_half * 100.0) if mean_half > 0 else 0.0
+    else:
+        full_sys_mbps = total_bits / (meas * slot_s * 1e6) if meas > 0 else 0.0
+        half1_sys_mbps = full_sys_mbps
+        half2_sys_mbps = full_sys_mbps
+        half_drift_pct = 0.0
     half1_active = float(np.mean(active_ue_samples[:half1_active_count])) if half1_active_count > 0 else mean_active_ues
     half2_active = (
         float(np.mean(active_ue_samples[half1_active_count:]))
@@ -491,7 +533,9 @@ def aggregate_study(rows: list[dict], profiles: list[TrafficProfile]) -> dict:
     """Aggregate per-(seed, profile) records into per-profile summaries and ECDF arrays."""
     by_key: dict[str, list[dict]] = {p.key: [] for p in profiles}
     for r in rows:
-        by_key[r["profile"]["key"]].append(r)
+        key = r["profile"]["key"]
+        if key in by_key:
+            by_key[key].append(r)
 
     summary_profiles = []
     curves = {}
@@ -545,9 +589,12 @@ def aggregate_study(rows: list[dict], profiles: list[TrafficProfile]) -> dict:
                 total_band_slots += ul_slots * base.NETWORK.num_sectors * len(base.BANDS)
                 mu_shared_slots += sh_i
                 mu_groups[0] += max(0, occ_i - sh_i)
-                mu_groups[1] += int(mc.get("mu_shared_groups_2", 0))
-                mu_groups[2] += int(mc.get("mu_shared_groups_3", 0))
-                mu_groups[3] += int(mc.get("mu_shared_groups_4", 0))
+                if any(f"mu_shared_groups_{k}" in mc for k in (2, 3, 4)):
+                    mu_groups[1] += int(mc.get("mu_shared_groups_2", 0))
+                    mu_groups[2] += int(mc.get("mu_shared_groups_3", 0))
+                    mu_groups[3] += int(mc.get("mu_shared_groups_4", 0))
+                else:
+                    mu_groups[1] += sh_i
                 ue_attempts_mc += int(mc.get("first_attempts", 0)) + int(mc.get("retries", 0))
             stab = r.get("stability")
             if isinstance(stab, dict):
@@ -607,6 +654,7 @@ def aggregate_study(rows: list[dict], profiles: list[TrafficProfile]) -> dict:
             "offered_mbps_per_ue": prof.offered_mbps_per_ue,
             "offered_system_mbps": offered_sys,
             "delivered_system_mbps": float(np.mean(sys_mbps_per_seed)),
+            "ues_per_seed": int(num_users),
             "ue_samples": int(ue_vec.size),
             "zero_rate_ues": int(np.count_nonzero(ue_vec == 0.0)),
             "zero_arrival_ues": zero_arrival_ues_total if (prof.traffic == "ftp3" and has_zero_arr_field) else (0 if prof.traffic == "full_buffer" else None),
@@ -657,15 +705,37 @@ def aggregate_study(rows: list[dict], profiles: list[TrafficProfile]) -> dict:
 
 
 def _export_ecdf_csv(path: Path, curves: dict, field: str, col_name: str) -> int:
+    path.parent.mkdir(parents=True, exist_ok=True)
     rows_written = 0
-    with open(path, "w", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh)
-        w.writerow(["profile", "rank_index", col_name, "cdf_probability"])
-        for key, data in curves.items():
-            xs, ys = _ecdf_xy(data[field])
-            for idx, (x, y) in enumerate(zip(xs, ys), start=1):
-                w.writerow([key, idx, f"{x:.6f}", f"{y:.6f}"])
-                rows_written += 1
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            newline="",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            w = csv.writer(fh)
+            w.writerow(["profile", "rank_index", col_name, "cdf_probability"])
+            for key, data in curves.items():
+                xs, ys = _ecdf_xy(data[field])
+                for idx, (x, y) in enumerate(zip(xs, ys), start=1):
+                    w.writerow([key, idx, f"{x:.6f}", f"{y:.6f}"])
+                    rows_written += 1
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
     return rows_written
 
 
@@ -683,6 +753,8 @@ def _plot_figures(out_dir: Path, agg: dict, profiles: list[TrafficProfile], meta
         max_x = 0.0
         for p in profiles:
             if not include_fb and p.traffic != "ftp3":
+                continue
+            if p.key not in curves:
                 continue
             vals = curves[p.key][field]
             if vals.size == 0:
@@ -718,7 +790,7 @@ def _plot_figures(out_dir: Path, agg: dict, profiles: list[TrafficProfile], meta
             )
         ax.set_ylim(0.0, 1.03)
         ax.yaxis.set_major_formatter(PercentFormatter(1.0))
-        if log_x:
+        if log_x and max_x > 0:
             ax.set_xscale("log")
         elif max_x > 0:
             ax.set_xlim(0.0, max_x * 1.06)
@@ -748,19 +820,23 @@ def _plot_figures(out_dir: Path, agg: dict, profiles: list[TrafficProfile], meta
         include_fb=False,
     )
     handles, labels = ax1.get_legend_handles_labels()
-    fig1.legend(
-        handles,
-        labels,
-        loc="outside lower center",
-        ncol=3,
-        frameon=True,
-        facecolor="#F8FAFC",
-        edgecolor="#CBD5E1",
-        fontsize=9,
-        columnspacing=1.4,
-        handlelength=2.4,
-        borderpad=0.6,
-    )
+    if handles:
+        fig1.legend(
+            handles,
+            labels,
+            loc="outside lower center",
+            ncol=min(3, len(handles)),
+            frameon=True,
+            facecolor="#F8FAFC",
+            edgecolor="#CBD5E1",
+            fontsize=9,
+            columnspacing=1.4,
+            handlelength=2.4,
+            borderpad=0.6,
+        )
+    srs_tag = str(meta.get("srs_csi", "rce")).upper()
+    dmrs_tag = str(meta.get("dmrs_csi", "rce")).upper()
+    csi_tag = f"SRS/DMRS {srs_tag}" if srs_tag == dmrs_tag else f"SRS {srs_tag}/DMRS {dmrs_tag}"
     fb_meas_s = meta.get("full_buffer_measure_seconds", meta["measure_seconds"])
     win_str = (
         f"FTP3 {meta['measure_seconds']:g} s + {meta['followup_seconds']:g} s drain · FB {fb_meas_s:g} s"
@@ -768,7 +844,7 @@ def _plot_figures(out_dir: Path, agg: dict, profiles: list[TrafficProfile], meta
         else f"{meta['measure_seconds']:g} s window"
     )
     fig1.suptitle(
-        f"5G NR Rel-19 6.7 GHz UMa {meta['num_rx_ant']}R×4T High-Fidelity (SRS/DMRS RCE) · "
+        f"5G NR Rel-19 6.7 GHz UMa {meta['num_rx_ant']}R×4T High-Fidelity ({csi_tag}) · "
         f"FTP Model 3 Traffic Profiles ({meta['total_ues_per_curve']} UEs, {win_str})",
         fontsize=11.5,
         fontweight="bold",
@@ -862,21 +938,22 @@ def _plot_figures(out_dir: Path, agg: dict, profiles: list[TrafficProfile], meta
     ax_bar.legend(handles=bar_legend_handles, loc="upper left", frameon=False, fontsize=8.5)
 
     handles, labels = axes[0, 0].get_legend_handles_labels()
-    fig2.legend(
-        handles,
-        labels,
-        loc="outside lower center",
-        ncol=3,
-        frameon=True,
-        facecolor="#F8FAFC",
-        edgecolor="#CBD5E1",
-        fontsize=9,
-        columnspacing=1.4,
-        handlelength=2.4,
-        borderpad=0.6,
-    )
+    if handles:
+        fig2.legend(
+            handles,
+            labels,
+            loc="outside lower center",
+            ncol=min(3, len(handles)),
+            frameon=True,
+            facecolor="#F8FAFC",
+            edgecolor="#CBD5E1",
+            fontsize=9,
+            columnspacing=1.4,
+            handlelength=2.4,
+            borderpad=0.6,
+        )
     fig2.suptitle(
-        f"5G NR Rel-19 {meta['num_rx_ant']}R×4T High-Fidelity (SRS/DMRS RCE) · FTP Model 3 Comprehensive Evaluation",
+        f"5G NR Rel-19 {meta['num_rx_ant']}R×4T High-Fidelity ({csi_tag}) · FTP Model 3 Comprehensive Evaluation",
         fontsize=12.5,
         fontweight="bold",
     )
@@ -891,19 +968,34 @@ def _write_markdown_report(out_dir: Path, agg: dict, meta: dict) -> None:
     fb_win_note = (
         f"（Full Buffer 测量窗 `{fb_meas_s:g} s`）" if fb_meas_s != meta["measure_seconds"] else ""
     )
+    n_seeds = max(1, len(meta.get("seeds") or [1]))
+    n_profs = len(agg["profiles"])
+    users_per_sector = int(meta.get("users_per_sector", 10))
+    total_ues_per_seed = users_per_sector * base.NETWORK.num_sectors
+    dmrs_symbols = int(meta.get("dmrs_symbols", 2))
+    re_per_prb = 12 * (14 - dmrs_symbols)
+    dmrs_desc = f"双符号 Type-1 DM-RS {re_per_prb}-RE" if dmrs_symbols == 2 else f"单符号 Type-1 DM-RS {re_per_prb}-RE"
+    ruu_desc = "线性色散 `R_uu`" if meta.get("ruu_mode", "linear") == "linear" else "平坦 `R_uu`"
+    if meta.get("precoding", "codebook") == "codebook":
+        cb_sub = meta.get("codebook_subset", "partialAndNonCoherent")
+        fp_mode = meta.get("full_power_mode", "mode1")
+        prec_desc = f"3GPP 4T 码本 `{cb_sub} / {fp_mode}`"
+    else:
+        prec_desc = "SVD 预编码"
+    max_mu_ues = 4 if dmrs_symbols == 2 else 2
     lines = [
         "# 5G NR Rel-19 上行 FTP Model 3（突发缓存）典型业务模型吞吐率 CDF 仿真报告",
         "",
-        f"- **无线与接收机配置**：6.7 GHz UMa 7 站 21 小区（210 室外混速 UE：80% 3 km/h + 20% 30 km/h），"
-        f"**{meta['num_rx_ant']}R × 4T**，高保真 Rel-18/19 模式（双符号 Type-1 DM-RS 144-RE + 线性色散 `R_uu` + 3GPP 4T 码本 `partialAndNonCoherent / mode1` + 16D 联合 MMSE-IRC + 4-UE FD-OCC PF + 7 上下文 OLLA），"
+        f"- **无线与接收机配置**：6.7 GHz UMa 7 站 21 小区（{total_ues_per_seed} 室外混速 UE：80% 3 km/h + 20% 30 km/h），"
+        f"**{meta['num_rx_ant']}R × 4T**，高保真 Rel-18/19 模式（{dmrs_desc} + {ruu_desc} + {prec_desc} + 16D 联合 MMSE-IRC + {max_mu_ues}-UE FD-OCC PF + 7 上下文 OLLA），"
         f"CSI 设定：`SRS {meta['srs_csi'].upper()} / DMRS {meta['dmrs_csi'].upper()}`。",
-        f"- **配对与时间窗**：种子 `{meta['seeds']}`（同种子 6 组业务共享完全相同的物理无线信道撒点），预热 `{meta['warmup_seconds']:g} s` + FTP3 正式测量 `{meta['measure_seconds']:g} s` + 稳态排空随访 `{meta['followup_seconds']:g} s`{fb_win_note}。",
+        f"- **配对与时间窗**：种子 `{meta['seeds']}`（同种子 {n_profs} 组业务共享完全相同的物理无线信道撒点），预热 `{meta['warmup_seconds']:g} s` + FTP3 正式测量 `{meta['measure_seconds']:g} s` + 稳态排空随访 `{meta['followup_seconds']:g} s`{fb_win_note}。",
         "",
         "![FTP Model 3 吞吐率 CDF 主图](ftp3_thp_cdf.png)",
         "",
         "![FTP Model 3 四联综合仪表板](ftp3_dashboard.png)",
         "",
-        "## 一、6 组典型业务模型参数与核心吞吐/时延对比",
+        f"## 一、{n_profs} 组典型业务模型参数与核心吞吐/时延对比",
         "",
         "| 业务工况 | 包大小 | 到达率 λ (/s/UE) | 名义提供负载 (Mbps/UE · 系统) | 实测系统交付 (Mbps) | UE 日历吞吐 P5 / P50 / P95 (Mbps) | 突发文件 UPT P5 / P50 / P95 (Mbps) | 文件时延 P50 / P95 (ms) | 队列完成率 | PRB 利用率 | 首传 BLER | 均 MCS |",
         "| --- | ---: | ---: | --- | ---: | --- | --- | --- | ---: | ---: | ---: | ---: |",
@@ -927,10 +1019,11 @@ def _write_markdown_report(out_dir: Path, agg: dict, meta: dict) -> None:
             upt_str = "—"
             del_str = "—"
             comp_str = "—"
+        bler_str = "—" if e["initial_bler"] is None else f"{e['initial_bler']*100:.2f}%"
         lines.append(
             f"| **{e['cn_label']}** | {size_str} | {lam_str} | {off_str} | **{e['delivered_system_mbps']:.1f}** | "
             f"{ug_str} | {upt_str} | {del_str} | {comp_str} | {e['prb_utilization']*100:.1f}% | "
-            f"{_fmt(e['initial_bler']*100 if e['initial_bler'] is not None else None, '.2f')}% | {_fmt(e['mean_initial_mcs'], '.2f')} |"
+            f"{bler_str} | {_fmt(e['mean_initial_mcs'], '.2f')} |"
         )
 
     lines.extend([
@@ -953,9 +1046,10 @@ def _write_markdown_report(out_dir: Path, agg: dict, meta: dict) -> None:
             if e.get("avg_ues_per_occupied_band") is None
             else f"{e['avg_ues_per_occupied_band']:.2f} UE / {_fmt(e.get('avg_layers_per_occupied_band'), '.2f')} 层"
         )
+        ues_per_seed = e.get("ues_per_seed") or (e["ue_samples"] // n_seeds)
         lines.append(
             f"| **{e['cn_label']}** | **{e['prb_utilization']*100:.2f}%** | {band_ru} | {mu_ru} | "
-            f"{grp_pct} | {avg_ul} | {e['mean_active_ues']:.1f} / {e['ue_samples']} |"
+            f"{grp_pct} | {avg_ul} | {e['mean_active_ues']:.1f} / {ues_per_seed} |"
         )
 
     lines.extend([
@@ -996,7 +1090,7 @@ def _write_markdown_report(out_dir: Path, agg: dict, meta: dict) -> None:
         "- 仿真图：[ftp3_thp_cdf.png](ftp3_thp_cdf.png) · [ftp3_dashboard.png](ftp3_dashboard.png)",
         "",
     ])
-    (out_dir / "README.md").write_text("\n".join(lines), encoding="utf-8")
+    _write_text_atomic(out_dir / "README.md", "\n".join(lines))
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1022,8 +1116,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dmrs-csi", choices=("ice", "rce"), default="rce")
     parser.add_argument("--dmrs-symbols", type=int, choices=(1, 2), default=2)
     parser.add_argument("--precoding", choices=("svd", "codebook"), default="codebook")
-    parser.add_argument("--codebook-subset", default="partialAndNonCoherent")
-    parser.add_argument("--full-power-mode", default="mode1")
+    parser.add_argument("--codebook-subset", choices=CODEBOOK_SUBSETS, default=None)
+    parser.add_argument("--full-power-mode", choices=FULL_POWER_MODES, default=None)
     parser.add_argument("--ruu-mode", choices=("flat", "linear"), default="linear")
     parser.add_argument("--floor-probe-ms", type=float, default=400.0)
     parser.add_argument("--workers", type=int, default=None, help="Concurrent spawned workers (auto-tuned when unset)")
@@ -1034,7 +1128,62 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Regenerate PNG charts from saved profiles/*.json and summary.json in --output without re-running simulation.",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.first_seed < 0:
+        parser.error("--first-seed must be >= 0")
+    if args.seeds < 1:
+        parser.error("--seeds must be >= 1")
+    if args.warmup_slots < 0:
+        parser.error("--warmup-slots must be >= 0")
+    if args.measure_slots < 1:
+        parser.error("--measure-slots must be >= 1")
+    if args.followup_slots < 0:
+        parser.error("--followup-slots must be >= 0")
+    if args.full_buffer_measure_slots is not None and args.full_buffer_measure_slots < 1:
+        parser.error("--full-buffer-measure-slots must be >= 1")
+    if args.users_per_sector < 1:
+        parser.error("--users-per-sector must be >= 1")
+    if not math.isfinite(args.p0_dbm):
+        parser.error("--p0-dbm must be finite")
+    if not math.isfinite(args.alpha) or not (0.0 <= args.alpha <= 1.0):
+        parser.error("--alpha must be finite and in [0, 1]")
+    if args.floor_probe_ms is not None and (not math.isfinite(args.floor_probe_ms) or args.floor_probe_ms < 0.0):
+        parser.error("--floor-probe-ms must be finite and >= 0")
+    if args.workers is not None and args.workers < 1:
+        parser.error("--workers must be >= 1")
+    if args.torch_threads is not None and args.torch_threads < 1:
+        parser.error("--torch-threads must be >= 1")
+    if args.precoding == "codebook":
+        if args.codebook_subset is None:
+            args.codebook_subset = "partialAndNonCoherent"
+        if args.full_power_mode is None:
+            args.full_power_mode = "mode1"
+        try:
+            validate_codebook_config(args.codebook_subset, args.full_power_mode)
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        if args.codebook_subset is None:
+            args.codebook_subset = "fullyAndPartialAndNonCoherent"
+        if args.full_power_mode is None:
+            args.full_power_mode = "full"
+        if args.codebook_subset != "fullyAndPartialAndNonCoherent" or args.full_power_mode != "full":
+            parser.error("non-default --codebook-subset or --full-power-mode requires --precoding codebook")
+    if args.profiles is not None:
+        args.profiles = list(dict.fromkeys(args.profiles))
+    return args
+
+
+def _resolve_device(requested: str) -> str:
+    raw = str(requested).strip()
+    if not raw or raw == "auto":
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    if raw == "cuda":
+        raw = "cuda:0"
+    dev = torch.device(raw)
+    if dev.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(f"Requested CUDA device {raw!r} is unavailable; pass --device cpu or --device auto")
+    return raw
 
 
 def _auto_tune_workers(device: str, num_rx_ant: int, total_jobs: int, req_workers: int | None, req_threads: int | None) -> tuple[int, int]:
@@ -1058,24 +1207,41 @@ def main(argv: list[str] | None = None) -> int:
     if args.replot_only:
         out_dir = Path(args.output)
         raw_dir = out_dir / "profiles"
-        prev_summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+        summary_path = out_dir / "summary.json"
+        if not summary_path.is_file():
+            raise FileNotFoundError(f"summary.json not found in {out_dir}")
+        prev_summary = json.loads(summary_path.read_text(encoding="utf-8"))
         meta = prev_summary["meta"]
-        all_rows = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(raw_dir.glob("*.json"))]
+        raw_files = sorted(raw_dir.glob("*.json")) if raw_dir.is_dir() else []
+        if not raw_files:
+            raise ValueError(f"no profile JSON files found in {raw_dir}")
+        all_rows = [json.loads(p.read_text(encoding="utf-8")) for p in raw_files]
         present_keys = {r["profile"]["key"] for r in all_rows}
-        selected = [p for p in DEFAULT_PROFILES if p.key in present_keys]
+        if args.profiles:
+            selected = [PROFILE_BY_KEY[k] for k in args.profiles if k in present_keys]
+        else:
+            selected = [p for p in DEFAULT_PROFILES if p.key in present_keys]
+        if not selected:
+            raise ValueError(f"none of the requested profiles exist in {raw_dir} (found {sorted(present_keys)})")
         agg = aggregate_study(all_rows, selected)
+        ecdf_ue_rows = _export_ecdf_csv(
+            out_dir / "ecdf_ue_goodput.csv", agg["curves"], "ue_goodput_mbps", "ue_goodput_mbps"
+        )
+        ecdf_upt_rows = _export_ecdf_csv(
+            out_dir / "ecdf_file_upt.csv", agg["curves"], "file_upt_mbps", "file_upt_mbps"
+        )
         summary_payload = {
             "meta": meta,
-            "ecdf_ue_goodput_rows": prev_summary.get("ecdf_ue_goodput_rows"),
-            "ecdf_file_upt_rows": prev_summary.get("ecdf_file_upt_rows"),
+            "ecdf_ue_goodput_rows": ecdf_ue_rows,
+            "ecdf_file_upt_rows": ecdf_upt_rows,
             "profiles": agg["profiles"],
         }
-        (out_dir / "summary.json").write_text(json.dumps(summary_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _write_json_atomic(summary_path, summary_payload)
         _plot_figures(out_dir, agg, selected, meta)
         _write_markdown_report(out_dir, agg, meta)
         print(f"[ftp3-study] Replotted figures and updated reports in {out_dir}", flush=True)
         return 0
-    device = "cuda:0" if str(args.device).strip() == "cuda" else str(args.device).strip()
+    device = _resolve_device(args.device)
     selected = [PROFILE_BY_KEY[k] for k in args.profiles] if args.profiles else list(DEFAULT_PROFILES)
     seed_list = list(range(args.first_seed, args.first_seed + args.seeds))
     probe_slots = None if args.floor_probe_ms is None else int(np.ceil(args.floor_probe_ms / (base.NETWORK.slot_seconds * 1000.0)))
@@ -1160,7 +1326,7 @@ def main(argv: list[str] | None = None) -> int:
     raw_dir.mkdir(parents=True, exist_ok=True)
     for row in all_rows:
         fname = f"{row['profile']['key']}_seed{row['seed']}.json"
-        (raw_dir / fname).write_text(json.dumps(row, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _write_json_atomic(raw_dir / fname, row)
 
     agg = aggregate_study(all_rows, selected)
     fb_meas_slots = (
@@ -1195,7 +1361,7 @@ def main(argv: list[str] | None = None) -> int:
         "ecdf_file_upt_rows": ecdf_upt_rows,
         "profiles": agg["profiles"],
     }
-    (out_dir / "summary.json").write_text(json.dumps(summary_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_json_atomic(out_dir / "summary.json", summary_payload)
     _plot_figures(out_dir, agg, selected, meta)
     _write_markdown_report(out_dir, agg, meta)
     print(f"[ftp3-study] Reports and figures saved to {out_dir}", flush=True)

@@ -136,7 +136,7 @@ class PuschTable1(PHYAbstraction):
             if snr_eff.dtype not in (torch.float32, torch.float64):
                 snr_eff = snr_eff.to(torch.float32)
             snr_eff = torch.where(
-                torch.isfinite(snr_eff) & (snr_eff > _MAX_FLOAT32_SINR),
+                snr_eff > _MAX_FLOAT32_SINR,
                 snr_eff.new_full((), _MAX_FLOAT32_SINR),
                 snr_eff,
             )

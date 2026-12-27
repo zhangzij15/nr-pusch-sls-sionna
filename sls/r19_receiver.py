@@ -314,14 +314,15 @@ def _stream_weights(streams, desired):
     gram.diagonal(dim1=-2, dim2=-1).add_(1.)
     chol, info = torch.linalg.cholesky_ex(gram)
     bound = gram.diagonal(dim1=-2, dim2=-1).real.sum(-1)
-    if streams.dtype == torch.complex64:
+    work_dtype = torch.complex128 if streams.is_complex() else torch.float64
+    if streams.dtype in (torch.complex64, torch.float32):
         bad = (info != 0) | (~torch.isfinite(bound)) | (bound * torch.finfo(torch.float32).eps > .001)
         extreme = torch.zeros_like(bad)
     else:
         bad = torch.zeros_like(info, dtype=torch.bool)
         extreme = (info != 0) | (~torch.isfinite(bound)) | (bound > 1e13)
     if bad.any():
-        precise = streams[bad].to(torch.complex128)
+        precise = streams[bad].to(work_dtype)
         retry = precise.mH @ precise
         retry.diagonal(dim1=-2, dim2=-1).add_(1.)
         chol = chol.to(precise.dtype)
@@ -335,7 +336,7 @@ def _stream_weights(streams, desired):
             chol_retry[retry_ext] = eye_k
         chol[bad] = chol_retry
     elif extreme.any():
-        chol = chol.to(torch.complex128)
+        chol = chol.to(work_dtype)
         eye_k = torch.eye(gram.size(-1), dtype=chol.dtype, device=chol.device)
         chol[extreme] = eye_k
     select = torch.zeros((streams.size(-1), desired), dtype=chol.dtype, device=streams.device)
@@ -344,7 +345,7 @@ def _stream_weights(streams, desired):
     mse = columns[..., -desired:, :].diagonal(dim1=-2, dim2=-1).real
     weights = streams.to(chol.dtype) @ columns
     if extreme.any():
-        weights = weights.to(torch.complex128)
+        weights = weights.to(work_dtype)
         mse = mse.to(torch.float64)
         w_ext, mse_ext = _svd_stream_weights(streams[extreme], desired)
         weights[extreme] = w_ext

@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/Sionna-2.2%2B-0D9488?style=flat-square&logo=nvidia&logoColor=white" alt="Sionna 2.2+" />
   <img src="https://img.shields.io/badge/3GPP%20Rel--19-6.7%20GHz%20UMa-1D4ED8?style=flat-square" alt="3GPP Rel-19 6.7 GHz UMa" />
   <img src="https://img.shields.io/badge/Array-32R%E2%80%93256R%20%C3%97%204T%20MU--IRC-0284C7?style=flat-square" alt="32R-256R x 4T MU-IRC" />
-  <img src="https://img.shields.io/badge/Tests-367%20Passing-059669?style=flat-square" alt="367 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-389%20Passing-059669?style=flat-square" alt="389 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -65,7 +65,7 @@
 | [`sls/traffic.py`](sls/traffic.py) · [`sls/harq.py`](sls/harq.py) · [`sls/link_adapt.py`](sls/link_adapt.py) | Full Buffer / FTP3 突发队列、4 进程 Chase HARQ 与链路自适应查表 |
 | [`sls/reporting.py`](sls/reporting.py) · [`sls/result_io.py`](sls/result_io.py) | 统计聚合、配对自助法、ECDF 绘图与 SHA-256 原子断点续跑 |
 | [`sls/data/`](sls/data/) · [`tools/`](tools/) | 4 份 156/144-RE AWGN 实测标定表；13-PRB 标定脚本与 6 组配对 FTP3 评估脚本 |
-| [`docs/`](docs/) · [`tests/`](tests/) | 4 份二级技术文档与图表资产；40 个单元测试与回归测试模块（367 项用例） |
+| [`docs/`](docs/) · [`tests/`](tests/) | 4 份二级技术文档与图表资产；44 个单元测试与回归测试模块（389 项用例） |
 
 ---
 
@@ -139,7 +139,7 @@ if __name__ == "__main__":  # Windows 多进程 (workers > 1) 必须置于 __mai
 ### 测试与开源协议
 
 ```bash
-pytest  # 全量 40 个测试模块：367 项用例 / 1,300 子测试（独立克隆跳过 2 项跨仓测试运行 365 项）
+pytest  # 全量 44 个测试模块：389 项用例 / 1,361 子测试（独立克隆跳过 2 项跨仓测试运行 387 项）
 ```
 
 基于 [MIT License](LICENSE) 开源（Copyright © 2026 Zijian Zhang），依托 [PyTorch](https://pytorch.org/) 与 [NVIDIA Sionna](https://github.com/NVlabs/sionna) 构建。
